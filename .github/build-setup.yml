@@ -1,0 +1,7 @@
+# Steps dist runs before each release build (github-build-setup in
+# dist-workspace.toml). Runner images ship the Rust they were built with,
+# which can be older than the workspace's rust-version, so every release
+# builds with the latest stable, as CI's gate does.
+- name: Update Rust to the latest stable
+  shell: bash
+  run: rustup update stable && rustup default stable
