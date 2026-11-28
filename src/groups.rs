@@ -24,7 +24,7 @@ pub enum ChatKind {
 pub fn chat_kind(config: &Config, chat_id: i64) -> ChatKind {
     if chat_id > 0 {
         ChatKind::Direct
-    } else if config.telegram.private_group_ids.contains(&chat_id) {
+    } else if config.telegram.access(chat_id) == Some(tellm_config::Access::Private) {
         ChatKind::PrivateGroup
     } else {
         ChatKind::SharedGroup
@@ -291,11 +291,13 @@ mod tests {
         let config = Config {
             default_model: String::new(),
             models: Default::default(),
-            telegram: tellm_config::TelegramConfig {
-                private_group_ids: vec![-1],
-                ..Default::default()
-            },
+            telegram: Default::default(),
         };
+        let mut config = config;
+        config.telegram.allow(-1);
+        config
+            .telegram
+            .set_access(-1, tellm_config::Access::Private);
         assert_eq!(chat_kind(&config, 7), ChatKind::Direct);
         assert_eq!(chat_kind(&config, -1), ChatKind::PrivateGroup);
         assert_eq!(chat_kind(&config, -2), ChatKind::SharedGroup);

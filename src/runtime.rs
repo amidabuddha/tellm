@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant as StdInstant, SystemTime, UNIX_EPOCH};
 
-use tellm_config::{Config, WireFormat, secrets};
+use tellm_config::{Access, ChatConfig, Config, WireFormat, secrets};
 use tellm_core::{ChatRequest, ChatResponse, ContentPart};
 use tellm_telegram::{CommandScope, IncomingMessage, Target, Telegram, TelegramError};
 use tokio::sync::mpsc::error::TrySendError;
@@ -748,7 +748,7 @@ async fn handle_removed(chat_id: i64, label: &str, handles: &RuntimeHandles) {
 /// whether it was newly approved.
 async fn approve_chat(chat_id: i64, handles: &RuntimeHandles) -> Result<bool, String> {
     let changed = update_config(handles, move |config| {
-        let changed = allow_chat_in_config(config, chat_id);
+        let changed = config.telegram.allow(chat_id);
         (changed, changed)
     })
     .await?;
@@ -797,7 +797,7 @@ async fn handle_migration(old: i64, new: i64, handles: &RuntimeHandles) {
         return;
     }
     let persisted = update_config(handles, move |config| {
-        let changed = migrate_chat_in_config(config, old, new);
+        let changed = config.telegram.move_chat(old, new);
         (changed, changed)
     })
     .await;
@@ -831,27 +831,6 @@ async fn handle_migration(old: i64, new: i64, handles: &RuntimeHandles) {
         target: "tellm::access",
         "group became a supergroup; its room moved old_chat_id={old} new_chat_id={new}"
     );
-}
-
-/// Replaces `old` with `new` in every chat list of the config. Returns
-/// whether anything changed.
-fn migrate_chat_in_config(config: &mut Config, old: i64, new: i64) -> bool {
-    fn replace(list: &mut Vec<i64>, old: i64, new: i64) -> bool {
-        if !list.contains(&old) {
-            return false;
-        }
-        list.retain(|chat_id| *chat_id != old);
-        if !list.contains(&new) {
-            list.push(new);
-        }
-        true
-    }
-    let mut changed = replace(&mut config.telegram.allowed_chat_ids, old, new);
-    changed |= replace(&mut config.telegram.private_group_ids, old, new);
-    for model in config.models.values_mut() {
-        changed |= replace(&mut model.telegram_chat_ids, old, new);
-    }
-    changed
 }
 
 fn dispatchable_message(update: &mut tellm_telegram::Update) -> Option<IncomingMessage> {
@@ -1546,7 +1525,7 @@ async fn route_command(
             settings: &room.settings,
             default_model: &config.default_model,
             model_keys: &model_keys,
-            pinned_model_key: pinned_model_key(&config, chat_id),
+            pinned_model_key: config.telegram.pinned_model(chat_id),
             model_thinking,
             privileged_access,
             capabilities,
@@ -1649,11 +1628,8 @@ async fn handle_command(
         CommandAction::PinModel { model_key } => {
             let pinned_key = model_key.clone();
             update_config(handles, move |config| {
-                for model in config.models.values_mut() {
-                    model.telegram_chat_ids.retain(|pinned| *pinned != chat_id);
-                }
-                if let Some(model) = config.models.get_mut(&pinned_key) {
-                    model.telegram_chat_ids.push(chat_id);
+                if config.models.contains_key(&pinned_key) {
+                    config.telegram.pin(chat_id, &pinned_key);
                 }
                 (true, ())
             })
@@ -1681,17 +1657,8 @@ async fn handle_command(
         }
         CommandAction::UnpinModel => {
             let was_pinned = update_config(handles, move |config| {
-                let mut was_pinned = false;
-                for model in config.models.values_mut() {
-                    let before = model.telegram_chat_ids.len();
-                    model.telegram_chat_ids.retain(|pinned| *pinned != chat_id);
-                    was_pinned |= model.telegram_chat_ids.len() != before;
-                }
-                // A chat allowed only via its pin must stay allowed after
-                // unpinning, or it silently loses access on restart.
-                if was_pinned && !config.telegram.allowed_chat_ids.contains(&chat_id) {
-                    config.telegram.allowed_chat_ids.push(chat_id);
-                }
+                // The chat stays approved: unpinning only clears its model.
+                let was_pinned = config.telegram.unpin(chat_id).is_some();
                 (was_pinned, was_pinned)
             })
             .await
@@ -1949,14 +1916,13 @@ async fn handle_command(
         CommandAction::SetGroupPrivate { private } => {
             // The room's conversation is kept either way: a shared group never
             // reads or writes it, so it continues if the group turns private.
+            let access = if private {
+                Access::Private
+            } else {
+                Access::Shared
+            };
             let changed = update_config(handles, move |config| {
-                let listed = &mut config.telegram.private_group_ids;
-                let changed = listed.contains(&chat_id) != private;
-                if private && changed {
-                    listed.push(chat_id);
-                } else if changed {
-                    listed.retain(|listed| *listed != chat_id);
-                }
+                let changed = config.telegram.set_access(chat_id, access);
                 (changed, changed)
             })
             .await
@@ -1995,7 +1961,7 @@ async fn menu_context(chat_id: i64, owner: bool, handles: &RuntimeHandles) -> me
     menu::Context {
         kind,
         owner,
-        pinned: pinned_model_key(&config, chat_id).map(str::to_string),
+        pinned: config.telegram.pinned_model(chat_id).map(str::to_string),
         mode: room.settings.mode,
         memory: kind != ChatKind::SharedGroup
             && memory::enabled_in(
@@ -2093,12 +2059,7 @@ async fn sync_all_menus(handles: RuntimeHandles) {
     set_menu(CommandScope::Default, unapproved, &handles).await;
     let chat_ids = {
         let config = handles.config.lock().await;
-        let access = AccessConfig::from_config(&config);
-        access
-            .allowed_chat_ids
-            .union(&access.pinned_chat_ids)
-            .copied()
-            .collect::<Vec<_>>()
+        config.telegram.chats.keys().copied().collect::<Vec<_>>()
     };
     for chat_id in chat_ids {
         sync_menus(chat_id, &handles).await;
@@ -2573,7 +2534,7 @@ async fn handle_allow_chat(
     handles: &RuntimeHandles,
 ) -> Result<(), String> {
     let changed = update_config(handles, move |config| {
-        let changed = allow_chat_in_config(config, target_chat_id);
+        let changed = config.telegram.allow(target_chat_id);
         (changed, changed)
     })
     .await
@@ -2609,27 +2570,28 @@ async fn handle_deny_chat(
 ) -> Result<(), String> {
     // A command that denies its own chat is allowed to finish the
     // confirmation reply; its worker exits before dequeuing anything else.
-    let result = revoke_chat(target_chat_id, target_chat_id != requester_chat_id, handles).await?;
+    let removed = revoke_chat(target_chat_id, target_chat_id != requester_chat_id, handles).await?;
     send_command_reply(
         handles,
         requester_chat_id,
-        &format_deny_chat_reply(target_chat_id, &result),
+        &format_deny_chat_reply(target_chat_id, removed.as_ref()),
     )
     .await
 }
 
-/// Ends a chat's access: config (allowed, private marking, model pins),
-/// the live access check, its worker, and its room. `abort_worker` is false
-/// only when the chat's own worker is running this, so it can still reply.
+/// Ends a chat's access: its config entry (approval, access and model
+/// pin), the live access check, its worker, and its room. `abort_worker` is
+/// false only when the chat's own worker is running this, so it can still
+/// reply. Returns the config entry it removed.
 async fn revoke_chat(
     target_chat_id: i64,
     abort_worker: bool,
     handles: &RuntimeHandles,
-) -> Result<DenyChatConfigResult, String> {
-    let config_result = {
+) -> Result<Option<ChatConfig>, String> {
+    let removed = {
         let mut config = handles.config.lock().await;
         let before = config.clone();
-        let result = deny_chat_in_config(&mut config, target_chat_id);
+        let removed = config.telegram.remove(target_chat_id);
 
         // Revocation is a live safety boundary, not a consequence of disk
         // latency. Close it before waiting behind any older persistence work
@@ -2645,11 +2607,11 @@ async fn revoke_chat(
         cancel_chat_worker(&handles.workers, target_chat_id, abort_worker);
 
         // The file gets the same change, applied to it as it is on disk.
-        if result.changed()
+        if removed.is_some()
             && let Err(error) = handles
                 .persistence
                 .update_config(move |config| {
-                    deny_chat_in_config(config, target_chat_id);
+                    config.telegram.remove(target_chat_id);
                 })
                 .await
         {
@@ -2667,7 +2629,7 @@ async fn revoke_chat(
                 "failed to persist denied chat {target_chat_id}: {error}"
             ));
         }
-        result
+        removed
     };
 
     clear_menus(target_chat_id, handles).await;
@@ -2683,7 +2645,7 @@ async fn revoke_chat(
             "chat {target_chat_id} was denied, but its room cleanup could not be persisted: {error}"
         ));
     }
-    Ok(config_result)
+    Ok(removed)
 }
 
 async fn handle_pair_attempt(
@@ -2921,11 +2883,7 @@ async fn persist_paired_chat(
     handles: &RuntimeHandles,
 ) -> Result<bool, String> {
     update_config(handles, move |config| {
-        let mut changed = false;
-        if !config.telegram.allowed_chat_ids.contains(&chat_id) {
-            config.telegram.allowed_chat_ids.push(chat_id);
-            changed = true;
-        }
+        let mut changed = config.telegram.allow(chat_id);
         // Code pairing proves console access: record the pairing USER as an
         // owner. Owners are the sole privilege concept; chats never confer it.
         let mut became_owner = false;
@@ -3160,7 +3118,7 @@ async fn room_setup_reply(
         let room = rooms.get_or_default(chat_id);
         (
             selected_model_key(&config, room, chat_id),
-            pinned_model_key(&config, chat_id).map(str::to_string),
+            config.telegram.pinned_model(chat_id).map(str::to_string),
             config.models.keys().cloned().collect::<Vec<_>>(),
             groups::chat_kind(&config, chat_id),
         )
@@ -3491,7 +3449,7 @@ fn unknown_chat_hint(chat_id: i64) -> String {
 fn allowed_group_chat_ids(config: &AccessConfig) -> BTreeSet<i64> {
     config
         .allowed_chat_ids
-        .union(&config.pinned_chat_ids)
+        .iter()
         .copied()
         .filter(|chat_id| *chat_id < 0)
         .collect()
@@ -3614,7 +3572,9 @@ fn now_access_time() -> AccessTime {
 /// from or renamed in config.toml falls back to the default rather than
 /// failing every message; it applies again if the model comes back.
 fn selected_model_key(config: &Config, room: &RoomState, chat_id: i64) -> String {
-    pinned_model_key(config, chat_id)
+    config
+        .telegram
+        .pinned_model(chat_id)
         .map(str::to_string)
         .or_else(|| {
             room.settings
@@ -3623,65 +3583,6 @@ fn selected_model_key(config: &Config, room: &RoomState, chat_id: i64) -> String
                 .filter(|key| config.models.contains_key(key))
         })
         .unwrap_or_else(|| config.default_model.clone())
-}
-
-fn allow_chat_in_config(config: &mut Config, chat_id: i64) -> bool {
-    if config.telegram.allowed_chat_ids.contains(&chat_id) {
-        return false;
-    }
-    config.telegram.allowed_chat_ids.push(chat_id);
-    true
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DenyChatConfigResult {
-    allowed_removed: bool,
-    private_removed: bool,
-    removed_model_pins: Vec<String>,
-}
-
-impl DenyChatConfigResult {
-    fn changed(&self) -> bool {
-        self.allowed_removed || self.private_removed || !self.removed_model_pins.is_empty()
-    }
-}
-
-fn deny_chat_in_config(config: &mut Config, chat_id: i64) -> DenyChatConfigResult {
-    let before_allowed = config.telegram.allowed_chat_ids.len();
-    config
-        .telegram
-        .allowed_chat_ids
-        .retain(|allowed| *allowed != chat_id);
-    let allowed_removed = config.telegram.allowed_chat_ids.len() != before_allowed;
-    let before_private = config.telegram.private_group_ids.len();
-    config
-        .telegram
-        .private_group_ids
-        .retain(|private| *private != chat_id);
-    let private_removed = config.telegram.private_group_ids.len() != before_private;
-
-    let mut removed_model_pins = Vec::new();
-    for (model_key, model) in &mut config.models {
-        let before_pins = model.telegram_chat_ids.len();
-        model.telegram_chat_ids.retain(|pinned| *pinned != chat_id);
-        if model.telegram_chat_ids.len() != before_pins {
-            removed_model_pins.push(model_key.clone());
-        }
-    }
-
-    DenyChatConfigResult {
-        allowed_removed,
-        private_removed,
-        removed_model_pins,
-    }
-}
-
-fn pinned_model_key(config: &Config, chat_id: i64) -> Option<&str> {
-    config
-        .models
-        .iter()
-        .find(|(_, model)| model.telegram_chat_ids.contains(&chat_id))
-        .map(|(key, _)| key.as_str())
 }
 
 fn configured_model_key(config: &Config, requested: &str) -> Option<String> {
@@ -3753,18 +3654,15 @@ fn chat_id_reply(chat_id: i64) -> String {
     format!("Chat id: {chat_id}.")
 }
 
-fn format_deny_chat_reply(chat_id: i64, result: &DenyChatConfigResult) -> String {
-    if result.changed() {
-        let mut reply = format!("Denied chat {chat_id}. Room state cleared.");
-        if !result.removed_model_pins.is_empty() {
-            reply.push_str(&format!(
-                " Removed model pin(s): {}.",
-                result.removed_model_pins.join(", ")
-            ));
-        }
-        reply
-    } else {
-        format!("Chat {chat_id} was not allowed. Room state cleared.")
+/// `removed` is the chat's config entry that /deny removed, if it had one.
+fn format_deny_chat_reply(chat_id: i64, removed: Option<&ChatConfig>) -> String {
+    match removed {
+        Some(ChatConfig {
+            model: Some(model_key),
+            ..
+        }) => format!("Denied chat {chat_id}. Room state cleared. Removed model pin: {model_key}."),
+        Some(_) => format!("Denied chat {chat_id}. Room state cleared."),
+        None => format!("Chat {chat_id} was not allowed. Room state cleared."),
     }
 }
 
@@ -3891,18 +3789,14 @@ mod tests {
     async fn config_writes_apply_their_change_to_the_file_as_it_is_on_disk() {
         let startup = Config {
             default_model: "openai".to_string(),
-            models: BTreeMap::from([(
-                "openai".to_string(),
-                test_model(WireFormat::Responses, &[]),
-            )]),
+            models: BTreeMap::from([("openai".to_string(), test_model(WireFormat::Responses))]),
             telegram: tellm_config::TelegramConfig::default(),
         };
         // Since startup the owner added a model to config.toml by hand.
         let mut edited = startup.clone();
-        edited.models.insert(
-            "added-by-hand".to_string(),
-            test_model(WireFormat::Compat, &[]),
-        );
+        edited
+            .models
+            .insert("added-by-hand".to_string(), test_model(WireFormat::Compat));
         let disk = Arc::new(StdMutex::new(edited));
         let writer_disk = Arc::clone(&disk);
         let (persistence, thread) = persistence::spawn_with(
@@ -3938,25 +3832,25 @@ mod tests {
             on_disk.models.contains_key("added-by-hand"),
             "the hand edit survives the runtime's write"
         );
-        assert_eq!(on_disk.telegram.allowed_chat_ids, vec![42]);
+        assert_eq!(allowed(&on_disk), [42]);
         assert_eq!(on_disk.telegram.owner_user_ids, vec![7]);
         let in_memory = config.lock().await.clone();
-        assert_eq!(in_memory.telegram.allowed_chat_ids, vec![42]);
+        assert_eq!(allowed(&in_memory), [42]);
         assert!(!in_memory.models.contains_key("added-by-hand"));
 
         // A change that reports nothing new writes nothing.
         let written_before = disk.lock().unwrap().clone();
         assert!(
             !update_config(&handles, |config| {
-                let changed = allow_chat_in_config(config, 42);
+                let changed = config.telegram.allow(42);
                 (changed, changed)
             })
             .await
             .unwrap()
         );
         assert_eq!(
-            disk.lock().unwrap().telegram.allowed_chat_ids,
-            written_before.telegram.allowed_chat_ids
+            disk.lock().unwrap().telegram.chats,
+            written_before.telegram.chats
         );
 
         persistence
@@ -3985,10 +3879,7 @@ mod tests {
 
         let config = Config {
             default_model: "openai".to_string(),
-            models: BTreeMap::from([(
-                "openai".to_string(),
-                test_model(WireFormat::Responses, &[]),
-            )]),
+            models: BTreeMap::from([("openai".to_string(), test_model(WireFormat::Responses))]),
             telegram: tellm_config::TelegramConfig::default(),
         };
         let config = Arc::new(Mutex::new(config));
@@ -4019,7 +3910,7 @@ mod tests {
             .unwrap_err();
 
         assert!(error.contains("access was revoked"), "{error}");
-        assert!(config.lock().await.telegram.allowed_chat_ids.is_empty());
+        assert!(config.lock().await.telegram.chats.is_empty());
         let mut access = handles.access.lock().await;
         assert!(matches!(access.check_chat(42), ChatAccess::Unknown { .. }));
         let rearmed = access
@@ -4082,15 +3973,8 @@ mod tests {
     async fn deny_revokes_and_cancels_before_config_persistence_finishes() {
         let config = Config {
             default_model: "openai".to_string(),
-            models: BTreeMap::from([(
-                "openai".to_string(),
-                test_model(WireFormat::Responses, &[]),
-            )]),
-            telegram: tellm_config::TelegramConfig {
-                allowed_chat_ids: vec![42],
-                owner_user_ids: vec![7],
-                private_group_ids: Vec::new(),
-            },
+            models: BTreeMap::from([("openai".to_string(), test_model(WireFormat::Responses))]),
+            telegram: telegram_config(&[42], &[7]),
         };
         let access = AccessControl::new(AccessConfig::from_config(&config));
         let config = Arc::new(Mutex::new(config));
@@ -4160,7 +4044,7 @@ mod tests {
 
         // A failed config transaction restores durable/live policy, while
         // already-aborted provider work and its queue remain dropped.
-        assert!(config.lock().await.telegram.allowed_chat_ids.contains(&42));
+        assert!(config.lock().await.telegram.is_allowed(42));
         assert!(handles.access.lock().await.is_chat_allowed(42));
         assert_eq!(
             rooms.lock().await.get(42).unwrap().settings.role.as_deref(),
@@ -4259,19 +4143,19 @@ mod tests {
     #[test]
     fn pinned_chat_uses_pinned_model_over_room_selection() {
         let mut models = BTreeMap::new();
-        models.insert("claude".to_string(), test_model(WireFormat::Anthropic, &[]));
-        models.insert("gpt".to_string(), test_model(WireFormat::Responses, &[42]));
-        let config = Config {
+        models.insert("claude".to_string(), test_model(WireFormat::Anthropic));
+        models.insert("gpt".to_string(), test_model(WireFormat::Responses));
+        let mut config = Config {
             default_model: "claude".to_string(),
             models,
             telegram: tellm_config::TelegramConfig::default(),
         };
+        config.telegram.pin(42, "gpt");
         let room = RoomState::new(crate::rooms::RoomSettings {
             model_key: Some("claude".to_string()),
             ..crate::rooms::RoomSettings::default()
         });
 
-        assert_eq!(pinned_model_key(&config, 42), Some("gpt"));
         assert_eq!(selected_model_key(&config, &room, 42), "gpt");
         assert_eq!(selected_model_key(&config, &room, 7), "claude");
 
@@ -4287,62 +4171,46 @@ mod tests {
     }
 
     #[test]
-    fn allow_and_deny_chat_update_persisted_config_shape() {
-        let mut models = BTreeMap::new();
-        models.insert(
-            "claude".to_string(),
-            test_model(WireFormat::Anthropic, &[42]),
-        );
-        models.insert(
-            "gpt".to_string(),
-            test_model(WireFormat::Responses, &[-100]),
-        );
-        let mut config = Config {
-            default_model: "claude".to_string(),
-            models,
-            telegram: tellm_config::TelegramConfig {
-                allowed_chat_ids: vec![1, 42],
-                owner_user_ids: Vec::new(),
-                private_group_ids: vec![-100],
-            },
+    fn the_deny_reply_names_the_pin_it_removed() {
+        let pinned = ChatConfig {
+            access: Access::Private,
+            model: Some("gpt".to_string()),
         };
-
-        assert!(allow_chat_in_config(&mut config, -100));
-        assert!(!allow_chat_in_config(&mut config, -100));
-        assert!(config.telegram.allowed_chat_ids.contains(&-100));
-
-        let result = deny_chat_in_config(&mut config, -100);
         assert_eq!(
-            result,
-            DenyChatConfigResult {
-                allowed_removed: true,
-                private_removed: true,
-                removed_model_pins: vec!["gpt".to_string()],
-            }
+            format_deny_chat_reply(-100, Some(&pinned)),
+            "Denied chat -100. Room state cleared. Removed model pin: gpt."
         );
-        assert!(!config.telegram.allowed_chat_ids.contains(&-100));
-        assert!(config.telegram.private_group_ids.is_empty());
-        assert!(config.models["gpt"].telegram_chat_ids.is_empty());
         assert_eq!(
-            format_deny_chat_reply(-100, &result),
-            "Denied chat -100. Room state cleared. Removed model pin(s): gpt."
+            format_deny_chat_reply(-100, Some(&ChatConfig::new(-100))),
+            "Denied chat -100. Room state cleared."
+        );
+        assert_eq!(
+            format_deny_chat_reply(-100, None),
+            "Chat -100 was not allowed. Room state cleared."
         );
     }
 
-    #[test]
-    fn denying_a_chat_leaves_owner_users_intact() {
-        let mut config = Config {
-            default_model: "gpt".to_string(),
-            models: BTreeMap::new(),
-            telegram: tellm_config::TelegramConfig {
-                allowed_chat_ids: vec![7],
-                owner_user_ids: vec![7],
-                private_group_ids: Vec::new(),
-            },
-        };
+    #[tokio::test]
+    async fn denying_a_chat_removes_its_entry_and_leaves_owner_users_intact() {
+        let telegram = telegram_mock();
+        let provider = MockHttpServer::start(Vec::new());
+        let handles = group_handles(&telegram, &provider, true).await;
+        handles.config.lock().await.telegram.pin(GROUP, "local");
+        handles.config.lock().await.telegram.allow(7);
 
-        let result = deny_chat_in_config(&mut config, 7);
-        assert!(result.allowed_removed);
+        let removed = revoke_chat(GROUP, true, &handles).await.unwrap();
+        assert_eq!(
+            removed,
+            Some(ChatConfig {
+                access: Access::Private,
+                model: Some("local".to_string()),
+            })
+        );
+        assert_eq!(revoke_chat(GROUP, true, &handles).await.unwrap(), None);
+
+        revoke_chat(7, true, &handles).await.unwrap();
+        let config = handles.config.lock().await;
+        assert_eq!(allowed(&config), [42]);
         // Privilege belongs to users, so denying the chat with the same
         // numeric id cannot strand the bot without an owner.
         assert_eq!(config.telegram.owner_user_ids, vec![7]);
@@ -4483,7 +4351,7 @@ mod tests {
     #[test]
     fn configured_model_lookup_is_case_insensitive() {
         let mut models = BTreeMap::new();
-        models.insert("Mistral".to_string(), test_model(WireFormat::Compat, &[]));
+        models.insert("Mistral".to_string(), test_model(WireFormat::Compat));
         let config = Config {
             default_model: "Mistral".to_string(),
             models,
@@ -4842,10 +4710,10 @@ mod tests {
     ) -> RuntimeHandles {
         let mut handles = mock_handles(telegram, provider);
         let mut config = handles.config.lock().await.clone();
-        config.telegram.allowed_chat_ids.push(GROUP);
+        config.telegram.allow(GROUP);
         config.telegram.owner_user_ids = vec![7];
         if private {
-            config.telegram.private_group_ids = vec![GROUP];
+            config.telegram.set_access(GROUP, Access::Private);
         }
         handles.access = Arc::new(Mutex::new(AccessControl::new(AccessConfig::from_config(
             &config,
@@ -5043,18 +4911,13 @@ mod tests {
         send(8, "/new").await;
         send(7, "/group private").await;
         assert_eq!(
-            handles.config.lock().await.telegram.private_group_ids,
-            vec![GROUP]
+            handles.config.lock().await.telegram.access(GROUP),
+            Some(Access::Private)
         );
         send(7, "/group shared").await;
-        assert!(
-            handles
-                .config
-                .lock()
-                .await
-                .telegram
-                .private_group_ids
-                .is_empty()
+        assert_eq!(
+            handles.config.lock().await.telegram.access(GROUP),
+            Some(Access::Shared)
         );
         send(7, "/group shared").await;
 
@@ -5197,8 +5060,7 @@ mod tests {
         handle_membership_change(membership(7, "administrator", "kicked"), &handles).await;
         {
             let config = handles.config.lock().await;
-            assert!(!config.telegram.allowed_chat_ids.contains(&GROUP));
-            assert!(config.telegram.private_group_ids.is_empty());
+            assert!(!config.telegram.is_allowed(GROUP));
         }
         assert!(!chat_is_allowed(GROUP, &handles).await);
         assert_eq!(
@@ -5357,14 +5219,7 @@ mod tests {
         let telegram = telegram_mock();
         let provider = MockHttpServer::start(Vec::new());
         let handles = group_handles(&telegram, &provider, true).await;
-        handles
-            .config
-            .lock()
-            .await
-            .models
-            .get_mut("local")
-            .unwrap()
-            .telegram_chat_ids = vec![GROUP];
+        handles.config.lock().await.telegram.pin(GROUP, "local");
         handles
             .rooms
             .lock()
@@ -5387,9 +5242,14 @@ mod tests {
 
         {
             let config = handles.config.lock().await;
-            assert_eq!(config.telegram.allowed_chat_ids, vec![42, SUPERGROUP]);
-            assert_eq!(config.telegram.private_group_ids, vec![SUPERGROUP]);
-            assert_eq!(config.models["local"].telegram_chat_ids, vec![SUPERGROUP]);
+            assert_eq!(allowed(&config), [SUPERGROUP, 42]);
+            assert_eq!(
+                config.telegram.chats[&SUPERGROUP],
+                ChatConfig {
+                    access: Access::Private,
+                    model: Some("local".to_string()),
+                }
+            );
         }
         assert!(chat_is_allowed(SUPERGROUP, &handles).await);
         assert!(!chat_is_allowed(GROUP, &handles).await);
@@ -5420,14 +5280,9 @@ mod tests {
 
         assert!(approve_chat(7, &handles).await.unwrap());
         assert!(chat_is_allowed(7, &handles).await);
-        assert!(
-            handles
-                .config
-                .lock()
-                .await
-                .telegram
-                .allowed_chat_ids
-                .contains(&7)
+        assert_eq!(
+            handles.config.lock().await.telegram.access(7),
+            Some(Access::Private)
         );
     }
 
@@ -5512,14 +5367,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(
-            handles
-                .config
-                .lock()
-                .await
-                .telegram
-                .private_group_ids
-                .is_empty()
+        assert_eq!(
+            handles.config.lock().await.telegram.access(GROUP),
+            Some(Access::Shared)
         );
         assert_eq!(
             request_bodies(&telegram, "answerCallbackQuery"),
@@ -5549,8 +5399,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            handles.config.lock().await.telegram.private_group_ids,
-            vec![GROUP]
+            handles.config.lock().await.telegram.access(GROUP),
+            Some(Access::Private)
         );
         assert_eq!(
             request_bodies(&telegram, "answerCallbackQuery")[2],
@@ -5666,11 +5516,10 @@ mod tests {
     }
 
     #[test]
-    fn allowed_group_chat_ids_include_allowed_and_pinned_negative_ids() {
+    fn allowed_group_chat_ids_are_the_negative_ones() {
         let config = AccessConfig {
-            allowed_chat_ids: [-100, 42].into_iter().collect(),
+            allowed_chat_ids: [-300, -100, 42].into_iter().collect(),
             owner_user_ids: BTreeSet::new(),
-            pinned_chat_ids: [-300, 42].into_iter().collect(),
         };
 
         assert_eq!(
@@ -5707,11 +5556,11 @@ mod tests {
         };
         config
             .models
-            .insert("astra".to_string(), test_model(WireFormat::Responses, &[]));
+            .insert("astra".to_string(), test_model(WireFormat::Responses));
         config
             .models
-            .insert("inkling".to_string(), test_model(WireFormat::Compat, &[]));
-        let mut claude = test_model(WireFormat::Anthropic, &[]);
+            .insert("inkling".to_string(), test_model(WireFormat::Compat));
+        let mut claude = test_model(WireFormat::Anthropic);
         claude.model_name = "claude-test".to_string();
         config.models.insert("claude".to_string(), claude);
         let both_on = || {
@@ -5768,7 +5617,7 @@ mod tests {
             telegram: tellm_config::TelegramConfig::default(),
         };
 
-        let mut gemini = test_model(WireFormat::Gemini, &[]);
+        let mut gemini = test_model(WireFormat::Gemini);
         gemini.model_name = "gemini-3.6-flash".to_string();
         config.models.insert("gemini".to_string(), gemini);
         let capabilities = room_capabilities(&config, &room, 42);
@@ -5795,7 +5644,7 @@ mod tests {
             telegram: tellm_config::TelegramConfig::default(),
         };
 
-        let mut meta = test_model(WireFormat::Responses, &[]);
+        let mut meta = test_model(WireFormat::Responses);
         meta.model_name = "muse-spark-1.1".to_string();
         meta.base_url = Some(tellm_openai::META_MODEL_API_BASE_URL.to_string());
         config.models.insert("meta".to_string(), meta);
@@ -5900,18 +5749,14 @@ mod tests {
     /// Runtime handles for chat 42 with a keyless compat model, where both
     /// Telegram and the provider are local mock servers.
     fn mock_handles(telegram: &MockHttpServer, provider: &MockHttpServer) -> RuntimeHandles {
-        let mut model = test_model(WireFormat::Compat, &[]);
+        let mut model = test_model(WireFormat::Compat);
         model.model_name = "local-model".to_string();
         model.base_url = Some(format!("{}/v1", provider.base_url()));
         model.api_key_secret = None;
         let config = Config {
             default_model: "local".to_string(),
             models: BTreeMap::from([("local".to_string(), model)]),
-            telegram: tellm_config::TelegramConfig {
-                allowed_chat_ids: vec![42],
-                owner_user_ids: Vec::new(),
-                private_group_ids: Vec::new(),
-            },
+            telegram: telegram_config(&[42], &[]),
         };
         let access = AccessControl::new(AccessConfig::from_config(&config));
         let (persistence, _writer) = persistence::spawn_with(|_change| Ok(()), |_settings| Ok(()))
@@ -6459,14 +6304,30 @@ mod tests {
         );
     }
 
-    fn test_model(wire_format: WireFormat, chat_ids: &[i64]) -> ModelConfig {
+    /// The approved chats' ids, in order.
+    fn allowed(config: &Config) -> Vec<i64> {
+        config.telegram.chats.keys().copied().collect()
+    }
+
+    /// These chats approved with their default access, and these owners.
+    fn telegram_config(chat_ids: &[i64], owners: &[i64]) -> tellm_config::TelegramConfig {
+        let mut telegram = tellm_config::TelegramConfig {
+            owner_user_ids: owners.to_vec(),
+            ..Default::default()
+        };
+        for chat_id in chat_ids {
+            telegram.allow(*chat_id);
+        }
+        telegram
+    }
+
+    fn test_model(wire_format: WireFormat) -> ModelConfig {
         ModelConfig {
             wire_format,
             model_name: "model".to_string(),
             base_url: None,
             allow_insecure_http: false,
             api_key_secret: Some("secret".to_string()),
-            telegram_chat_ids: chat_ids.to_vec(),
             thinking: tellm_core::ThinkingLevel::default(),
             max_effort: None,
             off_effort: None,

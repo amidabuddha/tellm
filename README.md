@@ -152,15 +152,17 @@ A fuller example:
 default_model = "gpt"
 
 [telegram]
-allowed_chat_ids = []
-owner_user_ids = []
-private_group_ids = []
+owner_user_ids = [712753055]
+
+[telegram.chats]
+712753055 = "private"                                  # your direct chat
+-5130869888 = "shared"                                 # a group with others
+-5474544288 = { access = "private", model = "claude" } # pinned to a model
 
 [models.gpt]
 wire_format = "responses"
 model_name = "gpt-6.2-astra"
 api_key_secret = "openai_api_key"
-telegram_chat_ids = []
 thinking = "high"
 max_effort = "max"
 off_effort = "low"
@@ -218,8 +220,16 @@ thinking = "off"
 - **`max_output_tokens`** (anthropic only): the reply limit, thinking
   included. The default is 16000. tellm doesn't stream, so a higher limit
   means a longer wait.
-- **`telegram_chat_ids`**: chats locked to this model with `/model pin`. A plain
-  `/model KEY` is saved in `rooms.toml` instead.
+- **`[telegram.chats]`**: every chat tellm answers in, by chat id, and who it
+  is for: `"private"` (one conversation, like a direct chat) or `"shared"` (a
+  group where tellm answers only @mentions and replies). A chat pinned to a
+  model with `/model pin` is written as a table with `access` and `model`; a
+  plain `/model KEY` is saved in `rooms.toml` instead. tellm keeps this table
+  up to date: approving, `/group`, pinning, `/deny`, and removing the bot from
+  a group each change the one entry. Direct chats can only be `"private"`.
+  Configs from tellm 0.7 and older, with `allowed_chat_ids`,
+  `private_group_ids` and models' `telegram_chat_ids`, are converted at
+  startup.
 
 ### Reply costs
 

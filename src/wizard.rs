@@ -49,7 +49,6 @@ pub(crate) fn model_config_from_preset(preset: &ProviderPreset) -> ModelConfig {
         base_url: preset.base_url.map(str::to_string),
         allow_insecure_http: false,
         api_key_secret: Some(preset.api_key_secret.to_string()),
-        telegram_chat_ids: Vec::new(),
         thinking: ThinkingLevel::default(),
         max_effort: preset.max_effort.map(str::to_string),
         off_effort: preset.off_effort.map(str::to_string),
@@ -439,7 +438,7 @@ mod tests {
         assert_eq!(model.model_name, "grok-4.7");
         assert_eq!(model.base_url.as_deref(), Some(tellm_openai::XAI_BASE_URL));
         assert_eq!(model.api_key_secret.as_deref(), Some(secrets::XAI_API_KEY));
-        assert!(model.telegram_chat_ids.is_empty());
+        assert!(config.telegram.chats.is_empty());
     }
 
     #[test]

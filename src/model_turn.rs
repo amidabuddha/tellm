@@ -1166,7 +1166,6 @@ mod tests {
             base_url: None,
             allow_insecure_http: false,
             api_key_secret: Some("secret".to_string()),
-            telegram_chat_ids: Vec::new(),
             thinking: tellm_core::ThinkingLevel::High,
             max_effort: None,
             off_effort: None,

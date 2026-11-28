@@ -22,7 +22,9 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, IntoDeserializer};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tellm_core::ThinkingLevel;
 
 #[derive(Debug, thiserror::Error)]
@@ -70,9 +72,6 @@ pub struct ModelConfig {
     /// value itself never enters `config.toml`.
     #[serde(default)]
     pub api_key_secret: Option<String>,
-    /// Telegram chats pinned to this model ("room pinning").
-    #[serde(default)]
-    pub telegram_chat_ids: Vec<i64>,
     #[serde(default)]
     pub thinking: ThinkingLevel,
     /// Provider value sent when the thinking level is `max`, such as `"max"`
@@ -158,19 +157,183 @@ impl ModelPrice {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TelegramConfig {
-    #[serde(default)]
-    pub allowed_chat_ids: Vec<i64>,
     /// Telegram USER ids proven to own this bot (recorded when they complete
     /// a code pairing — console access is the ownership proof). Chats these
     /// users add the bot to are auto-approved with the model picker, no code
     /// needed.
     #[serde(default)]
     pub owner_user_ids: Vec<i64>,
-    /// Groups an owner marked private with `/group private`: tellm answers
-    /// every message there as one conversation. Every other group is shared,
-    /// where tellm answers only messages addressed to it, each on its own.
+    /// Every chat tellm answers in, by Telegram chat id: one entry holds the
+    /// chat's approval, who it is for, and its model pin, so removing the
+    /// entry forgets all three.
     #[serde(default)]
-    pub private_group_ids: Vec<i64>,
+    pub chats: BTreeMap<i64, ChatConfig>,
+}
+
+impl TelegramConfig {
+    pub fn is_allowed(&self, chat_id: i64) -> bool {
+        self.chats.contains_key(&chat_id)
+    }
+
+    /// Approves a chat with its default access. Returns false when it was
+    /// already approved, which leaves its entry as it was.
+    pub fn allow(&mut self, chat_id: i64) -> bool {
+        if self.is_allowed(chat_id) {
+            return false;
+        }
+        self.chats.insert(chat_id, ChatConfig::new(chat_id));
+        true
+    }
+
+    pub fn access(&self, chat_id: i64) -> Option<Access> {
+        self.chats.get(&chat_id).map(|chat| chat.access)
+    }
+
+    /// Sets an approved chat's access and returns whether it changed. A chat
+    /// that isn't approved stays that way.
+    pub fn set_access(&mut self, chat_id: i64, access: Access) -> bool {
+        match self.chats.get_mut(&chat_id) {
+            Some(chat) if chat.access != access => {
+                chat.access = access;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn pinned_model(&self, chat_id: i64) -> Option<&str> {
+        self.chats.get(&chat_id)?.model.as_deref()
+    }
+
+    /// Pins the chat to `model_key`, approving it if it wasn't.
+    pub fn pin(&mut self, chat_id: i64, model_key: &str) {
+        self.chats
+            .entry(chat_id)
+            .or_insert_with(|| ChatConfig::new(chat_id))
+            .model = Some(model_key.to_string());
+    }
+
+    /// Releases the chat's pin and returns the model it was pinned to. The
+    /// chat stays approved.
+    pub fn unpin(&mut self, chat_id: i64) -> Option<String> {
+        self.chats.get_mut(&chat_id)?.model.take()
+    }
+
+    /// Forgets the chat: its approval, access and pin.
+    pub fn remove(&mut self, chat_id: i64) -> Option<ChatConfig> {
+        self.chats.remove(&chat_id)
+    }
+
+    /// Moves a chat's entry to its new id, for a group that became a
+    /// supergroup. It replaces any entry the new id already has, which can
+    /// only be the automatic approval of a moment ago. Returns whether there
+    /// was an entry to move.
+    pub fn move_chat(&mut self, old: i64, new: i64) -> bool {
+        match self.chats.remove(&old) {
+            Some(chat) => {
+                self.chats.insert(new, chat);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// Who a chat is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Access {
+    /// tellm answers every message as one conversation: a direct chat, or a
+    /// group an owner marked private.
+    Private,
+    /// A group where tellm answers only messages addressed to it, each on
+    /// its own.
+    Shared,
+}
+
+impl Access {
+    /// What a newly approved chat starts as: a direct chat is private, and
+    /// a group shared until an owner marks it private. Bot API user dialog
+    /// ids are positive and group ids negative (checked 2026-11-18 against
+    /// core.telegram.org/api/bots/ids).
+    pub fn default_for(chat_id: i64) -> Self {
+        if chat_id > 0 {
+            Self::Private
+        } else {
+            Self::Shared
+        }
+    }
+}
+
+/// One approved chat under `[telegram.chats]`, written as just its access
+/// (`-100 = "shared"`) or, when it is pinned to a model, as a table
+/// (`-100 = { access = "private", model = "claude" }`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatConfig {
+    pub access: Access,
+    /// The model the chat is pinned to with `/model pin`, if any.
+    pub model: Option<String>,
+}
+
+impl ChatConfig {
+    /// A newly approved chat: its default access and no pin.
+    pub fn new(chat_id: i64) -> Self {
+        Self {
+            access: Access::default_for(chat_id),
+            model: None,
+        }
+    }
+}
+
+impl Serialize for ChatConfig {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Some(model) = &self.model else {
+            return self.access.serialize(serializer);
+        };
+        let mut table = serializer.serialize_struct("ChatConfig", 2)?;
+        table.serialize_field("access", &self.access)?;
+        table.serialize_field("model", model)?;
+        table.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for ChatConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Table {
+            access: Access,
+            #[serde(default)]
+            model: Option<String>,
+        }
+
+        struct Visitor;
+
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = ChatConfig;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str(r#""private", "shared", or { access = ..., model = ... }"#)
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<ChatConfig, E> {
+                Ok(ChatConfig {
+                    access: Access::deserialize(value.into_deserializer())?,
+                    model: None,
+                })
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<ChatConfig, A::Error> {
+                let table = Table::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                Ok(ChatConfig {
+                    access: table.access,
+                    model: table.model,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,7 +357,6 @@ impl Config {
             ));
         }
 
-        let mut pinned: std::collections::BTreeMap<i64, &str> = Default::default();
         for (key, model) in &self.models {
             if key.trim().is_empty() {
                 problems.push("model key must not be empty".to_string());
@@ -312,13 +474,20 @@ impl Config {
                     ));
                 }
             }
+        }
 
-            for chat_id in &model.telegram_chat_ids {
-                if let Some(previous) = pinned.insert(*chat_id, key) {
-                    problems.push(format!(
-                        "chat_id {chat_id} is pinned to both \"{previous}\" and \"{key}\" — a room can be pinned to at most one model"
-                    ));
-                }
+        for (chat_id, chat) in &self.telegram.chats {
+            if *chat_id > 0 && chat.access == Access::Shared {
+                problems.push(format!(
+                    "telegram.chats {chat_id}: a direct chat can only be \"private\""
+                ));
+            }
+            if let Some(model_key) = &chat.model
+                && !self.models.contains_key(model_key)
+            {
+                problems.push(format!(
+                    "telegram.chats {chat_id}: model \"{model_key}\" is not defined under [models]; fix the name or remove the pin"
+                ));
             }
         }
 
@@ -345,9 +514,18 @@ fn is_loopback_http_url(value: &url::Url) -> bool {
 }
 
 /// Load and semantically validate in one step — the runtime entry point.
+/// A config that still has the chat lists of tellm 0.7 and older is
+/// written back in the current form once it validates.
 pub fn load_validated() -> Result<Config, ConfigError> {
-    let config = load()?;
+    let (config, upgraded) = parse(&std::fs::read_to_string(config_path()?)?)?;
     config.validate()?;
+    if upgraded {
+        save(&config)?;
+        log::info!(
+            target: "tellm::config",
+            "moved allowed_chat_ids, private_group_ids and model telegram_chat_ids into [telegram.chats]"
+        );
+    }
     Ok(config)
 }
 
@@ -388,8 +566,99 @@ pub fn config_path() -> Result<PathBuf, ConfigError> {
 }
 
 pub fn load() -> Result<Config, ConfigError> {
-    let text = std::fs::read_to_string(config_path()?)?;
-    Ok(toml::from_str(&text)?)
+    Ok(parse(&std::fs::read_to_string(config_path()?)?)?.0)
+}
+
+/// Parses config.toml, moving the chat lists of tellm 0.7 and older into
+/// `[telegram.chats]`. The flag says whether there were any to move.
+pub fn parse(text: &str) -> Result<(Config, bool), ConfigError> {
+    let mut table: toml::Table = toml::from_str(text)?;
+    let Some(legacy) = LegacyChatLists::take(&mut table)? else {
+        // Parsed from the text rather than the table so that errors keep
+        // their line and column.
+        return Ok((toml::from_str(text)?, false));
+    };
+    let mut config: Config = toml::Value::Table(table).try_into()?;
+    legacy.merge_into(&mut config.telegram)?;
+    Ok((config, true))
+}
+
+/// The chat lists tellm 0.7 and older kept: approved chats, the groups
+/// marked private, and each model's pinned chats.
+#[derive(Default)]
+struct LegacyChatLists {
+    allowed: Vec<i64>,
+    private: Vec<i64>,
+    pins: Vec<(String, Vec<i64>)>,
+}
+
+impl LegacyChatLists {
+    /// Removes the lists from the parsed file, or returns `None` when it has
+    /// none of them.
+    fn take(table: &mut toml::Table) -> Result<Option<Self>, ConfigError> {
+        let mut found = false;
+        let mut legacy = Self::default();
+        if let Some(toml::Value::Table(telegram)) = table.get_mut("telegram") {
+            for (key, ids) in [
+                ("allowed_chat_ids", &mut legacy.allowed),
+                ("private_group_ids", &mut legacy.private),
+            ] {
+                if let Some(value) = telegram.remove(key) {
+                    *ids = chat_ids(value, &format!("telegram.{key}"))?;
+                    found = true;
+                }
+            }
+        }
+        if let Some(toml::Value::Table(models)) = table.get_mut("models") {
+            for (model_key, model) in models.iter_mut() {
+                if let toml::Value::Table(model) = model
+                    && let Some(value) = model.remove("telegram_chat_ids")
+                {
+                    let place = format!("models.{model_key}.telegram_chat_ids");
+                    legacy
+                        .pins
+                        .push((model_key.clone(), chat_ids(value, &place)?));
+                    found = true;
+                }
+            }
+        }
+        Ok(found.then_some(legacy))
+    }
+
+    /// Adds the chats to `[telegram.chats]`, keeping any entry it already
+    /// has. A private marking of a chat that was neither approved nor pinned
+    /// is dropped: it approved nothing before either.
+    fn merge_into(self, telegram: &mut TelegramConfig) -> Result<(), ConfigError> {
+        for chat_id in self.allowed {
+            telegram.allow(chat_id);
+        }
+        let mut problems = Vec::new();
+        for (model_key, chat_ids) in self.pins {
+            for chat_id in chat_ids {
+                match telegram.pinned_model(chat_id) {
+                    Some(previous) if previous != model_key => problems.push(format!(
+                        "chat_id {chat_id} is pinned to both \"{previous}\" and \"{model_key}\" — a room can be pinned to at most one model"
+                    )),
+                    _ => telegram.pin(chat_id, &model_key),
+                }
+            }
+        }
+        for chat_id in self.private {
+            telegram.set_access(chat_id, Access::Private);
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(ConfigError::Invalid(problems))
+        }
+    }
+}
+
+fn chat_ids(value: toml::Value, place: &str) -> Result<Vec<i64>, ConfigError> {
+    value
+        .as_array()
+        .and_then(|items| items.iter().map(toml::Value::as_integer).collect())
+        .ok_or_else(|| ConfigError::Invalid(vec![format!("{place} must be a list of chat ids")]))
 }
 
 pub fn save(config: &Config) -> Result<(), ConfigError> {
@@ -1154,14 +1423,13 @@ pub mod secrets {
 mod tests {
     use super::*;
 
-    fn model(wire_format: WireFormat, base_url: Option<&str>, chat_ids: &[i64]) -> ModelConfig {
+    fn model(wire_format: WireFormat, base_url: Option<&str>) -> ModelConfig {
         ModelConfig {
             wire_format,
             model_name: "m".into(),
             base_url: base_url.map(Into::into),
             allow_insecure_http: false,
             api_key_secret: (wire_format != WireFormat::Compat).then(|| "test_api_key".to_string()),
-            telegram_chat_ids: chat_ids.to_vec(),
             thinking: ThinkingLevel::default(),
             max_effort: None,
             off_effort: None,
@@ -1191,25 +1459,25 @@ mod tests {
 
     #[test]
     fn valid_config_passes() {
-        let c = config(
+        let mut c = config(
             &[
-                ("claude", model(WireFormat::Anthropic, None, &[1])),
+                ("claude", model(WireFormat::Anthropic, None)),
                 (
                     "ollama",
-                    model(WireFormat::Compat, Some("http://localhost:11434/v1"), &[2]),
+                    model(WireFormat::Compat, Some("http://localhost:11434/v1")),
                 ),
             ],
             "claude",
         );
+        c.telegram.pin(1, "claude");
+        c.telegram.pin(-2, "ollama");
+        c.telegram.allow(-3);
         assert!(c.validate().is_ok());
     }
 
     #[test]
     fn missing_default_model_is_reported() {
-        let c = config(
-            &[("claude", model(WireFormat::Anthropic, None, &[]))],
-            "gone",
-        );
+        let c = config(&[("claude", model(WireFormat::Anthropic, None))], "gone");
         let p = problems(&c);
         assert_eq!(p.len(), 1);
         assert!(p[0].contains("default_model"), "{p:?}");
@@ -1217,44 +1485,217 @@ mod tests {
 
     #[test]
     fn compat_without_base_url_is_reported() {
-        let c = config(&[("x", model(WireFormat::Compat, None, &[]))], "x");
+        let c = config(&[("x", model(WireFormat::Compat, None))], "x");
         let p = problems(&c);
         assert_eq!(p.len(), 1);
         assert!(p[0].contains("base_url"), "{p:?}");
     }
 
     #[test]
-    fn duplicate_room_pin_is_reported() {
-        let c = config(
-            &[
-                ("a", model(WireFormat::Anthropic, None, &[42])),
-                ("b", model(WireFormat::Responses, None, &[42])),
-            ],
-            "a",
+    fn chats_must_be_private_when_direct_and_pinned_to_a_defined_model() {
+        let mut c = config(&[("a", model(WireFormat::Anthropic, None))], "a");
+        c.telegram.chats.insert(
+            42,
+            ChatConfig {
+                access: Access::Shared,
+                model: None,
+            },
         );
+        c.telegram.pin(-7, "gone");
         let p = problems(&c);
-        assert_eq!(p.len(), 1);
-        assert!(p[0].contains("42"), "{p:?}");
+        assert_eq!(p.len(), 2, "{p:?}");
+        assert!(p[0].contains("-7") && p[0].contains("\"gone\""), "{p:?}");
+        assert!(p[1].contains("42") && p[1].contains("private"), "{p:?}");
     }
 
     #[test]
     fn all_problems_reported_at_once() {
-        let c = config(
+        let mut c = config(
             &[
-                ("a", model(WireFormat::Compat, None, &[7])),
-                ("b", model(WireFormat::Anthropic, None, &[7])),
+                ("a", model(WireFormat::Compat, None)),
+                ("b", model(WireFormat::Anthropic, None)),
             ],
             "missing",
         );
+        c.telegram.pin(7, "c");
         assert_eq!(problems(&c).len(), 3);
     }
 
     #[test]
+    fn chats_read_both_forms_and_write_pins_as_tables() {
+        let text = r#"
+default_model = "claude"
+
+[models.claude]
+wire_format = "anthropic"
+model_name = "m"
+api_key_secret = "k"
+
+[telegram]
+owner_user_ids = [712753055]
+
+[telegram.chats]
+-5474544288 = { access = "private", model = "claude" }
+-5130869888 = "shared"
+712753055 = "private"
+"#;
+        let (c, upgraded) = parse(text).unwrap();
+        assert!(!upgraded);
+        assert!(c.validate().is_ok());
+        assert_eq!(c.telegram.access(-5130869888), Some(Access::Shared));
+        assert_eq!(c.telegram.access(712753055), Some(Access::Private));
+        assert_eq!(c.telegram.pinned_model(-5474544288), Some("claude"));
+        assert_eq!(c.telegram.access(-5474544288), Some(Access::Private));
+
+        let written = toml::to_string_pretty(&c).unwrap();
+        assert!(
+            written
+                .contains("[telegram.chats]\n-5130869888 = \"shared\"\n712753055 = \"private\"\n"),
+            "{written}"
+        );
+        assert!(
+            written.contains(
+                "[telegram.chats.-5474544288]\naccess = \"private\"\nmodel = \"claude\"\n"
+            ),
+            "{written}"
+        );
+        let (back, _) = parse(&written).unwrap();
+        assert_eq!(back.telegram.chats, c.telegram.chats);
+    }
+
+    #[test]
+    fn a_chat_entry_names_what_it_accepts() {
+        for (entry, expected) in [
+            (
+                "-1 = \"public\"",
+                "unknown variant `public`, expected `private` or `shared`",
+            ),
+            ("-1 = { model = \"x\" }", "missing field `access`"),
+            (
+                "-1 = { access = \"shared\", modle = \"x\" }",
+                "unknown field `modle`",
+            ),
+            (
+                "-1 = 3",
+                "\"private\", \"shared\", or { access = ..., model = ... }",
+            ),
+        ] {
+            let text = format!("default_model = \"a\"\n[models]\n[telegram.chats]\n{entry}\n");
+            let error = parse(&text).unwrap_err().to_string();
+            assert!(error.contains(expected), "{entry}: {error}");
+        }
+    }
+
+    #[test]
+    fn chat_lists_of_older_versions_move_into_chats() {
+        let text = r#"
+default_model = "claude"
+
+[models.claude]
+wire_format = "anthropic"
+model_name = "m"
+api_key_secret = "k"
+telegram_chat_ids = [-300]
+
+[models.gpt]
+wire_format = "responses"
+model_name = "m"
+api_key_secret = "k"
+telegram_chat_ids = []
+
+[telegram]
+allowed_chat_ids = [712753055, -100, -200]
+owner_user_ids = [712753055]
+private_group_ids = [-100, -300, -999]
+"#;
+        let (c, upgraded) = parse(text).unwrap();
+        assert!(upgraded);
+        assert!(c.validate().is_ok());
+        let chats = c
+            .telegram
+            .chats
+            .iter()
+            .map(|(id, chat)| (*id, chat.access, chat.model.as_deref()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            chats,
+            [
+                (-300, Access::Private, Some("claude")),
+                (-200, Access::Shared, None),
+                (-100, Access::Private, None),
+                (712753055, Access::Private, None),
+            ],
+            "-999 was marked private but never approved"
+        );
+        let written = toml::to_string_pretty(&c).unwrap();
+        for old in ["allowed_chat_ids", "private_group_ids", "telegram_chat_ids"] {
+            assert!(!written.contains(old), "{written}");
+        }
+    }
+
+    #[test]
+    fn a_chat_pinned_to_two_models_by_an_older_version_is_reported() {
+        let text = r#"
+default_model = "a"
+[models.a]
+wire_format = "compat"
+model_name = "m"
+telegram_chat_ids = [42]
+[models.b]
+wire_format = "compat"
+model_name = "m"
+telegram_chat_ids = [42]
+"#;
+        let error = parse(text).unwrap_err().to_string();
+        assert!(
+            error.contains("chat_id 42 is pinned to both \"a\" and \"b\""),
+            "{error}"
+        );
+        let error = parse("default_model = \"a\"\n[telegram]\nallowed_chat_ids = \"-1\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("telegram.allowed_chat_ids must be a list of chat ids"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn the_chat_entry_moves_and_keeps_its_approval_without_a_pin() {
+        let mut telegram = TelegramConfig::default();
+        assert!(telegram.allow(-1));
+        assert!(!telegram.allow(-1));
+        assert!(telegram.allow(5));
+        assert_eq!(telegram.access(5), Some(Access::Private));
+        assert!(
+            !telegram.set_access(-9, Access::Private),
+            "-9 is not approved"
+        );
+        assert!(!telegram.is_allowed(-9));
+        assert!(telegram.set_access(-1, Access::Private));
+        assert!(!telegram.set_access(-1, Access::Private));
+
+        telegram.pin(-1, "gpt");
+        telegram.allow(-2);
+        assert!(
+            telegram.move_chat(-1, -2),
+            "replaces the new id's fresh entry"
+        );
+        assert!(!telegram.move_chat(-1, -3));
+        assert_eq!(telegram.access(-2), Some(Access::Private));
+        assert_eq!(telegram.unpin(-2).as_deref(), Some("gpt"));
+        assert_eq!(telegram.unpin(-2), None);
+        assert!(telegram.is_allowed(-2));
+        assert!(telegram.remove(-2).is_some());
+        assert!(!telegram.is_allowed(-2));
+    }
+
+    #[test]
     fn empty_model_fields_and_missing_secrets_are_aggregated() {
-        let mut missing = model(WireFormat::Anthropic, Some("   "), &[]);
+        let mut missing = model(WireFormat::Anthropic, Some("   "));
         missing.model_name = "  ".to_string();
         missing.api_key_secret = None;
-        let mut empty = model(WireFormat::Compat, Some("https://provider.example/v1"), &[]);
+        let mut empty = model(WireFormat::Compat, Some("https://provider.example/v1"));
         empty.api_key_secret = Some("\t".to_string());
         let c = config(&[("missing", missing), ("empty", empty)], "missing");
 
@@ -1285,8 +1726,8 @@ mod tests {
     fn model_keys_must_roundtrip_through_single_token_commands() {
         let c = config(
             &[
-                ("", model(WireFormat::Anthropic, None, &[])),
-                ("two words", model(WireFormat::Anthropic, None, &[])),
+                ("", model(WireFormat::Anthropic, None)),
+                ("two words", model(WireFormat::Anthropic, None)),
             ],
             "",
         );
@@ -1304,7 +1745,7 @@ mod tests {
     #[test]
     fn internal_secret_marker_prefix_is_reserved() {
         let reserved = "__tellm_prefer_credentials_file__:openai_api_key";
-        let mut configured = model(WireFormat::Responses, None, &[]);
+        let mut configured = model(WireFormat::Responses, None);
         configured.api_key_secret = Some(reserved.to_string());
         let c = config(&[("openai", configured)], "openai");
 
@@ -1323,12 +1764,8 @@ mod tests {
 
     #[test]
     fn credentialed_custom_url_requires_https_but_keyless_loopback_is_allowed() {
-        let credentialed = model(
-            WireFormat::Responses,
-            Some("http://provider.example/v1"),
-            &[],
-        );
-        let keyless_loopback = model(WireFormat::Compat, Some("http://127.0.0.1:11434/v1"), &[]);
+        let credentialed = model(WireFormat::Responses, Some("http://provider.example/v1"));
+        let keyless_loopback = model(WireFormat::Compat, Some("http://127.0.0.1:11434/v1"));
         let c = config(
             &[("credentialed", credentialed), ("ollama", keyless_loopback)],
             "credentialed",
@@ -1342,11 +1779,7 @@ mod tests {
 
     #[test]
     fn keyless_remote_http_endpoint_requires_explicit_opt_in() {
-        let mut remote = model(
-            WireFormat::Compat,
-            Some("http://192.168.1.20:11434/v1"),
-            &[],
-        );
+        let mut remote = model(WireFormat::Compat, Some("http://192.168.1.20:11434/v1"));
         let c = config(&[("remote", remote.clone())], "remote");
 
         let p = problems(&c);
@@ -1360,11 +1793,7 @@ mod tests {
 
     #[test]
     fn insecure_http_opt_in_never_permits_credentials() {
-        let mut credentialed = model(
-            WireFormat::Compat,
-            Some("http://192.168.1.20:11434/v1"),
-            &[],
-        );
+        let mut credentialed = model(WireFormat::Compat, Some("http://192.168.1.20:11434/v1"));
         credentialed.api_key_secret = Some("ollama_api_key".to_string());
         credentialed.allow_insecure_http = true;
 
@@ -1376,7 +1805,7 @@ mod tests {
 
     #[test]
     fn insecure_http_opt_in_does_not_permit_other_schemes() {
-        let mut remote = model(WireFormat::Compat, Some("ftp://192.168.1.20:11434/v1"), &[]);
+        let mut remote = model(WireFormat::Compat, Some("ftp://192.168.1.20:11434/v1"));
         remote.allow_insecure_http = true;
 
         let p = problems(&config(&[("remote", remote)], "remote"));
@@ -1390,11 +1819,7 @@ mod tests {
         let c = config(
             &[(
                 "proxy",
-                model(
-                    WireFormat::Responses,
-                    Some("HTTPS://provider.example/v1"),
-                    &[],
-                ),
+                model(WireFormat::Responses, Some("HTTPS://provider.example/v1")),
             )],
             "proxy",
         );
@@ -1406,16 +1831,12 @@ mod tests {
     fn malformed_urls_and_embedded_credentials_are_rejected() {
         let c = config(
             &[
-                (
-                    "malformed",
-                    model(WireFormat::Responses, Some("https://"), &[]),
-                ),
+                ("malformed", model(WireFormat::Responses, Some("https://"))),
                 (
                     "embedded",
                     model(
                         WireFormat::Responses,
                         Some("https://user:password@provider.example/v1"),
-                        &[],
                     ),
                 ),
             ],
@@ -1437,10 +1858,8 @@ mod tests {
 
     #[test]
     fn config_roundtrips_through_toml() {
-        let c = config(
-            &[("claude", model(WireFormat::Anthropic, None, &[1, 2]))],
-            "claude",
-        );
+        let mut c = config(&[("claude", model(WireFormat::Anthropic, None))], "claude");
+        c.telegram.pin(1, "claude");
         let text = toml::to_string_pretty(&c).unwrap();
         assert!(!text.contains("allow_insecure_http"));
         assert!(!text.contains("max_effort"), "{text}");
@@ -1449,7 +1868,7 @@ mod tests {
         let back: Config = toml::from_str(&text).unwrap();
         assert!(back.validate().is_ok());
         assert_eq!(back.default_model, "claude");
-        assert_eq!(back.models["claude"].telegram_chat_ids, vec![1, 2]);
+        assert_eq!(back.telegram.pinned_model(1), Some("claude"));
         assert!(!back.models["claude"].allow_insecure_http);
         assert_eq!(back.models["claude"].max_effort, None);
         assert_eq!(back.models["claude"].off_effort, None);
@@ -1457,7 +1876,7 @@ mod tests {
 
     #[test]
     fn max_effort_roundtrips_through_toml_and_is_optional() {
-        let mut gpt = model(WireFormat::Responses, None, &[]);
+        let mut gpt = model(WireFormat::Responses, None);
         gpt.max_effort = Some("max".to_string());
         let c = config(&[("gpt", gpt)], "gpt");
 
@@ -1480,7 +1899,7 @@ mod tests {
     #[test]
     fn max_effort_must_be_one_token() {
         for bad in ["", " ", "x high", "max\n"] {
-            let mut gpt = model(WireFormat::Responses, None, &[]);
+            let mut gpt = model(WireFormat::Responses, None);
             gpt.max_effort = Some(bad.to_string());
             let c = config(&[("gpt", gpt)], "gpt");
 
@@ -1493,7 +1912,7 @@ mod tests {
 
     #[test]
     fn off_effort_roundtrips_through_toml_and_is_optional() {
-        let mut meta = model(WireFormat::Responses, None, &[]);
+        let mut meta = model(WireFormat::Responses, None);
         meta.off_effort = Some("minimal".to_string());
         let c = config(&[("meta", meta)], "meta");
 
@@ -1515,7 +1934,7 @@ mod tests {
 
     #[test]
     fn max_output_tokens_roundtrips_through_toml_and_is_optional() {
-        let mut claude = model(WireFormat::Anthropic, None, &[]);
+        let mut claude = model(WireFormat::Anthropic, None);
         claude.max_output_tokens = Some(21_000);
         let c = config(&[("claude", claude)], "claude");
 
@@ -1537,7 +1956,7 @@ mod tests {
 
     #[test]
     fn price_roundtrips_through_toml_as_a_model_subtable_and_is_optional() {
-        let mut gpt = model(WireFormat::Responses, None, &[]);
+        let mut gpt = model(WireFormat::Responses, None);
         gpt.price = Some(ModelPrice {
             input: 8.0,
             cached_input: Some(0.4),
@@ -1573,7 +1992,7 @@ mod tests {
 
     #[test]
     fn price_values_must_be_finite_and_non_negative() {
-        let mut gpt = model(WireFormat::Responses, None, &[]);
+        let mut gpt = model(WireFormat::Responses, None);
         gpt.price = Some(ModelPrice {
             input: -1.0,
             cached_input: Some(f64::NAN),
@@ -1626,7 +2045,7 @@ mod tests {
 
     #[test]
     fn max_output_tokens_must_be_positive_and_on_an_anthropic_model() {
-        let mut claude = model(WireFormat::Anthropic, None, &[]);
+        let mut claude = model(WireFormat::Anthropic, None);
         claude.max_output_tokens = Some(0);
         let p = problems(&config(&[("claude", claude)], "claude"));
         assert_eq!(p.len(), 1, "{p:?}");
@@ -1635,7 +2054,7 @@ mod tests {
         // The other wire formats send no output limit, so the setting would
         // be silently ignored there.
         for wire_format in [WireFormat::Responses, WireFormat::Gemini] {
-            let mut other = model(wire_format, None, &[]);
+            let mut other = model(wire_format, None);
             other.max_output_tokens = Some(21_000);
             let p = problems(&config(&[("other", other)], "other"));
             assert_eq!(p.len(), 1, "{wire_format:?}: {p:?}");
@@ -1646,7 +2065,7 @@ mod tests {
     #[test]
     fn off_effort_must_be_one_token() {
         for bad in ["", " ", "very low", "none\n"] {
-            let mut gpt = model(WireFormat::Responses, None, &[]);
+            let mut gpt = model(WireFormat::Responses, None);
             gpt.off_effort = Some(bad.to_string());
             let c = config(&[("gpt", gpt)], "gpt");
 
@@ -1659,7 +2078,7 @@ mod tests {
 
     #[test]
     fn insecure_http_opt_in_roundtrips_through_toml() {
-        let mut remote = model(WireFormat::Compat, Some("http://ollama.lan:11434/v1"), &[]);
+        let mut remote = model(WireFormat::Compat, Some("http://ollama.lan:11434/v1"));
         remote.allow_insecure_http = true;
         let c = config(&[("ollama", remote)], "ollama");
 

@@ -717,13 +717,15 @@ already saved, ignoring case, is not added twice), `/forget N` (`#N` also
 accepted),
 `/ollama unload` to unload local Ollama models invoked by this tellm process,
 and `/allow CHAT_ID` / `/deny CHAT_ID` from any owner, and `/pair CODE`.
-If a chat id appears in a model's `telegram_chat_ids`, that model is the
+If a chat's `[telegram.chats]` entry names a `model`, that model is the
 locked room model: `/model` shows the pin, `/model KEY` refuses, `/help`
 notes the pin, and any stored `rooms.toml` model selection is ignored for that
 chat. Plain `/model KEY` is intentionally lighter-weight: it writes the room's
-selection to `rooms.toml` and leaves `telegram_chat_ids` empty. Use `/model pin
+selection to `rooms.toml` and leaves the entry unpinned. Use `/model pin
 KEY` only when a Telegram room should always be locked to that model across
-restart and local room-setting changes. A stored selection whose model is no longer in
+restart and local room-setting changes. `/model unpin` clears only the pin:
+the chat stays approved. A pin naming a model that isn't under `[models]` is
+a config error at startup. A stored selection whose model is no longer in
 config.toml (removed or renamed) is ignored the same way: the room uses
 `default_model`, and `/model` shows it as the default, until a model with
 that key is configured again.
@@ -793,9 +795,9 @@ that key is configured again.
   only commands and replies to its messages.
 - Registered owners can approve or revoke rooms from any chat they are in:
   `/allow CHAT_ID` adds the
-  chat to `allowed_chat_ids`, persists config, and takes effect immediately;
-  `/deny CHAT_ID` removes `allowed_chat_ids`, the private marking and model
-  pins for the chat,
+  chat to `[telegram.chats]` with its default access, persists config, and
+  takes effect immediately; `/deny CHAT_ID` removes the chat's entry, and with
+  it the private marking and model pin,
   cancels and drops that room's queued/in-flight work, clears its room state,
   persists config/rooms, and takes effect before any stale result can be sent
   or committed. Live revocation and worker cancellation happen before waiting
@@ -832,8 +834,8 @@ replies to its messages, not @mentions (checked 2026-11-28 against
 core.telegram.org/bots/features#privacy-mode). So tellm does the filtering
 itself.
 
-- Marking: `telegram.private_group_ids` in `config.toml` lists the private
-  groups. `/group` shows whether the chat is shared or private (anyone);
+- Marking: each approved chat's `[telegram.chats]` entry says `"private"`
+  or `"shared"`; a group starts shared when it is approved. `/group` shows whether the chat is shared or private (anyone);
   `/group private` and `/group shared` are owner-gated like `/allow` and
   persist the config. Direct chats (positive chat ids) are always private.
   When a group is approved, after the model picker it is asked "Who will use
@@ -898,8 +900,18 @@ itself.
   fallback.
 - Non-secrets: human-editable TOML at `dirs::config_dir()/tellm/config.toml`.
   tellm reads it once at startup, so hand edits take effect at the next
-  start. The runtime writes it only for `/allow`, `/deny`, pairing, an
-  owner's group add, and `/model pin|unpin|add`. Each of those re-reads the
+  start. Each chat tellm answers in has one entry under `[telegram.chats]`,
+  keyed by chat id: its access, `"private"` or `"shared"`, written alone, or
+  a table `{ access, model }` when the chat is pinned. One entry per chat
+  means approving, marking, pinning and forgetting a chat each change one
+  place, and a chat can't be approved in one list and pinned in another. A
+  config from tellm 0.7 or older (`telegram.allowed_chat_ids`,
+  `telegram.private_group_ids`, and each model's `telegram_chat_ids`) is
+  converted at startup and written back once it validates; a private marking
+  of a chat that was neither approved nor pinned is dropped, since it
+  approved nothing. The runtime writes the file only for `/allow`, `/deny`,
+  pairing, an owner's group add, `/group private|shared`, the bot's removal
+  from a group, a group's move to a new id, and `/model pin|unpin|add`. Each of those re-reads the
   file and applies just its own change to what is on disk, so edits made
   while tellm runs are kept; a file that no longer parses is left alone and
   the command fails. Comments are not kept, because the file is written back

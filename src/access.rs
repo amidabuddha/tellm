@@ -40,28 +40,14 @@ impl AccessTime {
 pub struct AccessConfig {
     pub allowed_chat_ids: BTreeSet<i64>,
     pub owner_user_ids: BTreeSet<i64>,
-    pub pinned_chat_ids: BTreeSet<i64>,
 }
 
 impl AccessConfig {
     pub fn from_config(config: &Config) -> Self {
-        let pinned_chat_ids = config
-            .models
-            .values()
-            .flat_map(|model| model.telegram_chat_ids.iter().copied())
-            .collect::<BTreeSet<_>>();
         Self {
-            allowed_chat_ids: config.telegram.allowed_chat_ids.iter().copied().collect(),
+            allowed_chat_ids: config.telegram.chats.keys().copied().collect(),
             owner_user_ids: config.telegram.owner_user_ids.iter().copied().collect(),
-            pinned_chat_ids,
         }
-    }
-
-    fn effective_allowed(&self) -> BTreeSet<i64> {
-        self.allowed_chat_ids
-            .union(&self.pinned_chat_ids)
-            .copied()
-            .collect()
     }
 }
 
@@ -149,7 +135,7 @@ impl AccessControl {
         code_generator: impl FnMut() -> String + Send + 'static,
     ) -> Self {
         Self {
-            allowed_chat_ids: config.effective_allowed(),
+            allowed_chat_ids: config.allowed_chat_ids,
             owner_user_ids: config.owner_user_ids,
             pending: BTreeMap::new(),
             attempts: BTreeMap::new(),
@@ -406,14 +392,13 @@ mod tests {
     use tellm_config::{Config, ModelConfig, TelegramConfig, WireFormat};
     use tellm_core::ThinkingLevel;
 
-    fn model(wire_format: WireFormat, base_url: Option<&str>, chat_ids: &[i64]) -> ModelConfig {
+    fn model(wire_format: WireFormat, base_url: Option<&str>) -> ModelConfig {
         ModelConfig {
             wire_format,
             model_name: "m".into(),
             base_url: base_url.map(Into::into),
             allow_insecure_http: false,
             api_key_secret: None,
-            telegram_chat_ids: chat_ids.to_vec(),
             thinking: ThinkingLevel::default(),
             max_effort: None,
             off_effort: None,
@@ -501,10 +486,8 @@ mod tests {
 
     #[test]
     fn pinned_chats_count_as_allowed() {
-        let c = config(
-            &[("claude", model(WireFormat::Anthropic, None, &[42]))],
-            "claude",
-        );
+        let mut c = config(&[("claude", model(WireFormat::Anthropic, None))], "claude");
+        c.telegram.pin(42, "claude");
         let config = AccessConfig::from_config(&c);
         let mut access = access_with_codes(config, &["123456"]);
 
