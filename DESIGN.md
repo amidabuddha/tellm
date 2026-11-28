@@ -792,7 +792,11 @@ that key is configured again.
   mode is on (getMe's `can_read_all_group_messages` is false; checked
   2026-11-28 against core.telegram.org/bots/api#user), a group's setup
   message and the console say so: unless the bot is an admin there, it gets
-  only commands and replies to its messages.
+  only commands and replies to its messages. Both advise making the bot an
+  admin, which needs no re-add: a privacy-mode change reaches only groups
+  the bot is added to afterwards (checked 2026-11-29 against
+  core.telegram.org/bots/features#privacy-mode), and re-adding the bot
+  forgets the group.
 - Registered owners can approve or revoke rooms from any chat they are in:
   `/allow CHAT_ID` adds the
   chat to `[telegram.chats]` with its default access, persists config, and

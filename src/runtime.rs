@@ -3419,12 +3419,12 @@ fn print_group_privacy_hints(chat_ids: &BTreeSet<i64>) {
     );
 }
 
-const PRIVACY_MODE_ACTION: &str = "unless the bot is an admin in a group, it gets only commands and replies to its messages there; turn privacy mode off with BotFather /setprivacy, then remove the bot from each group and add it again";
+const PRIVACY_MODE_ACTION: &str = "unless the bot is an admin in a group, it gets only commands and replies to its messages there; make it an admin in each group, or turn privacy mode off with BotFather /setprivacy, which reaches only groups the bot is added to afterwards";
 
 /// The group-chat line in the room setup message while privacy mode is on.
 const PRIVACY_MODE_NOTE: &str = "My privacy mode is on, so unless I'm an admin here I only see \
-commands and replies to my messages, not @mentions or anything else. To fix it, turn privacy \
-mode off in BotFather (/setprivacy), then remove me from this group and add me again.";
+commands and replies to my messages, not @mentions or anything else. To fix it, make me an \
+admin in this group.";
 
 /// Logs that a group the bot joined is limited by privacy mode, when getMe
 /// said it is on.
@@ -5534,7 +5534,11 @@ mod tests {
 
         assert!(hint.contains("chat_id=-100"));
         assert!(hint.contains("/setprivacy"));
-        assert!(hint.contains("add it again"));
+        assert!(hint.contains("make it an admin"));
+        assert!(
+            !hint.contains("remove"),
+            "re-adding the bot forgets the group"
+        );
     }
 
     #[test]
