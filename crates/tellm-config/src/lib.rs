@@ -1532,30 +1532,31 @@ model_name = "m"
 api_key_secret = "k"
 
 [telegram]
-owner_user_ids = [712753055]
+owner_user_ids = [123456789]
 
 [telegram.chats]
--5474544288 = { access = "private", model = "claude" }
--5130869888 = "shared"
-712753055 = "private"
+-1002222222222 = { access = "private", model = "claude" }
+-1001111111111 = "shared"
+123456789 = "private"
 "#;
         let (c, upgraded) = parse(text).unwrap();
         assert!(!upgraded);
         assert!(c.validate().is_ok());
-        assert_eq!(c.telegram.access(-5130869888), Some(Access::Shared));
-        assert_eq!(c.telegram.access(712753055), Some(Access::Private));
-        assert_eq!(c.telegram.pinned_model(-5474544288), Some("claude"));
-        assert_eq!(c.telegram.access(-5474544288), Some(Access::Private));
+        assert_eq!(c.telegram.access(-1001111111111), Some(Access::Shared));
+        assert_eq!(c.telegram.access(123456789), Some(Access::Private));
+        assert_eq!(c.telegram.pinned_model(-1002222222222), Some("claude"));
+        assert_eq!(c.telegram.access(-1002222222222), Some(Access::Private));
 
         let written = toml::to_string_pretty(&c).unwrap();
         assert!(
-            written
-                .contains("[telegram.chats]\n-5130869888 = \"shared\"\n712753055 = \"private\"\n"),
+            written.contains(
+                "[telegram.chats]\n-1001111111111 = \"shared\"\n123456789 = \"private\"\n"
+            ),
             "{written}"
         );
         assert!(
             written.contains(
-                "[telegram.chats.-5474544288]\naccess = \"private\"\nmodel = \"claude\"\n"
+                "[telegram.chats.-1002222222222]\naccess = \"private\"\nmodel = \"claude\"\n"
             ),
             "{written}"
         );
@@ -1604,8 +1605,8 @@ api_key_secret = "k"
 telegram_chat_ids = []
 
 [telegram]
-allowed_chat_ids = [712753055, -100, -200]
-owner_user_ids = [712753055]
+allowed_chat_ids = [123456789, -100, -200]
+owner_user_ids = [123456789]
 private_group_ids = [-100, -300, -999]
 "#;
         let (c, upgraded) = parse(text).unwrap();
@@ -1623,7 +1624,7 @@ private_group_ids = [-100, -300, -999]
                 (-300, Access::Private, Some("claude")),
                 (-200, Access::Shared, None),
                 (-100, Access::Private, None),
-                (712753055, Access::Private, None),
+                (123456789, Access::Private, None),
             ],
             "-999 was marked private but never approved"
         );
