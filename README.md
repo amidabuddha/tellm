@@ -324,6 +324,8 @@ second paid request.
   [Install](#install) and [Build from source](#build-from-source).
 - **macOS says it can't verify the developer:** the release binaries aren't
   notarized; clear the download mark as shown under [Install](#install).
+- **Certificate errors on Linux:** tellm trusts the system's CA certificates,
+  so install them (`ca-certificates` on Debian, Ubuntu and Fedora).
 - **Logs:** each update is logged with its chat id and route, never with the
   message content.
 

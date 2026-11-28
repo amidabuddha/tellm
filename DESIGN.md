@@ -1032,6 +1032,12 @@ are written. Network fallback chains get a small mocked-Telegram harness.
   Linux GNU x86_64/arm64, Windows x86_64) plus SHA-256 checksums. rustls keeps
   provider transport free of OpenSSL linkage; the GNU Linux builds retain their
   normal glibc runtime dependency and are not described as fully static.
+- TLS is reqwest's rustls stack: the aws-lc-rs crypto provider, and server
+  certificates checked against the operating system's trust store (Keychain
+  on macOS, the Windows certificate store, the system CA bundle on Linux)
+  rather than a root list built into the binary. A certificate the system
+  trusts, such as a company proxy's, therefore works, and a Linux host needs
+  its CA certificates package installed.
 - The macOS binaries carry no Developer ID signature and are not notarized:
   the Apple Silicon one has only the linker's ad-hoc signature and the Intel
   one is unsigned. macOS therefore blocks a browser-downloaded copy until the
