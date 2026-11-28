@@ -68,7 +68,7 @@ then prints a pairing code. Send `/pair CODE` to your bot and you're done.
 
 ### Build from source
 
-You need Git and Rust 1.88 or newer.
+You need Git and Rust 1.100 or newer (`rustup update` gets it).
 
 ```sh
 git clone https://github.com/amidabuddha/tellm.git

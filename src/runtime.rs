@@ -1212,15 +1212,9 @@ fn spawn_chat_worker(
 
 /// Lowers the counter by `n`, stopping at zero.
 fn saturating_sub(counter: &AtomicUsize, n: usize) {
-    let mut current = counter.load(Ordering::Acquire);
-    while let Err(actual) = counter.compare_exchange_weak(
-        current,
-        current.saturating_sub(n),
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ) {
-        current = actual;
-    }
+    let _ = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+        Some(count.saturating_sub(n))
+    });
 }
 
 /// How many queued messages one handled message stands for: an album's

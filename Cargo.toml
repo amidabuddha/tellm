@@ -8,8 +8,9 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/amidabuddha/tellm"
 authors = ["Stefan"]
-# Floor set by let-chains, stabilized in 1.88 for edition 2024.
-rust-version = "1.88"
+# The stable release when the toolchain was last updated; CI checks that the
+# code builds on it. Raise it together with the local toolchain.
+rust-version = "1.100"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
