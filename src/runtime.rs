@@ -1365,9 +1365,10 @@ async fn announce_newcomers(
 
 /// A button press, queued as a message carrying the button's command. It
 /// runs as if its presser had typed the command, but answers in the press
-/// itself where it can: a refusal or "already" shows only to the presser,
-/// and a choice that changes something removes the buttons, which would be
-/// stale, and replies as the command does.
+/// itself where it can: a refusal shows only to the presser. A choice that
+/// changes something removes the buttons, which would be stale, and replies
+/// as the command does; pressing the checked choice keeps it and removes
+/// the buttons too, with only a brief note to the presser.
 async fn handle_button(
     chat_id: i64,
     message: IncomingMessage,
@@ -1388,16 +1389,7 @@ async fn handle_button(
             action @ (CommandAction::SetModel { .. } | CommandAction::SetGroupPrivate { .. }),
         ) => {
             let _ = handles.telegram.answer_button(query_id, None, false).await;
-            if let Err(error) = handles
-                .telegram
-                .edit_buttons(chat_id, message.message_id, &[])
-                .await
-            {
-                log::debug!(
-                    target: "tellm::telegram",
-                    "removing pressed buttons failed chat_id={chat_id} error=\"{error}\""
-                );
-            }
+            remove_buttons(chat_id, message.message_id, handles).await;
             let handled = handle_command(chat_id, action, handles, cancelled).await;
             if worker_can_reply(chat_id, handles, cancelled).await {
                 sync_menus(chat_id, handles).await;
@@ -1405,7 +1397,8 @@ async fn handle_button(
             return handled;
         }
         Route::Command(CommandAction::ModelUnchanged { model_key }) => {
-            (format!("Already using {model_key}."), false)
+            remove_buttons(chat_id, message.message_id, handles).await;
+            (format!("Keeping {model_key}."), false)
         }
         Route::Command(CommandAction::Reject { reason }) => (button_reject_text(reason), true),
         _ => ("This button no longer works.".to_string(), false),
@@ -1415,6 +1408,21 @@ async fn handle_button(
         .answer_button(query_id, Some(&answer), alert)
         .await
         .map_err(|error| error.to_string())
+}
+
+/// Removes the buttons under a message once its choice is made. A failure
+/// only leaves stale buttons, which still run their commands.
+async fn remove_buttons(chat_id: i64, message_id: i64, handles: &RuntimeHandles) {
+    if let Err(error) = handles
+        .telegram
+        .edit_buttons(chat_id, message_id, &[])
+        .await
+    {
+        log::debug!(
+            target: "tellm::telegram",
+            "removing pressed buttons failed chat_id={chat_id} error=\"{error}\""
+        );
+    }
 }
 
 fn button_reject_text(reason: CommandReject) -> String {
@@ -5387,8 +5395,14 @@ mod tests {
             .unwrap();
         assert_eq!(
             request_bodies(&telegram, "answerCallbackQuery")[1]["text"],
-            serde_json::json!("Already using local.")
+            serde_json::json!("Keeping local.")
         );
+        assert_eq!(
+            request_bodies(&telegram, "editMessageReplyMarkup").len(),
+            1,
+            "pressing the checked model keeps it and closes the picker"
+        );
+        assert!(sent_texts(&telegram).is_empty());
 
         handle_allowed_message(
             GROUP,
@@ -5407,12 +5421,12 @@ mod tests {
             serde_json::json!({ "callback_query_id": "query-7" })
         );
         assert_eq!(
-            request_bodies(&telegram, "editMessageReplyMarkup"),
-            [serde_json::json!({
+            request_bodies(&telegram, "editMessageReplyMarkup")[1],
+            serde_json::json!({
                 "chat_id": GROUP,
                 "message_id": 30,
                 "reply_markup": { "inline_keyboard": [] }
-            })],
+            }),
             "the chosen buttons go away"
         );
         assert_eq!(

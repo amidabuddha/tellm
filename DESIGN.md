@@ -637,9 +637,10 @@ calls a billing API and never fetches prices.
   runs in order and under the same rules as the typed command (a shared
   group's owner-only commands, owner gates, pins). It is answered in the
   press itself where it can: a refusal shows only to the presser, as a
-  dialog, and "already" as a brief note. A choice that changes something
-  removes the message's buttons, which would be stale, and replies as the
-  command does. A press in a chat that isn't approved, or under a message
+  dialog. A choice that changes something removes the message's buttons,
+  which would be stale, and replies as the command does. Pressing the
+  checked model keeps it: the buttons go away and only the presser sees a
+  brief "Keeping KEY." A press in a chat that isn't approved, or under a message
   Telegram no longer names, gets "This button no longer works." The model
   picker has a button per model, two to a row, the current model checked;
   a key too long for the callback data is left out.
