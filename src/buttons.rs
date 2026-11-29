@@ -69,6 +69,11 @@ pub fn level_name(level: ThinkingLevel) -> &'static str {
     }
 }
 
+/// The button under `/role`'s prompt when a role is set.
+pub fn clear_role() -> Vec<Vec<Button>> {
+    vec![vec![choice("Clear role", "/role clear", false)]]
+}
+
 /// The one button under `/cost`: turn the cost line the other way.
 pub fn cost(shown: bool) -> Vec<Vec<Button>> {
     let button = if shown {

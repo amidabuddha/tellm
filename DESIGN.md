@@ -664,7 +664,14 @@ calls a billing API and never fetches prices.
   core.telegram.org/bots/api#forcereply), so Telegram opens the reply
   interface. In a group the prompt answers the command that asked and sets
   `selective`, so the interface opens only for its sender; privacy mode
-  still delivers replies to the bot's messages. A text reply to a message
+  still delivers replies to the bot's messages. When a role is set,
+  `/role`'s prompt also carries a "Clear role" button (`/role clear`): an
+  inline keyboard with its own `force_reply` (Bot API 10.3, checked
+  2026-11-29 against core.telegram.org/bots/api#inlinekeyboardmarkup), which
+  has no placeholder and no `selective`, so a shared group gets the plain
+  prompt and types `clear`. If Telegram refuses the keyboard, the plain
+  prompt goes out instead. Pressing Clear when no role is set only closes
+  the button ("No role is set."), so the conversation goes on. A text reply to a message
   from the bot (getMe id) whose last line is one of the questions runs that
   command with the reply as its argument, as if its sender had typed it, so
   the owner gates and a shared group's rules apply, and a long reply that

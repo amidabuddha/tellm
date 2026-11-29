@@ -1435,6 +1435,7 @@ fn makes_choice(action: &CommandAction) -> bool {
             | CommandAction::SetCostLine { .. }
             | CommandAction::SetMemory { .. }
             | CommandAction::Forget { .. }
+            | CommandAction::SetRole { role: None }
     )
 }
 
@@ -1450,7 +1451,9 @@ async fn kept_choice(
         CommandAction::ModelUnchanged { model_key } => {
             return Some(format!("Keeping {model_key}."));
         }
-        CommandAction::SetMode { .. } | CommandAction::SetReasoning { .. } => handles
+        CommandAction::SetMode { .. }
+        | CommandAction::SetReasoning { .. }
+        | CommandAction::SetRole { role: None } => handles
             .rooms
             .lock()
             .await
@@ -1468,6 +1471,9 @@ async fn kept_choice(
                 Some(level) => format!("Keeping reasoning at {}.", buttons::level_name(level)),
                 None => "Keeping the model's default reasoning.".to_string(),
             })
+        }
+        CommandAction::SetRole { role: None } if settings.role.is_none() => {
+            Some("No role is set.".to_string())
         }
         _ => None,
     }
@@ -1829,11 +1835,31 @@ async fn handle_command(
             }
         }
         CommandAction::ShowRole { current } => {
+            // The Clear button rides on an inline keyboard that asks for
+            // the reply itself and can't single out the asker, so a shared
+            // group, where everyone would get the reply interface, types
+            // `clear` instead.
+            let shared = {
+                let config = handles.config.lock().await;
+                groups::chat_kind(&config, chat_id) == ChatKind::SharedGroup
+            };
+            let rows = match &current {
+                Some(_) if !shared => buttons::clear_role(),
+                _ => Vec::new(),
+            };
             let role = current.unwrap_or_else(|| "(none)".to_string());
             let status = format!("Role: {role}");
-            ask(handles, chat_id, asked_in, Some(&status), Prompt::Role).await
+            ask(
+                handles,
+                chat_id,
+                asked_in,
+                Some(&status),
+                Prompt::Role,
+                &rows,
+            )
+            .await
         }
-        CommandAction::Ask { prompt } => ask(handles, chat_id, asked_in, None, prompt).await,
+        CommandAction::Ask { prompt } => ask(handles, chat_id, asked_in, None, prompt, &[]).await,
         CommandAction::SetRole { role } => {
             let cleared = role.is_none();
             handles
@@ -3319,16 +3345,17 @@ async fn send_command_reply(
 }
 
 /// Asks for a command's argument in a reply, after `status` when there is
-/// one. A status too long to share the prompt's message, such as a long
-/// role, goes first in a message of its own. In a group the prompt answers
-/// the command that asked, so the reply interface opens only for its
-/// sender.
+/// one, with `rows` of buttons under it. A status too long to share the
+/// prompt's message, such as a long role, goes first in a message of its
+/// own. In a group the prompt answers the command that asked, so without
+/// buttons the reply interface opens only for its sender.
 async fn ask(
     handles: &RuntimeHandles,
     chat_id: i64,
     asked_in: Option<i64>,
     status: Option<&str>,
     prompt: Prompt,
+    rows: &[Vec<tellm_telegram::Button>],
 ) -> Result<(), String> {
     let question = prompt.question();
     let text = match status {
@@ -3349,7 +3376,7 @@ async fn ask(
     };
     handles
         .telegram
-        .send_prompt(target, &text, prompt.placeholder())
+        .send_prompt(target, &text, prompt.placeholder(), rows)
         .await
         .map_err(|error| error.to_string())
 }
@@ -5706,6 +5733,73 @@ mod tests {
             provider.requests().is_empty(),
             "the answer goes to the command, not the model"
         );
+
+        handle_allowed_message(GROUP, group_message(7, "/role"), &handles, &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(
+            request_bodies(&telegram, "sendMessage")[1]["reply_markup"],
+            serde_json::json!({
+                "inline_keyboard": [[{ "text": "Clear role", "callback_data": "/role clear" }]],
+                "force_reply": true
+            }),
+            "with a role set, the prompt offers to clear it"
+        );
+        handle_allowed_message(GROUP, button_press(7, "/role clear"), &handles, &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(
+            handles
+                .rooms
+                .lock()
+                .await
+                .get_or_default(GROUP)
+                .settings
+                .role,
+            None
+        );
+        assert_eq!(request_bodies(&telegram, "editMessageReplyMarkup").len(), 1);
+        handle_allowed_message(GROUP, button_press(7, "/role clear"), &handles, &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(
+            request_bodies(&telegram, "answerCallbackQuery")[1]["text"],
+            serde_json::json!("No role is set."),
+            "a second press clears nothing, so the conversation goes on"
+        );
+        assert_eq!(
+            sent_texts(&telegram),
+            [
+                "Role updated. Chat history reset.",
+                "Role cleared. Chat history reset."
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_shared_group_types_clear_instead_of_a_clear_button() {
+        let telegram = telegram_mock();
+        let provider = MockHttpServer::start(Vec::new());
+        let handles = group_handles(&telegram, &provider, false).await;
+        handles
+            .rooms
+            .lock()
+            .await
+            .get_or_default(GROUP)
+            .settings
+            .role = Some("You are terse.".to_string());
+
+        handle_allowed_message(
+            GROUP,
+            group_message(7, "/role"),
+            &handles,
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+        let markup = &request_bodies(&telegram, "sendMessage")[0]["reply_markup"];
+        assert!(markup.get("inline_keyboard").is_none(), "{markup}");
+        assert_eq!(markup["selective"], serde_json::json!(true));
     }
 
     #[test]

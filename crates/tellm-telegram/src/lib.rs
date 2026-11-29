@@ -498,21 +498,30 @@ impl Telegram {
     }
 
     /// Send text that asks for a reply: Telegram opens its reply interface
-    /// to the message, with `placeholder` (cut to 64 characters) in the
-    /// input field. When the message answers one (`target.reply_to`), only
-    /// that message's sender gets the reply interface, so in a group it
-    /// opens for the person who asked. As a plain `sendMessage`, the text
-    /// arrives exactly as given; if the request is refused, the text goes
-    /// out as a normal message, which can still be replied to.
+    /// to the message. As a plain `sendMessage`, the text arrives exactly as
+    /// given.
+    ///
+    /// Without `rows`, the prompt is a `ForceReply` with `placeholder` (cut
+    /// to 64 characters) in the input field, and when the message answers
+    /// one (`target.reply_to`), only that message's sender gets the reply
+    /// interface (`selective`), so in a group it opens for the person who
+    /// asked. With `rows`, the buttons go under the prompt and the inline
+    /// keyboard itself asks for the reply (`force_reply`), which carries no
+    /// placeholder and can't single anyone out; if Telegram refuses that,
+    /// the prompt goes out without its buttons. If it refuses the prompt
+    /// too, the text goes out as a normal message, which can still be
+    /// replied to.
     pub async fn send_prompt(
         &self,
         target: impl Into<Target>,
         text: &str,
         placeholder: &str,
+        rows: &[Vec<Button>],
     ) -> Result<(), TelegramError> {
         let target = target.into();
-        // Checked 2026-11-29 against core.telegram.org/bots/api#forcereply
-        // and #sendmessage.
+        // Checked 2026-11-29 against core.telegram.org/bots/api#forcereply,
+        // #inlinekeyboardmarkup (force_reply, added in Bot API 10.3) and
+        // #sendmessage.
         let mut force_reply = json!({
             "force_reply": true,
             "input_field_placeholder": cut_to_chars(placeholder, 64),
@@ -520,22 +529,29 @@ impl Telegram {
         if target.reply_to.is_some() {
             force_reply["selective"] = json!(true);
         }
-        let sent = self
-            .post_json::<Value>(
-                "sendMessage",
-                &self.payload(target, json!({ "text": text, "reply_markup": force_reply })),
-            )
-            .await;
-        match sent {
-            Ok(_) => Ok(()),
-            Err(error) => {
-                log::warn!(
+        let mut markups = Vec::new();
+        if !rows.is_empty() {
+            let mut keyboard = inline_keyboard(rows);
+            keyboard["force_reply"] = json!(true);
+            markups.push(keyboard);
+        }
+        markups.push(force_reply);
+        for markup in markups {
+            let sent = self
+                .post_json::<Value>(
+                    "sendMessage",
+                    &self.payload(target, json!({ "text": text, "reply_markup": markup })),
+                )
+                .await;
+            match sent {
+                Ok(_) => return Ok(()),
+                Err(error) => log::warn!(
                     target: "tellm::telegram",
-                    "reply prompt failed; sending plain text error=\"{error}\""
-                );
-                self.send_message(target, text).await
+                    "reply prompt refused; trying a plainer one error=\"{error}\""
+                ),
             }
         }
+        self.send_message(target, text).await
     }
 
     /// Send a model picker: a button per model, two to a row, each standing

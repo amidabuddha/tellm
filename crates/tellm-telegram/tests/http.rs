@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tellm_telegram::{TEXT_CHUNK_SIZE, Target, Telegram, TelegramError};
+use tellm_telegram::{Button, TEXT_CHUNK_SIZE, Target, Telegram, TelegramError};
 use tellm_test_support::{MockHttpServer, MockResponse, body_contains};
 use tokio::time::timeout;
 
@@ -419,15 +419,20 @@ async fn a_prompt_opens_the_reply_interface_for_the_asker() {
     ]);
 
     client(&mock)
-        .send_prompt(42, "Reply with a fact.", "A fact to remember")
+        .send_prompt(42, "Reply with a fact.", "A fact to remember", &[])
         .await
         .unwrap();
     client(&mock)
-        .send_prompt(Target::reply(-5, 7), "Reply with a fact.", &"x".repeat(70))
+        .send_prompt(
+            Target::reply(-5, 7),
+            "Reply with a fact.",
+            &"x".repeat(70),
+            &[],
+        )
         .await
         .unwrap();
     client(&mock)
-        .send_prompt(42, "Reply with a fact.", "A fact")
+        .send_prompt(42, "Reply with a fact.", "A fact", &[])
         .await
         .unwrap();
 
@@ -464,6 +469,43 @@ async fn a_prompt_opens_the_reply_interface_for_the_asker() {
         requests[3].path,
         format!("/bot{TOKEN}/sendRichMessage"),
         "a refused prompt goes out as a normal message"
+    );
+}
+
+#[tokio::test]
+async fn a_prompt_with_buttons_asks_through_its_inline_keyboard() {
+    let mock = MockTelegram::start(vec![
+        MockResponse::json_ok(json!({ "message_id": 8 })),
+        MockResponse::json_error(400, "force_reply not allowed here"),
+        MockResponse::json_ok(json!({ "message_id": 9 })),
+    ]);
+    let clear = vec![vec![Button {
+        label: "Clear role".to_string(),
+        data: "/role clear".to_string(),
+    }]];
+
+    client(&mock)
+        .send_prompt(42, "Role: terse.", "The new role", &clear)
+        .await
+        .unwrap();
+    client(&mock)
+        .send_prompt(42, "Role: terse.", "The new role", &clear)
+        .await
+        .unwrap();
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[0].json_body()["reply_markup"],
+        json!({
+            "inline_keyboard": [[{ "text": "Clear role", "callback_data": "/role clear" }]],
+            "force_reply": true
+        })
+    );
+    assert_eq!(
+        requests[2].json_body()["reply_markup"],
+        json!({ "force_reply": true, "input_field_placeholder": "The new role" }),
+        "refused, the prompt goes out without its buttons"
     );
 }
 
