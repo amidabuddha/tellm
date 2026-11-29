@@ -11,6 +11,7 @@ mod menu;
 mod model_turn;
 mod ollama;
 mod persistence;
+mod prompts;
 mod rooms;
 mod runtime;
 mod summary;

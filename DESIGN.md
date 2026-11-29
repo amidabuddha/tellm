@@ -657,6 +657,22 @@ calls a billing API and never fetches prices.
   line, or the room's memory, the other way; `/forget` shows a button per
   saved fact, numbered, with its first 48 characters. Bare `/websearch` and
   `/imagegen` already toggle, and bare `/ollama` unloads, its only action.
+- Reply prompts for free-text arguments (`src/prompts.rs`): bare `/role`
+  shows the role, and bare `/remember`, `/allow` and `/deny` ask, with a
+  question as the message's last line ("Reply to this message with …") and
+  `force_reply` with an input-field placeholder (checked 2026-11-29 against
+  core.telegram.org/bots/api#forcereply), so Telegram opens the reply
+  interface. In a group the prompt answers the command that asked and sets
+  `selective`, so the interface opens only for its sender; privacy mode
+  still delivers replies to the bot's messages. A text reply to a message
+  from the bot (getMe id) whose last line is one of the questions runs that
+  command with the reply as its argument, as if its sender had typed it, so
+  the owner gates and a shared group's rules apply, and a long reply that
+  arrives split is joined first. Recognition needs no stored state, so a
+  prompt still works after a restart. A reply that starts with `/` is
+  handled as the command it is. If Telegram refuses the prompt, its text
+  goes out as a normal message, which can still be replied to. `/pair` gets
+  no prompt: a chat that isn't approved gets only the one-time hint.
 - Delivery: `sendRichMessage` → HTML `sendMessage` → plain text, with
   chunking at 32000/3900 chars. Fallback triggers ported from the Python
   implementation's error-marker list. Choices (the model picker, a group's
@@ -726,11 +742,13 @@ the cost line under each reply; unset, it is on except in a shared group),
 argument or `status` lists the saved facts with numbers, the characters used,
 whether memory is on in this room, and the file's path; `on`/`off` sets the
 room's memory setting),
-`/remember TEXT` (whitespace and line breaks collapse to one line; a fact
-already saved, ignoring case, is not added twice), `/forget [N]` (`#N` also
+`/remember [TEXT]` (whitespace and line breaks collapse to one line; a fact
+already saved, ignoring case, is not added twice; no argument asks for the
+fact), `/forget [N]` (`#N` also
 accepted; no argument offers a button per fact),
 `/ollama [unload]` to unload local Ollama models invoked by this tellm process,
-and `/allow CHAT_ID` / `/deny CHAT_ID` from any owner, and `/pair CODE`.
+and `/allow [CHAT_ID]` / `/deny [CHAT_ID]` from any owner (no argument asks
+for the id), and `/pair CODE`.
 If a chat's `[telegram.chats]` entry names a `model`, that model is the
 locked room model: `/model` shows the pin, `/model KEY` refuses, `/help`
 notes the pin, and any stored `rooms.toml` model selection is ignored for that

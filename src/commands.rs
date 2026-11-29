@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use tellm_core::ThinkingLevel;
 
 use crate::groups::ChatKind;
+use crate::prompts::Prompt;
 use crate::{access, rooms};
 
 #[derive(Debug, Clone)]
@@ -153,6 +154,11 @@ pub enum CommandAction {
     },
     /// `/forget` alone: a button for each saved fact.
     PickFactToForget,
+    /// A command whose argument is free text, sent without it: ask for the
+    /// argument in a reply.
+    Ask {
+        prompt: Prompt,
+    },
     AllowChat {
         chat_id: i64,
     },
@@ -225,7 +231,6 @@ pub enum CommandReject {
         value: String,
     },
     MissingPairingCode,
-    MissingMemoryFact,
     InvalidMemoryNumber {
         value: String,
     },
@@ -241,9 +246,6 @@ pub enum CommandReject {
     },
     UnknownBoolean {
         value: String,
-    },
-    MissingChatId {
-        command: KnownCommand,
     },
     InvalidChatId {
         value: String,
@@ -662,8 +664,8 @@ fn route_remember(args: &str, access: access::PrivilegedAccess) -> CommandAction
     }
     let fact = crate::memory::normalize_fact(args);
     if fact.is_empty() {
-        return CommandAction::Reject {
-            reason: CommandReject::MissingMemoryFact,
+        return CommandAction::Ask {
+            prompt: Prompt::Remember,
         };
     }
     CommandAction::Remember { fact }
@@ -748,9 +750,11 @@ fn route_chat_approval(
     }
 
     let Some(value) = first_arg(args) else {
-        return CommandAction::Reject {
-            reason: CommandReject::MissingChatId { command },
+        let prompt = match command {
+            KnownCommand::Deny => Prompt::Deny,
+            _ => Prompt::Allow,
         };
+        return CommandAction::Ask { prompt };
     };
     let Ok(chat_id) = value.parse::<i64>() else {
         return CommandAction::Reject {
@@ -1421,8 +1425,8 @@ mod tests {
         );
         assert_eq!(
             route_command("/remember   "),
-            Route::Command(CommandAction::Reject {
-                reason: CommandReject::MissingMemoryFact
+            Route::Command(CommandAction::Ask {
+                prompt: Prompt::Remember
             })
         );
         assert_eq!(
@@ -1564,10 +1568,20 @@ mod tests {
                 access::PrivilegedAccess::Allowed,
                 &["claude"],
             ),
-            Route::Command(CommandAction::Reject {
-                reason: CommandReject::MissingChatId {
-                    command: KnownCommand::Allow,
-                },
+            Route::Command(CommandAction::Ask {
+                prompt: Prompt::Allow
+            })
+        );
+        assert_eq!(
+            route_command_with(
+                "/deny",
+                rooms::RoomSettings::default(),
+                None,
+                access::PrivilegedAccess::Allowed,
+                &["claude"],
+            ),
+            Route::Command(CommandAction::Ask {
+                prompt: Prompt::Deny
             })
         );
         assert_eq!(

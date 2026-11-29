@@ -25,6 +25,7 @@ use crate::menu;
 use crate::model_turn::{self, PreparedChatRequest};
 use crate::ollama;
 use crate::persistence::{self, Persistence};
+use crate::prompts::{self, Prompt};
 use crate::rooms::{self, ChatMode, RoomState, RoomStates};
 use crate::summary;
 
@@ -1291,6 +1292,13 @@ async fn handle_allowed_message(
     if let Some(query_id) = message.button_press.clone() {
         return handle_button(chat_id, message, &query_id, handles, cancelled).await;
     }
+    let message = match prompts::answered_command(&message, handles.bot_user_id) {
+        Some(command) => IncomingMessage {
+            text: Some(command),
+            ..message
+        },
+        None => message,
+    };
     if let Some(text) = model_turn::message_text(&message) {
         match route_command(
             chat_id,
@@ -1303,7 +1311,8 @@ async fn handle_allowed_message(
         {
             Route::Command(action) => {
                 log_update_route(&message, UpdateKind::Message, UpdateRoute::Command);
-                let handled = handle_command(chat_id, action, handles, cancelled).await;
+                let asked_in = Some(message.message_id);
+                let handled = handle_command(chat_id, action, asked_in, handles, cancelled).await;
                 if worker_can_reply(chat_id, handles, cancelled).await {
                     sync_menus(chat_id, handles).await;
                 }
@@ -1394,7 +1403,7 @@ async fn handle_button(
             } else if makes_choice(&action) {
                 let _ = handles.telegram.answer_button(query_id, None, false).await;
                 remove_buttons(chat_id, message.message_id, handles).await;
-                let handled = handle_command(chat_id, action, handles, cancelled).await;
+                let handled = handle_command(chat_id, action, None, handles, cancelled).await;
                 if worker_can_reply(chat_id, handles, cancelled).await {
                     sync_menus(chat_id, handles).await;
                 }
@@ -1598,9 +1607,12 @@ async fn route_command(
     Ok(Route::Command(action))
 }
 
+/// Runs a command. `asked_in` is the message that sent it, which a prompt
+/// for the command's argument answers.
 async fn handle_command(
     chat_id: i64,
     action: CommandAction,
+    asked_in: Option<i64>,
     handles: &RuntimeHandles,
     cancelled: &AtomicBool,
 ) -> Result<(), String> {
@@ -1818,8 +1830,10 @@ async fn handle_command(
         }
         CommandAction::ShowRole { current } => {
             let role = current.unwrap_or_else(|| "(none)".to_string());
-            send_command_reply(handles, chat_id, &format!("Role: {role}")).await
+            let status = format!("Role: {role}");
+            ask(handles, chat_id, asked_in, Some(&status), Prompt::Role).await
         }
+        CommandAction::Ask { prompt } => ask(handles, chat_id, asked_in, None, prompt).await,
         CommandAction::SetRole { role } => {
             let cleared = role.is_none();
             handles
@@ -3304,6 +3318,42 @@ async fn send_command_reply(
         .map_err(|error| error.to_string())
 }
 
+/// Asks for a command's argument in a reply, after `status` when there is
+/// one. A status too long to share the prompt's message, such as a long
+/// role, goes first in a message of its own. In a group the prompt answers
+/// the command that asked, so the reply interface opens only for its
+/// sender.
+async fn ask(
+    handles: &RuntimeHandles,
+    chat_id: i64,
+    asked_in: Option<i64>,
+    status: Option<&str>,
+    prompt: Prompt,
+) -> Result<(), String> {
+    let question = prompt.question();
+    let text = match status {
+        Some(status) => {
+            let text = format!("{status}\n\n{question}");
+            if text.encode_utf16().count() <= tellm_telegram::TEXT_CHUNK_SIZE {
+                text
+            } else {
+                send_command_reply(handles, chat_id, status).await?;
+                question.to_string()
+            }
+        }
+        None => question.to_string(),
+    };
+    let target = match asked_in {
+        Some(message_id) if chat_id < 0 => Target::reply(chat_id, message_id),
+        _ => Target::from(chat_id),
+    };
+    handles
+        .telegram
+        .send_prompt(target, &text, prompt.placeholder())
+        .await
+        .map_err(|error| error.to_string())
+}
+
 /// A command reply with its choices as buttons under it.
 async fn send_choices(
     handles: &RuntimeHandles,
@@ -3806,10 +3856,6 @@ fn format_reject(reason: CommandReject) -> String {
             "Unknown /new option \"{value}\". Use /new to start over, or /new summary to carry a summary of this chat into the new one."
         ),
         CommandReject::MissingPairingCode => "Usage: /pair CODE.".to_string(),
-        CommandReject::MissingMemoryFact => {
-            "Usage: /remember TEXT, for example /remember I have two kids, aged 7 and 10."
-                .to_string()
-        }
         CommandReject::InvalidMemoryNumber { value } => {
             format!("\"{value}\" isn't a fact number. /forget alone shows a button for each fact.")
         }
@@ -3829,9 +3875,6 @@ fn format_reject(reason: CommandReject) -> String {
         }
         CommandReject::UnknownBoolean { value } => {
             format!("Unknown on/off value \"{value}\". Use on, off, or status.")
-        }
-        CommandReject::MissingChatId { command } => {
-            format!("Usage: /{} CHAT_ID.", command_name(command))
         }
         CommandReject::InvalidChatId { value } => {
             format!("Invalid chat id \"{value}\". Use a numeric Telegram chat id.")
@@ -3856,30 +3899,6 @@ fn format_reject(reason: CommandReject) -> String {
                  Switch models with /model, or leave it off."
             )
         }
-    }
-}
-
-fn command_name(command: KnownCommand) -> &'static str {
-    match command {
-        KnownCommand::New => "new",
-        KnownCommand::Id => "id",
-        KnownCommand::Mode => "mode",
-        KnownCommand::Model => "model",
-        KnownCommand::Role => "role",
-        KnownCommand::Reasoning => "reasoning",
-        KnownCommand::WebSearch => "websearch",
-        KnownCommand::ImageGeneration => "imagegen",
-        KnownCommand::Cost => "cost",
-        KnownCommand::Memory => "memory",
-        KnownCommand::Remember => "remember",
-        KnownCommand::Forget => "forget",
-        KnownCommand::Allow => "allow",
-        KnownCommand::Deny => "deny",
-        KnownCommand::Pair => "pair",
-        KnownCommand::Ollama => "ollama",
-        KnownCommand::Shutdown => "shutdown",
-        KnownCommand::Group => "group",
-        KnownCommand::Help => "help",
     }
 }
 
@@ -5634,6 +5653,61 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_bare_role_asks_for_the_role_and_a_reply_sets_it() {
+        let telegram = MockHttpServer::start(
+            (0..20)
+                .map(|_| MockResponse::json(200, serde_json::json!({ "ok": true, "result": true })))
+                .collect(),
+        );
+        let provider = MockHttpServer::start(Vec::new());
+        let handles = group_handles(&telegram, &provider, true).await;
+        let cancelled = AtomicBool::new(false);
+
+        let mut asking = group_message(7, "/role");
+        asking.message_id = 12;
+        handle_allowed_message(GROUP, asking, &handles, &cancelled)
+            .await
+            .unwrap();
+        let asked = format!("Role: (none)\n\n{}", Prompt::Role.question());
+        assert_eq!(
+            request_bodies(&telegram, "sendMessage"),
+            [serde_json::json!({
+                "chat_id": GROUP,
+                "text": asked,
+                "reply_parameters": { "message_id": 12, "allow_sending_without_reply": true },
+                "reply_markup": {
+                    "force_reply": true,
+                    "input_field_placeholder": Prompt::Role.placeholder(),
+                    "selective": true
+                }
+            })],
+            "only the asker gets the reply interface"
+        );
+
+        let mut answer = group_message(7, "You are terse.");
+        answer.reply_to_message = Some(Box::new(group_message(99, &asked)));
+        handle_allowed_message(GROUP, answer, &handles, &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(
+            handles
+                .rooms
+                .lock()
+                .await
+                .get_or_default(GROUP)
+                .settings
+                .role
+                .as_deref(),
+            Some("You are terse.")
+        );
+        assert_eq!(sent_texts(&telegram), ["Role updated. Chat history reset."]);
+        assert!(
+            provider.requests().is_empty(),
+            "the answer goes to the command, not the model"
+        );
+    }
+
     #[test]
     fn input_shape_names_kind_and_length_never_content() {
         let secret = "my password is hunter2";
@@ -5920,6 +5994,7 @@ mod tests {
             handle_command(
                 42,
                 CommandAction::ResetHistory,
+                None,
                 &command_handles,
                 &AtomicBool::new(false),
             )

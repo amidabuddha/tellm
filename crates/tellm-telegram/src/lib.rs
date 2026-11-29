@@ -497,6 +497,47 @@ impl Telegram {
         }
     }
 
+    /// Send text that asks for a reply: Telegram opens its reply interface
+    /// to the message, with `placeholder` (cut to 64 characters) in the
+    /// input field. When the message answers one (`target.reply_to`), only
+    /// that message's sender gets the reply interface, so in a group it
+    /// opens for the person who asked. As a plain `sendMessage`, the text
+    /// arrives exactly as given; if the request is refused, the text goes
+    /// out as a normal message, which can still be replied to.
+    pub async fn send_prompt(
+        &self,
+        target: impl Into<Target>,
+        text: &str,
+        placeholder: &str,
+    ) -> Result<(), TelegramError> {
+        let target = target.into();
+        // Checked 2026-11-29 against core.telegram.org/bots/api#forcereply
+        // and #sendmessage.
+        let mut force_reply = json!({
+            "force_reply": true,
+            "input_field_placeholder": cut_to_chars(placeholder, 64),
+        });
+        if target.reply_to.is_some() {
+            force_reply["selective"] = json!(true);
+        }
+        let sent = self
+            .post_json::<Value>(
+                "sendMessage",
+                &self.payload(target, json!({ "text": text, "reply_markup": force_reply })),
+            )
+            .await;
+        match sent {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                log::warn!(
+                    target: "tellm::telegram",
+                    "reply prompt failed; sending plain text error=\"{error}\""
+                );
+                self.send_message(target, text).await
+            }
+        }
+    }
+
     /// Send a model picker: a button per model, two to a row, each standing
     /// for `/model KEY`, with the room's current model checked. A key too
     /// long for a button's data is left out.

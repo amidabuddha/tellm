@@ -410,6 +410,64 @@ async fn empty_model_picker_is_rejected_without_an_http_request() {
 }
 
 #[tokio::test]
+async fn a_prompt_opens_the_reply_interface_for_the_asker() {
+    let mock = MockTelegram::start(vec![
+        MockResponse::json_ok(json!({ "message_id": 8 })),
+        MockResponse::json_ok(json!({ "message_id": 9 })),
+        MockResponse::json_error(400, "reply markup rejected"),
+        MockResponse::json_ok(json!({ "message_id": 10 })),
+    ]);
+
+    client(&mock)
+        .send_prompt(42, "Reply with a fact.", "A fact to remember")
+        .await
+        .unwrap();
+    client(&mock)
+        .send_prompt(Target::reply(-5, 7), "Reply with a fact.", &"x".repeat(70))
+        .await
+        .unwrap();
+    client(&mock)
+        .send_prompt(42, "Reply with a fact.", "A fact")
+        .await
+        .unwrap();
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0].path, format!("/bot{TOKEN}/sendMessage"));
+    assert_eq!(
+        requests[0].json_body(),
+        json!({
+            "chat_id": 42,
+            "text": "Reply with a fact.",
+            "reply_markup": {
+                "force_reply": true,
+                "input_field_placeholder": "A fact to remember"
+            }
+        }),
+        "a direct chat has only the asker"
+    );
+    let group = requests[1].json_body();
+    assert_eq!(group["reply_markup"]["selective"], json!(true));
+    assert_eq!(
+        group["reply_parameters"],
+        json!({ "message_id": 7, "allow_sending_without_reply": true })
+    );
+    assert_eq!(
+        group["reply_markup"]["input_field_placeholder"]
+            .as_str()
+            .unwrap()
+            .chars()
+            .count(),
+        64
+    );
+    assert_eq!(
+        requests[3].path,
+        format!("/bot{TOKEN}/sendRichMessage"),
+        "a refused prompt goes out as a normal message"
+    );
+}
+
+#[tokio::test]
 async fn rejected_model_keyboard_falls_back_to_text_commands() {
     let mock = MockTelegram::start(vec![
         MockResponse::json_error(400, "keyboard rejected"),

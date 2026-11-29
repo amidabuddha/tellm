@@ -126,7 +126,7 @@ pub fn commands(ctx: &Context) -> Vec<Command> {
     add(
         "role",
         "Show, set or clear the system role",
-        &["/role TEXT|clear - show, set, or clear the system role"],
+        &["/role [TEXT|clear] - show, set, or clear the system role"],
     );
     add(
         "reasoning",
@@ -162,7 +162,7 @@ pub fn commands(ctx: &Context) -> Vec<Command> {
             add(
                 "remember",
                 "Save a fact for new chats",
-                &["/remember TEXT - save a fact for new chats"],
+                &["/remember [TEXT] - save a fact for new chats"],
             );
             add(
                 "forget",
@@ -195,12 +195,12 @@ pub fn commands(ctx: &Context) -> Vec<Command> {
         add(
             "allow",
             "Approve a chat by its id",
-            &["/allow CHAT_ID - allow a chat"],
+            &["/allow [CHAT_ID] - allow a chat"],
         );
         add(
             "deny",
             "Revoke a chat and clear its room",
-            &["/deny CHAT_ID - deny a chat and clear its room state"],
+            &["/deny [CHAT_ID] - deny a chat and clear its room state"],
         );
         add("shutdown", "Stop tellm", &["/shutdown - stop tellm"]);
     }
