@@ -1,0 +1,169 @@
+//! The choices a bare command offers as buttons under its reply, so a
+//! command picked from Telegram's menu, which sends it without arguments,
+//! still reaches every setting. Each button stands for the command with its
+//! argument; the room's current choice is checked.
+
+use tellm_core::ThinkingLevel;
+use tellm_telegram::Button;
+
+use crate::rooms::ChatMode;
+
+/// The longest fact shown on a `/forget` button, in characters.
+const FACT_LABEL_CHARS: usize = 48;
+
+/// A button for `command`, labelled `label`, checked when it is the room's
+/// current choice.
+pub fn choice(label: &str, command: &str, checked: bool) -> Button {
+    Button {
+        label: if checked {
+            format!("✓ {label}")
+        } else {
+            label.to_string()
+        },
+        data: command.to_string(),
+    }
+}
+
+/// `/mode chat` and `/mode message`.
+pub fn mode(current: ChatMode) -> Vec<Vec<Button>> {
+    vec![vec![
+        choice("chat", "/mode chat", current == ChatMode::Chat),
+        choice("message", "/mode message", current == ChatMode::Message),
+    ]]
+}
+
+/// What `/mode` explains under its buttons.
+pub const MODE_CHOICES: &str = "chat: one conversation, remembered until /new.\n\
+message: each message on its own.";
+
+/// `/reasoning default` (naming the model's own level) and each level,
+/// three to a row.
+pub fn reasoning(current: Option<ThinkingLevel>, model_default: ThinkingLevel) -> Vec<Vec<Button>> {
+    let default = format!("default ({})", level_name(model_default));
+    let mut buttons = vec![choice(&default, "/reasoning default", current.is_none())];
+    for level in [
+        ThinkingLevel::Off,
+        ThinkingLevel::Low,
+        ThinkingLevel::Medium,
+        ThinkingLevel::High,
+        ThinkingLevel::Max,
+    ] {
+        let name = level_name(level);
+        buttons.push(choice(
+            name,
+            &format!("/reasoning {name}"),
+            current == Some(level),
+        ));
+    }
+    buttons.chunks(3).map(<[Button]>::to_vec).collect()
+}
+
+/// The argument naming a reasoning level.
+pub fn level_name(level: ThinkingLevel) -> &'static str {
+    match level {
+        ThinkingLevel::Off => "off",
+        ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::High => "high",
+        ThinkingLevel::Max => "max",
+    }
+}
+
+/// The one button under `/cost`: turn the cost line the other way.
+pub fn cost(shown: bool) -> Vec<Vec<Button>> {
+    let button = if shown {
+        choice("Hide the cost line", "/cost off", false)
+    } else {
+        choice("Show the cost line", "/cost on", false)
+    };
+    vec![vec![button]]
+}
+
+/// The one button under `/memory`: use memory here or stop.
+pub fn memory(enabled_here: bool) -> Vec<Vec<Button>> {
+    let button = if enabled_here {
+        choice("Stop using memory here", "/memory off", false)
+    } else {
+        choice("Use memory here", "/memory on", false)
+    };
+    vec![vec![button]]
+}
+
+/// A `/forget N` button per saved fact, one to a row, each showing its
+/// number and the start of the fact.
+pub fn forget(facts: &[&str]) -> Vec<Vec<Button>> {
+    facts
+        .iter()
+        .enumerate()
+        .map(|(index, fact)| {
+            let number = index + 1;
+            let label = format!("{number}. {}", cut(fact, FACT_LABEL_CHARS));
+            vec![choice(&label, &format!("/forget {number}"), false)]
+        })
+        .collect()
+}
+
+/// The first `max` characters of `text`, ending in "…" when cut.
+fn cut(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn labels(rows: &[Vec<Button>]) -> Vec<Vec<&str>> {
+        rows.iter()
+            .map(|row| row.iter().map(|button| button.label.as_str()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn the_current_mode_is_checked() {
+        let rows = mode(ChatMode::Message);
+        assert_eq!(labels(&rows), [["chat", "✓ message"]]);
+        assert_eq!(rows[0][0].data, "/mode chat");
+        assert_eq!(rows[0][1].data, "/mode message");
+    }
+
+    #[test]
+    fn reasoning_offers_the_default_and_each_level_three_to_a_row() {
+        let rows = reasoning(None, ThinkingLevel::High);
+        assert_eq!(
+            labels(&rows),
+            [
+                vec!["✓ default (high)", "off", "low"],
+                vec!["medium", "high", "max"],
+            ]
+        );
+        assert_eq!(rows[0][0].data, "/reasoning default");
+        assert_eq!(rows[1][2].data, "/reasoning max");
+
+        let rows = reasoning(Some(ThinkingLevel::Low), ThinkingLevel::High);
+        assert_eq!(labels(&rows)[0], ["default (high)", "off", "✓ low"]);
+    }
+
+    #[test]
+    fn cost_and_memory_offer_the_other_setting() {
+        assert_eq!(cost(true)[0][0].data, "/cost off");
+        assert_eq!(cost(false)[0][0].data, "/cost on");
+        assert_eq!(memory(true)[0][0].data, "/memory off");
+        assert_eq!(memory(false)[0][0].data, "/memory on");
+    }
+
+    #[test]
+    fn forget_numbers_each_fact_and_cuts_long_ones() {
+        let long = "a".repeat(60);
+        let rows = forget(&["Prefers metric units", &long]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][0].label, "1. Prefers metric units");
+        assert_eq!(rows[0][0].data, "/forget 1");
+        assert_eq!(rows[1][0].label, format!("2. {}…", "a".repeat(47)));
+        assert_eq!(rows[1][0].data, "/forget 2");
+    }
+}

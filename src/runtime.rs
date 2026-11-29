@@ -16,6 +16,7 @@ use crate::access::{
     AccessConfig, AccessControl, AccessTime, ChatAccess, MAX_FAILED_PAIRINGS_PER_PROCESS,
     PAIRING_CODE_TTL, PairingAttempt,
 };
+use crate::buttons;
 use crate::commands::{self, CommandAction, CommandContext, CommandReject, KnownCommand, Route};
 use crate::cost;
 use crate::groups::{self, ChatKind};
@@ -1384,30 +1385,83 @@ async fn handle_button(
         None => Route::Ignore,
     };
     log_update_route(&message, UpdateKind::ButtonPress, UpdateRoute::Command);
+    let no_longer = || ("This button no longer works.".to_string(), false);
     let (answer, alert) = match route {
-        Route::Command(
-            action @ (CommandAction::SetModel { .. } | CommandAction::SetGroupPrivate { .. }),
-        ) => {
-            let _ = handles.telegram.answer_button(query_id, None, false).await;
-            remove_buttons(chat_id, message.message_id, handles).await;
-            let handled = handle_command(chat_id, action, handles, cancelled).await;
-            if worker_can_reply(chat_id, handles, cancelled).await {
-                sync_menus(chat_id, handles).await;
+        Route::Command(action) => {
+            if let Some(note) = kept_choice(chat_id, &action, handles).await {
+                remove_buttons(chat_id, message.message_id, handles).await;
+                (note, false)
+            } else if makes_choice(&action) {
+                let _ = handles.telegram.answer_button(query_id, None, false).await;
+                remove_buttons(chat_id, message.message_id, handles).await;
+                let handled = handle_command(chat_id, action, handles, cancelled).await;
+                if worker_can_reply(chat_id, handles, cancelled).await {
+                    sync_menus(chat_id, handles).await;
+                }
+                return handled;
+            } else if let CommandAction::Reject { reason } = action {
+                (button_reject_text(reason), true)
+            } else {
+                no_longer()
             }
-            return handled;
         }
-        Route::Command(CommandAction::ModelUnchanged { model_key }) => {
-            remove_buttons(chat_id, message.message_id, handles).await;
-            (format!("Keeping {model_key}."), false)
-        }
-        Route::Command(CommandAction::Reject { reason }) => (button_reject_text(reason), true),
-        _ => ("This button no longer works.".to_string(), false),
+        _ => no_longer(),
     };
     handles
         .telegram
         .answer_button(query_id, Some(&answer), alert)
         .await
         .map_err(|error| error.to_string())
+}
+
+/// Whether a button's command makes a choice, which ends the choosing: the
+/// buttons under the message go away and the command replies as typed.
+fn makes_choice(action: &CommandAction) -> bool {
+    matches!(
+        action,
+        CommandAction::SetModel { .. }
+            | CommandAction::SetGroupPrivate { .. }
+            | CommandAction::SetMode { .. }
+            | CommandAction::SetReasoning { .. }
+            | CommandAction::SetCostLine { .. }
+            | CommandAction::SetMemory { .. }
+            | CommandAction::Forget { .. }
+    )
+}
+
+/// For a button that stands for the room's current choice, the brief note
+/// that pressing it keeps that choice; the press then only closes the
+/// buttons.
+async fn kept_choice(
+    chat_id: i64,
+    action: &CommandAction,
+    handles: &RuntimeHandles,
+) -> Option<String> {
+    let settings = match action {
+        CommandAction::ModelUnchanged { model_key } => {
+            return Some(format!("Keeping {model_key}."));
+        }
+        CommandAction::SetMode { .. } | CommandAction::SetReasoning { .. } => handles
+            .rooms
+            .lock()
+            .await
+            .get_or_default(chat_id)
+            .settings
+            .clone(),
+        _ => return None,
+    };
+    match *action {
+        CommandAction::SetMode { mode } if mode == settings.mode => {
+            Some(format!("Keeping {} mode.", mode_name(mode)))
+        }
+        CommandAction::SetReasoning { thinking } if thinking == settings.thinking => {
+            Some(match thinking {
+                Some(level) => format!("Keeping reasoning at {}.", buttons::level_name(level)),
+                None => "Keeping the model's default reasoning.".to_string(),
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Removes the buttons under a message once its choice is made. A failure
@@ -1575,7 +1629,22 @@ async fn handle_command(
             send_command_reply(handles, chat_id, &chat_id_reply(chat_id)).await
         }
         CommandAction::ShowMode { current } => {
-            send_command_reply(handles, chat_id, &format!("Mode: {}", mode_name(current))).await
+            let status = format!("Mode: {}.", mode_name(current));
+            let shared = {
+                let config = handles.config.lock().await;
+                groups::chat_kind(&config, chat_id) == ChatKind::SharedGroup
+            };
+            if shared {
+                // Always message mode there: nothing to choose.
+                return send_command_reply(handles, chat_id, &status).await;
+            }
+            send_choices(
+                handles,
+                chat_id,
+                &format!("{status}\n\n{}", buttons::MODE_CHOICES),
+                &buttons::mode(current),
+            )
+            .await
         }
         CommandAction::SetMode { mode } => {
             handles
@@ -1771,10 +1840,11 @@ async fn handle_command(
             override_level,
             model_default,
         } => {
-            send_command_reply(
+            send_choices(
                 handles,
                 chat_id,
                 &format_reasoning_status(override_level, model_default),
+                &buttons::reasoning(override_level, model_default),
             )
             .await
         }
@@ -1821,7 +1891,7 @@ async fn handle_command(
             .await
         }
         CommandAction::ShowCost => {
-            let summary = {
+            let (summary, shown) = {
                 let config = handles.config.lock().await;
                 let mut rooms = handles.rooms.lock().await;
                 let room = rooms.get_or_default(chat_id);
@@ -1831,15 +1901,17 @@ async fn handle_command(
                     .get(&model_key)
                     .is_some_and(|model| model.price.is_some());
                 let shared = groups::chat_kind(&config, chat_id) == ChatKind::SharedGroup;
-                cost::summary(
+                let shown = room.settings.shows_cost(shared);
+                let summary = cost::summary(
                     &room.cost,
-                    room.settings.shows_cost(shared),
+                    shown,
                     &model_key,
                     has_price,
                     room.context_tokens,
-                )
+                );
+                (summary, shown)
             };
-            send_command_reply(handles, chat_id, &summary).await
+            send_choices(handles, chat_id, &summary, &buttons::cost(shown)).await
         }
         CommandAction::SetCostLine { enabled } => {
             handles
@@ -1858,12 +1930,11 @@ async fn handle_command(
                 Ok(path) => path.display().to_string(),
                 Err(error) => error,
             };
-            send_command_reply(
-                handles,
-                chat_id,
-                &memory::status_reply(&loaded, enabled, &path),
-            )
-            .await
+            let reply = memory::status_reply(&loaded, enabled, &path);
+            if loaded.is_err() {
+                return send_command_reply(handles, chat_id, &reply).await;
+            }
+            send_choices(handles, chat_id, &reply, &buttons::memory(enabled)).await
         }
         CommandAction::SetMemory { enabled } => {
             handles
@@ -1891,6 +1962,30 @@ async fn handle_command(
             };
             send_command_reply(handles, chat_id, &reply).await
         }
+        CommandAction::PickFactToForget => {
+            let facts = match memory::load().await {
+                Ok(loaded) => loaded
+                    .facts()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>(),
+                Err(error) => {
+                    let reply = format!("Memory can't be read: {error}");
+                    return send_command_reply(handles, chat_id, &reply).await;
+                }
+            };
+            if facts.is_empty() {
+                return send_command_reply(handles, chat_id, "Memory is empty.").await;
+            }
+            let facts = facts.iter().map(String::as_str).collect::<Vec<_>>();
+            send_choices(
+                handles,
+                chat_id,
+                "Which fact should I forget?",
+                &buttons::forget(&facts),
+            )
+            .await
+        }
         CommandAction::AllowChat {
             chat_id: target_chat_id,
         } => handle_allow_chat(chat_id, target_chat_id, handles).await,
@@ -1915,11 +2010,7 @@ async fn handle_command(
             if kind == ChatKind::Direct {
                 return send_command_reply(handles, chat_id, &reply).await;
             }
-            handles
-                .telegram
-                .send_buttons(chat_id, &reply, &groups::group_buttons(kind))
-                .await
-                .map_err(|error| error.to_string())
+            send_choices(handles, chat_id, &reply, &groups::group_buttons(kind)).await
         }
         CommandAction::SetGroupPrivate { private } => {
             // The room's conversation is kept either way: a shared group never
@@ -3213,6 +3304,20 @@ async fn send_command_reply(
         .map_err(|error| error.to_string())
 }
 
+/// A command reply with its choices as buttons under it.
+async fn send_choices(
+    handles: &RuntimeHandles,
+    chat_id: i64,
+    text: &str,
+    rows: &[Vec<tellm_telegram::Button>],
+) -> Result<(), String> {
+    handles
+        .telegram
+        .send_buttons(chat_id, text, rows)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 fn spawn_typing_indicator(telegram: Telegram, chat_id: i64) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -3705,12 +3810,9 @@ fn format_reject(reason: CommandReject) -> String {
             "Usage: /remember TEXT, for example /remember I have two kids, aged 7 and 10."
                 .to_string()
         }
-        CommandReject::InvalidMemoryNumber { value } => match value {
-            Some(value) => {
-                format!("\"{value}\" isn't a fact number. Usage: /forget N; /memory lists them.")
-            }
-            None => "Usage: /forget N; /memory lists the numbers.".to_string(),
-        },
+        CommandReject::InvalidMemoryNumber { value } => {
+            format!("\"{value}\" isn't a fact number. /forget alone shows a button for each fact.")
+        }
         CommandReject::UnknownMode { value } => {
             format!("Unknown mode \"{value}\". Use chat or message.")
         }
@@ -3734,10 +3836,9 @@ fn format_reject(reason: CommandReject) -> String {
         CommandReject::InvalidChatId { value } => {
             format!("Invalid chat id \"{value}\". Use a numeric Telegram chat id.")
         }
-        CommandReject::UnknownOllamaAction { value } => match value {
-            Some(value) => format!("Unknown Ollama action \"{value}\". Usage: /ollama unload."),
-            None => "Usage: /ollama unload.".to_string(),
-        },
+        CommandReject::UnknownOllamaAction { value } => {
+            format!("Unknown Ollama action \"{value}\". /ollama unloads the local models.")
+        }
         CommandReject::PinnedModel { model_key } => {
             format!("This room is pinned to {model_key}; /model changes are disabled.")
         }
@@ -5432,6 +5533,104 @@ mod tests {
         assert_eq!(
             sent_texts(&telegram),
             [groups::status_reply(ChatKind::PrivateGroup, true)]
+        );
+    }
+
+    #[tokio::test]
+    async fn bare_commands_offer_their_choices_and_the_checked_one_keeps_it() {
+        let telegram = MockHttpServer::start(
+            (0..40)
+                .map(|_| MockResponse::json(200, serde_json::json!({ "ok": true, "result": true })))
+                .collect(),
+        );
+        let provider = MockHttpServer::start(Vec::new());
+        let handles = group_handles(&telegram, &provider, true).await;
+        let cancelled = AtomicBool::new(false);
+        let send = |text: &'static str| {
+            let handles = handles.clone();
+            async move {
+                let cancelled = AtomicBool::new(false);
+                handle_allowed_message(GROUP, group_message(7, text), &handles, &cancelled)
+                    .await
+                    .unwrap();
+            }
+        };
+
+        send("/mode").await;
+        send("/reasoning").await;
+        send("/cost").await;
+        let offered = request_bodies(&telegram, "sendMessage");
+        assert_eq!(offered.len(), 3);
+        assert_eq!(
+            offered[0],
+            serde_json::json!({
+                "chat_id": GROUP,
+                "text": format!("Mode: chat.\n\n{}", buttons::MODE_CHOICES),
+                "reply_markup": { "inline_keyboard": [[
+                    { "text": "✓ chat", "callback_data": "/mode chat" },
+                    { "text": "message", "callback_data": "/mode message" }
+                ]] }
+            })
+        );
+        assert_eq!(
+            offered[1]["reply_markup"]["inline_keyboard"][0][0],
+            serde_json::json!({ "text": "✓ default (medium)", "callback_data": "/reasoning default" })
+        );
+        assert_eq!(
+            offered[2]["reply_markup"]["inline_keyboard"],
+            serde_json::json!([[{ "text": "Show the cost line", "callback_data": "/cost on" }]]),
+            "the group's cost line is off"
+        );
+
+        handle_allowed_message(GROUP, button_press(7, "/mode chat"), &handles, &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(
+            request_bodies(&telegram, "answerCallbackQuery"),
+            [serde_json::json!({
+                "callback_query_id": "query-7",
+                "text": "Keeping chat mode.",
+                "show_alert": false
+            })]
+        );
+        assert_eq!(request_bodies(&telegram, "editMessageReplyMarkup").len(), 1);
+        assert!(sent_texts(&telegram).is_empty(), "keeping posts nothing");
+
+        handle_allowed_message(
+            GROUP,
+            button_press(7, "/reasoning high"),
+            &handles,
+            &cancelled,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            handles
+                .rooms
+                .lock()
+                .await
+                .get_or_default(GROUP)
+                .settings
+                .thinking,
+            Some(tellm_core::ThinkingLevel::High)
+        );
+        assert_eq!(request_bodies(&telegram, "editMessageReplyMarkup").len(), 2);
+        assert_eq!(
+            sent_texts(&telegram),
+            [reasoning_set_reply(Some(tellm_core::ThinkingLevel::High))]
+        );
+
+        handle_allowed_message(
+            GROUP,
+            button_press(7, "/reasoning high"),
+            &handles,
+            &cancelled,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            request_bodies(&telegram, "answerCallbackQuery")[2]["text"],
+            serde_json::json!("Keeping reasoning at high.")
         );
     }
 

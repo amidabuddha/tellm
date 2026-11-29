@@ -8,6 +8,8 @@ use std::ops::Range;
 use tellm_config::Config;
 use tellm_telegram::{Button, IncomingMessage, User};
 
+use crate::buttons;
+
 /// Who besides the bot can read a chat, as far as tellm is told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatKind {
@@ -217,17 +219,9 @@ Until an owner chooses, it's shared.";
 /// "Just me" and "Others too", standing for `/group private` and `/group
 /// shared`, the group's current choice checked.
 pub fn group_buttons(kind: ChatKind) -> Vec<Vec<Button>> {
-    let button = |label: &str, command: &str, current: bool| Button {
-        label: if current {
-            format!("✓ {label}")
-        } else {
-            label.to_string()
-        },
-        data: command.to_string(),
-    };
     vec![vec![
-        button("Just me", "/group private", kind == ChatKind::PrivateGroup),
-        button("Others too", "/group shared", kind == ChatKind::SharedGroup),
+        buttons::choice("Just me", "/group private", kind == ChatKind::PrivateGroup),
+        buttons::choice("Others too", "/group shared", kind == ChatKind::SharedGroup),
     ]]
 }
 

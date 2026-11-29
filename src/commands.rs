@@ -151,6 +151,8 @@ pub enum CommandAction {
     Forget {
         number: usize,
     },
+    /// `/forget` alone: a button for each saved fact.
+    PickFactToForget,
     AllowChat {
         chat_id: i64,
     },
@@ -225,7 +227,7 @@ pub enum CommandReject {
     MissingPairingCode,
     MissingMemoryFact,
     InvalidMemoryNumber {
-        value: Option<String>,
+        value: String,
     },
     UnknownMode {
         value: String,
@@ -247,7 +249,7 @@ pub enum CommandReject {
         value: String,
     },
     UnknownOllamaAction {
-        value: Option<String>,
+        value: String,
     },
     PinnedModel {
         model_key: String,
@@ -667,19 +669,19 @@ fn route_remember(args: &str, access: access::PrivilegedAccess) -> CommandAction
     CommandAction::Remember { fact }
 }
 
+/// `/forget N` removes fact N; `/forget` alone offers a button for each.
 fn route_forget(args: &str, access: access::PrivilegedAccess) -> CommandAction {
     if let Some(reject) = owner_gate(access) {
         return reject;
     }
-    let value = first_arg(args);
-    match value
-        .map(|value| value.trim_start_matches('#'))
-        .and_then(|value| value.parse::<usize>().ok())
-    {
-        Some(number) if number > 0 => CommandAction::Forget { number },
+    let Some(value) = first_arg(args) else {
+        return CommandAction::PickFactToForget;
+    };
+    match value.trim_start_matches('#').parse::<usize>() {
+        Ok(number) if number > 0 => CommandAction::Forget { number },
         _ => CommandAction::Reject {
             reason: CommandReject::InvalidMemoryNumber {
-                value: value.map(str::to_string),
+                value: value.to_string(),
             },
         },
     }
@@ -781,11 +783,14 @@ fn route_ollama(args: &str, access: access::PrivilegedAccess) -> CommandAction {
         return reject;
     }
 
+    // Unloading is the only action, so `/ollama` alone, as the command
+    // menu sends it, does it too.
     match first_arg(args) {
+        None => CommandAction::UnloadOllama,
         Some(action) if action.eq_ignore_ascii_case("unload") => CommandAction::UnloadOllama,
-        value => CommandAction::Reject {
+        Some(value) => CommandAction::Reject {
             reason: CommandReject::UnknownOllamaAction {
-                value: value.map(str::to_string),
+                value: value.to_string(),
             },
         },
     }
@@ -1428,16 +1433,16 @@ mod tests {
             route_command("/forget #2"),
             Route::Command(CommandAction::Forget { number: 2 })
         );
-        for (text, value) in [
-            ("/forget", None),
-            ("/forget 0", Some("0")),
-            ("/forget kids", Some("kids")),
-        ] {
+        assert_eq!(
+            route_command("/forget"),
+            Route::Command(CommandAction::PickFactToForget)
+        );
+        for (text, value) in [("/forget 0", "0"), ("/forget kids", "kids")] {
             assert_eq!(
                 route_command(text),
                 Route::Command(CommandAction::Reject {
                     reason: CommandReject::InvalidMemoryNumber {
-                        value: value.map(str::to_string)
+                        value: value.to_string()
                     }
                 }),
                 "{text}"
@@ -1663,8 +1668,21 @@ mod tests {
                 access::PrivilegedAccess::Allowed,
                 &["claude"],
             ),
+            Route::Command(CommandAction::UnloadOllama),
+            "unloading is the only action, so the menu's bare /ollama does it"
+        );
+        assert_eq!(
+            route_command_with(
+                "/ollama reload",
+                rooms::RoomSettings::default(),
+                None,
+                access::PrivilegedAccess::Allowed,
+                &["claude"],
+            ),
             Route::Command(CommandAction::Reject {
-                reason: CommandReject::UnknownOllamaAction { value: None },
+                reason: CommandReject::UnknownOllamaAction {
+                    value: "reload".to_string()
+                },
             })
         );
         assert_eq!(

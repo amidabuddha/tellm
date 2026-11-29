@@ -123,7 +123,10 @@ All direct, with no middleware.
 ## Commands
 
 The "/" menu and `/help` list only what applies in that chat and to you.
-"Owner" marks commands only owners can use.
+"Owner" marks commands only owners can use. The menu sends a command
+without arguments; then `/model`, `/mode`, `/reasoning`, `/cost`, `/memory`,
+`/forget` and `/group` answer with buttons for their choices. Tap the
+checked one to keep it.
 
 | Command | Does |
 |---|---|
@@ -140,11 +143,11 @@ The "/" menu and `/help` list only what applies in that chat and to you.
 | `/imagegen [on\|off\|status]` | Image generation, where the model has it |
 | `/cost` · `/cost on\|off` | This chat's cost, or show or hide the cost line |
 | `/memory` · `/memory on\|off` | List saved facts, or use them here or not (owner) |
-| `/remember TEXT` · `/forget N` | Save a fact, or remove fact N (owner) |
+| `/remember TEXT` · `/forget [N]` | Save a fact, or remove fact N (owner) |
 | `/group` · `/group private\|shared` | Show, or set (owner), who the group is for |
 | `/pair CODE` | Claim a chat with the code from the terminal |
 | `/allow CHAT_ID` · `/deny CHAT_ID` | Approve, or revoke and forget, a chat (owner) |
-| `/ollama unload` | Unload the local Ollama models tellm used (owner) |
+| `/ollama` | Unload the local Ollama models tellm used (owner) |
 | `/shutdown` | Stop tellm (owner) |
 
 ## Configuration

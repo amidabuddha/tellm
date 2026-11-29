@@ -639,11 +639,24 @@ calls a billing API and never fetches prices.
   press itself where it can: a refusal shows only to the presser, as a
   dialog. A choice that changes something removes the message's buttons,
   which would be stale, and replies as the command does. Pressing the
-  checked model keeps it: the buttons go away and only the presser sees a
-  brief "Keeping KEY." A press in a chat that isn't approved, or under a message
-  Telegram no longer names, gets "This button no longer works." The model
-  picker has a button per model, two to a row, the current model checked;
-  a key too long for the callback data is left out.
+  checked choice (a model, a mode or a reasoning level) keeps it: the
+  buttons go away and only the presser sees a brief "Keeping …". A press
+  in a chat that isn't approved, or under a message Telegram no longer
+  names, gets "This button no longer works." The model picker has a button
+  per model, two to a row, the current model checked; a key too long for
+  the callback data is left out.
+- Choices for bare commands: Telegram's command menu, and the `/command`
+  links in a message, send a command without arguments, and the Bot API
+  offers no way to put a command into the input field for editing instead
+  (checked 2026-11-29 against core.telegram.org/bots/features#commands).
+  So a bare command that sets something from a fixed set answers with its
+  choices as buttons (`src/buttons.rs`): `/mode` shows chat and message,
+  except in a shared group, which is always in message mode; `/reasoning`
+  shows `default (LEVEL)`, naming the model's own level, and each level,
+  three to a row; `/cost` and `/memory` add one button that turns the cost
+  line, or the room's memory, the other way; `/forget` shows a button per
+  saved fact, numbered, with its first 48 characters. Bare `/websearch` and
+  `/imagegen` already toggle, and bare `/ollama` unloads, its only action.
 - Delivery: `sendRichMessage` → HTML `sendMessage` → plain text, with
   chunking at 32000/3900 chars. Fallback triggers ported from the Python
   implementation's error-marker list. Choices (the model picker, a group's
@@ -677,7 +690,7 @@ Menu and help: one list in `menu.rs` decides which commands apply in a room
 for a viewer, and feeds both the Telegram command menu (the "/" button) and
 `/help`, so they never disagree. Other members of a shared group get `/id`
 and `/help`; a shared group shows no `/new`, `/mode` or memory commands;
-`/websearch`, `/imagegen` and `/ollama unload` show only when the room's
+`/websearch`, `/imagegen` and `/ollama` show only when the room's
 model has them; `/remember` and `/forget` only where memory is on; `/new
 summary` only in chat mode; owner commands only to owners. A command left
 out still works when typed. tellm sets the menus with `setMyCommands`
@@ -714,9 +727,9 @@ argument or `status` lists the saved facts with numbers, the characters used,
 whether memory is on in this room, and the file's path; `on`/`off` sets the
 room's memory setting),
 `/remember TEXT` (whitespace and line breaks collapse to one line; a fact
-already saved, ignoring case, is not added twice), `/forget N` (`#N` also
-accepted),
-`/ollama unload` to unload local Ollama models invoked by this tellm process,
+already saved, ignoring case, is not added twice), `/forget [N]` (`#N` also
+accepted; no argument offers a button per fact),
+`/ollama [unload]` to unload local Ollama models invoked by this tellm process,
 and `/allow CHAT_ID` / `/deny CHAT_ID` from any owner, and `/pair CODE`.
 If a chat's `[telegram.chats]` entry names a `model`, that model is the
 locked room model: `/model` shows the pin, `/model KEY` refuses, `/help`

@@ -41,7 +41,7 @@ pub struct Command {
 /// - Other members of a shared group get only `/id` and `/help`; everything
 ///   else there is an owner's.
 /// - A shared group has no conversation, so no `/new`, `/mode` or memory.
-/// - Web search, image generation and `/ollama unload` show only when the
+/// - Web search, image generation and `/ollama` show only when the
 ///   room's model has them; `/remember` and `/forget` only where memory is
 ///   on, and `/new summary` only in chat mode.
 pub fn commands(ctx: &Context) -> Vec<Command> {
@@ -167,7 +167,7 @@ pub fn commands(ctx: &Context) -> Vec<Command> {
             add(
                 "forget",
                 "Remove a saved fact",
-                &["/forget N - remove saved fact N"],
+                &["/forget [N] - remove saved fact N, or pick one"],
             );
         }
     }
@@ -175,7 +175,7 @@ pub fn commands(ctx: &Context) -> Vec<Command> {
         add(
             "ollama",
             "Unload the local Ollama models",
-            &["/ollama unload - unload local Ollama models used by this session"],
+            &["/ollama - unload the local Ollama models used by this session"],
         );
     }
     if group && ctx.owner {

@@ -1,6 +1,7 @@
 use std::process::ExitCode;
 
 mod access;
+mod buttons;
 mod commands;
 mod console;
 mod cost;
