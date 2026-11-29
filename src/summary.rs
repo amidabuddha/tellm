@@ -1,4 +1,4 @@
-//! Carrying a conversation into a new one as a summary: `/new summary`, or
+//! Carrying a conversation into a new one as a summary: `/summary`, or
 //! tellm on its own once a chat reaches its token budget, asks the room's
 //! model to summarize the chat, then starts a new conversation whose system
 //! prompt holds the summary.
@@ -42,7 +42,7 @@ pub const MAX_AUTOMATIC_SUMMARY_FAILURES: u8 = 2;
 /// Why a conversation is being summarized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
-    /// The user sent `/new summary`.
+    /// The user sent `/summary` or `/new summary`.
     Command,
     /// The chat's context reached [`CONTEXT_SUMMARY_TOKENS`].
     TokenBudget,
@@ -118,7 +118,7 @@ pub fn carried_reply(summary: &str, left_out: usize) -> String {
 /// still the one it was; an automatic summary is tried again after the next
 /// reply.
 /// `will_retry` says whether an automatic summary is tried again after the
-/// next reply; it is ignored for `/new summary`.
+/// next reply; it is ignored for `/summary`.
 pub fn failed_reply(trigger: Trigger, error: &str, will_retry: bool) -> String {
     let next = match trigger {
         Trigger::Command => "so it continues unchanged",
@@ -126,7 +126,7 @@ pub fn failed_reply(trigger: Trigger, error: &str, will_retry: bool) -> String {
             "so it continues and I'll try again after the next reply"
         }
         Trigger::TokenBudget | Trigger::HistoryBytes => {
-            "so it continues unchanged. I won't try again on my own: /new summary tries now, /new starts a fresh chat"
+            "so it continues unchanged. I won't try again on my own: /summary tries now, /new starts a fresh chat"
         }
     };
     format!("Couldn't summarize this chat, {next}.\nProvider error: {error}")
@@ -188,7 +188,7 @@ mod tests {
         );
         let last = failed_reply(Trigger::HistoryBytes, "boom", false);
         assert!(last.contains("won't try again"), "{last}");
-        assert!(last.contains("/new summary"), "{last}");
+        assert!(last.contains("/summary tries now"), "{last}");
         assert_eq!(
             pruned_notice(1),
             "To keep this chat's history under 4 MiB, I dropped its oldest turn; the model no longer sees them."

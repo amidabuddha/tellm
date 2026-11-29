@@ -132,7 +132,8 @@ for their text instead: reply to the question to answer it.
 | Command | Does |
 |---|---|
 | `/help` | List the commands |
-| `/new` · `/new summary` | Start a new conversation, or carry a summary into it |
+| `/new` | Start a new conversation |
+| `/summary` | Start a new conversation that carries a summary of this one |
 | `/id` | Show this chat's id |
 | `/mode chat\|message` | One conversation, or one question per message |
 | `/model [KEY]` | Show or switch the model |
@@ -340,7 +341,7 @@ final word.
     unloads the models it used and stops the server it started.
   - Images go only to models that `ollama show` lists with `vision`.
 - **Conversation size:** a chat is summarized into a fresh one at 150k tokens
-  or 4 MiB of history. `/new summary` does it at any time.
+  or 4 MiB of history. `/summary` does it at any time.
 - **Attachments:** up to 20 MiB.
 - **Edited messages:** ignored, so an edit never costs a second request.
 

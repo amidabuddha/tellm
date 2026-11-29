@@ -81,7 +81,8 @@ pub enum ParsedRoute<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandAction {
     ResetHistory,
-    /// `/new summary`: summarize the conversation and carry the summary into
+    /// `/summary` or `/new summary`: summarize the conversation and carry
+    /// the summary into
     /// a new one.
     SummarizeChat,
     ShowChatId,
@@ -190,6 +191,7 @@ pub enum CommandAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KnownCommand {
     New,
+    Summary,
     Id,
     Mode,
     Model,
@@ -305,6 +307,7 @@ pub fn resolve(command: KnownCommand, args: &str, context: &CommandContext<'_>) 
     }
     match command {
         KnownCommand::New => route_new(args, shared),
+        KnownCommand::Summary => route_new("summary", shared),
         KnownCommand::Id => CommandAction::ShowChatId,
         KnownCommand::Mode => route_mode(args, context.settings, shared),
         KnownCommand::Model => route_model(args, context),
@@ -358,7 +361,8 @@ pub fn pair_code<'a>(text: &'a str, bot_username: Option<&str>) -> Option<&'a st
     }
 }
 
-/// `/new` starts over and `/new summary` carries a summary along. Anything
+/// `/new` starts over and `/new summary`, like `/summary`, carries a
+/// summary along; `/summary` takes no argument. Anything
 /// else is refused rather than read as a plain `/new`, so a mistyped
 /// `summary` never throws the conversation away.
 /// In a shared group `/new summary` is refused: there is no conversation
@@ -871,6 +875,7 @@ pub fn unknown_command(name: &str) -> CommandAction {
 fn parse_known_command(name: &str) -> Option<KnownCommand> {
     match name.to_ascii_lowercase().as_str() {
         "new" => Some(KnownCommand::New),
+        "summary" => Some(KnownCommand::Summary),
         "id" => Some(KnownCommand::Id),
         "mode" => Some(KnownCommand::Mode),
         "model" => Some(KnownCommand::Model),
@@ -1006,6 +1011,11 @@ mod tests {
         assert_eq!(
             route_command("/new Summary"),
             Route::Command(CommandAction::SummarizeChat)
+        );
+        assert_eq!(
+            route_command("/summary@TeLLM_test_bot"),
+            Route::Command(CommandAction::SummarizeChat),
+            "its own command, so the menu and links reach it"
         );
         // Like /new, it is not owner-gated.
         assert_eq!(
@@ -1846,7 +1856,7 @@ mod tests {
                 current: rooms::ChatMode::Message,
             })
         );
-        for text in ["/mode chat", "/mode message", "/new summary"] {
+        for text in ["/mode chat", "/mode message", "/new summary", "/summary"] {
             assert_eq!(
                 route_in(shared, text, Allowed),
                 rejected(CommandReject::StandaloneInSharedGroup),
@@ -1860,10 +1870,13 @@ mod tests {
                 "{text}"
             );
         }
-        assert_eq!(
-            route_in(ChatKind::PrivateGroup, "/new summary", Allowed),
-            Route::Command(CommandAction::SummarizeChat)
-        );
+        for text in ["/new summary", "/summary"] {
+            assert_eq!(
+                route_in(ChatKind::PrivateGroup, text, Allowed),
+                Route::Command(CommandAction::SummarizeChat),
+                "{text}"
+            );
+        }
     }
 
     #[test]

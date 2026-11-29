@@ -232,14 +232,14 @@ Notes:
   cut-off note, another reason gets a general one, and `content_filter` is
   a refusal. A chat-completions reply with `finish_reason: length` gets the
   cut-off note. Either one without text is a provider error whose reply
-  suggests `/reasoning low` or `/new summary`; `max_output_tokens` is named
+  suggests `/reasoning low` or `/summary`; `max_output_tokens` is named
   only for Anthropic, the one wire format that takes it.
 - Handle Anthropic `stop_reason: model_context_window_exceeded` (checked
   2026-11-27 against platform.claude.com, handling stop reasons): the reply
   stopped because the chat filled the context window. A cut-off answer gets
-  a closing note pointing at `/new summary`; one without text is the same
+  a closing note pointing at `/summary`; one without text is the same
   context-window error as an oversized prompt, so the error reply offers
-  `/new summary` too.
+  `/summary` too.
 - A chat-completions 200 is not always an answer (checked 2026-11-27
   against openrouter.ai, API errors): a body with an `error` object and no
   `choices`, or with an `error` on `choices[0]` and `finish_reason: error`,
@@ -262,7 +262,7 @@ Notes:
   xAI, Meta, Gemini, DeepSeek and the rest of the chat-completions dialect
   document none, so theirs stay ordinary API errors. A recognized one
   becomes `ProviderError::ContextWindowExceeded`: the chat's error reply
-  suggests `/new summary`, and a summary request is retried with fewer
+  suggests `/summary`, and a summary request is retried with fewer
   turns (§ Summaries).
 - A reply with neither text nor an image is a failed turn in every wire
   format: nothing is stored and the chat gets an error. Stored, it would be
@@ -498,10 +498,13 @@ calls a billing API and never fetches prices.
 
 ## Summaries
 
-- `/new summary`, or tellm on its own when a chat reaches its budget, asks
-  the room's current model to summarize the conversation, sends the summary
-  to the chat, and starts a new conversation that carries it. Like `/new`,
-  `/new summary` is not owner-gated.
+- `/summary` (also typed as `/new summary`), or tellm on its own when a
+  chat reaches its budget, asks the room's current model to summarize the
+  conversation, sends the summary to the chat, and starts a new
+  conversation that carries it. Like `/new`, `/summary` is not
+  owner-gated. It is its own command so the command menu reaches it, and
+  so a tip that names it links to it: Telegram links only the command
+  name, and in "/new summary" the link would start a fresh chat.
 - The summary request is an ordinary turn of the conversation: the same
   model, system prompt, full history, tools, web-search and image settings,
   and effort as any turn in the room, built by the same request path. Only
@@ -701,7 +704,7 @@ calls a billing API and never fetches prices.
 
 ### Telegram commands (v1)
 
-`/new` (incl. `summary`), `/id`, `/mode`, `/model` (incl. `pin`/`unpin`/`add`, owner-gated), `/role`,
+`/new`, `/summary`, `/id`, `/mode`, `/model` (incl. `pin`/`unpin`/`add`, owner-gated), `/role`,
 `/reasoning`, `/websearch`, `/imagegen`, `/cost`, `/memory`, `/remember`,
 `/forget` (the three memory commands owner-gated), `/allow`, `/deny`, `/pair`,
 `/ollama unload` (owner-gated), `/group` (setting it owner-gated; see
@@ -712,10 +715,10 @@ MCP tooling.
 Menu and help: one list in `menu.rs` decides which commands apply in a room
 for a viewer, and feeds both the Telegram command menu (the "/" button) and
 `/help`, so they never disagree. Other members of a shared group get `/id`
-and `/help`; a shared group shows no `/new`, `/mode` or memory commands;
+and `/help`; a shared group shows no `/new`, `/summary`, `/mode` or memory commands;
 `/websearch`, `/imagegen` and `/ollama` show only when the room's
-model has them; `/remember` and `/forget` only where memory is on; `/new
-summary` only in chat mode; owner commands only to owners. A command left
+model has them; `/remember` and `/forget` only where memory is on;
+`/summary` only in chat mode; owner commands only to owners. A command left
 out still works when typed. tellm sets the menus with `setMyCommands`
 (checked 2026-11-28 against core.telegram.org/bots/api#setmycommands and
 #determining-list-of-commands): for unapproved chats the default scope
@@ -733,9 +736,10 @@ question. Text that only starts with `/`, such as a path, stays model input.
 `/start`, which Telegram sends when someone first opens a direct chat with the
 bot, works as `/help` in a direct chat; in a group it is most likely another
 bot's, so it stays unknown there.
-Argument semantics: `/new [summary]` starts a new conversation, and with
-`summary` carries a summary of this one into it (§ Summaries); any other
-argument is refused, so a mistyped `summary` never ends a conversation. `/id`
+Argument semantics: `/new` starts a new conversation; `/new summary`
+works as `/summary`, which carries a summary of this one into it
+(§ Summaries) and ignores arguments; any other `/new` argument is refused,
+so a mistyped `summary` never ends a conversation. `/id`
 replies with the current Telegram chat id,
 `/mode [chat|message]`, `/model [key]` (the model the room already uses
 changes nothing, so the conversation goes on), `/role [text]`

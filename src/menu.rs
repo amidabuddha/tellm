@@ -43,7 +43,7 @@ pub struct Command {
 /// - A shared group has no conversation, so no `/new`, `/mode` or memory.
 /// - Web search, image generation and `/ollama` show only when the
 ///   room's model has them; `/remember` and `/forget` only where memory is
-///   on, and `/new summary` only in chat mode.
+///   on, and `/summary` only in chat mode.
 pub fn commands(ctx: &Context) -> Vec<Command> {
     let shared = ctx.kind == ChatKind::SharedGroup;
     let group = ctx.kind != ChatKind::Direct;
@@ -71,14 +71,13 @@ pub fn commands(ctx: &Context) -> Vec<Command> {
     }
 
     if !shared {
+        add("new", "Start a new chat", &["/new - start a new chat"]);
         if ctx.mode == ChatMode::Chat {
             add(
-                "new",
-                "Start a new chat, or carry a summary of this one into it",
-                &["/new [summary] - start a new chat, or carry a summary of this one into it"],
+                "summary",
+                "Carry a summary of this chat into a new one",
+                &["/summary - start a new chat that carries a summary of this one"],
             );
-        } else {
-            add("new", "Start a new chat", &["/new - start a new chat"]);
         }
     }
     add(
@@ -264,6 +263,7 @@ mod tests {
             names(&ctx),
             [
                 "new",
+                "summary",
                 "id",
                 "mode",
                 "model",
@@ -296,6 +296,10 @@ mod tests {
         }
         assert!(names.contains(&"ollama"));
         assert!(names.contains(&"memory"), "memory can still be turned on");
+        assert!(
+            !names.contains(&"summary"),
+            "message mode has no conversation to summarize"
+        );
         assert!(help_text(&local).contains("- /new - start a new chat"));
         assert!(
             !help_text(&local).contains("summary"),

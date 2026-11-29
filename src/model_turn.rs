@@ -134,7 +134,7 @@ fn reset_notice(reset: HistoryReset) -> Option<String> {
 }
 
 /// Why a model turn failed. A request the provider said is over the model's
-/// context window is told apart, so the chat can suggest `/new summary` and
+/// context window is told apart, so the chat can suggest `/summary` and
 /// a summary request can be retried with fewer turns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TurnError {
@@ -164,7 +164,7 @@ impl From<ProviderError> for TurnError {
 /// error can still surface per-message; suggest the off switch. A reply that
 /// used its whole output limit on thinking gets the two settings that help:
 /// less thinking, or a higher limit. A chat the model can no longer take in
-/// gets `/new summary`, which can leave the oldest turns out.
+/// gets `/summary`, which can leave the oldest turns out.
 pub(crate) fn provider_error_reply(error: &TurnError) -> String {
     let message = error.message.as_str();
     // Provider error texts use both spellings ("image generation" from
@@ -173,7 +173,7 @@ pub(crate) fn provider_error_reply(error: &TurnError) -> String {
     let mut reply = format!("Provider error: {message}");
     if error.context_window {
         reply.push_str(
-            "\nTip: this chat no longer fits the model's context window; /new summary carries a summary of it into a new chat",
+            "\nTip: this chat no longer fits the model's context window; /summary carries a summary of it into a new chat",
         );
     } else if message.contains("image media type") {
         reply.push_str(
@@ -195,7 +195,7 @@ pub(crate) fn provider_error_reply(error: &TurnError) -> String {
             "\nTip: /reasoning low, or raise max_output_tokens for this model in config.toml",
         );
     } else if message.contains("output limit") {
-        reply.push_str("\nTip: /reasoning low, or /new summary if this chat is long");
+        reply.push_str("\nTip: /reasoning low, or /summary if this chat is long");
     }
     reply
 }
@@ -612,7 +612,7 @@ mod tests {
             "{reply}"
         );
         assert!(reply.contains("Tip: this chat no longer fits"), "{reply}");
-        assert!(reply.contains("/new summary"), "{reply}");
+        assert!(reply.contains("/summary carries"), "{reply}");
         assert!(
             !TurnError::from(ProviderError::Api {
                 status: 400,

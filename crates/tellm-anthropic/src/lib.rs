@@ -91,7 +91,7 @@ pub const OUTPUT_LIMIT_BEFORE_TEXT: &str =
     "the reply reached the max_tokens output limit before any answer text";
 /// Appended to a reply that stopped because the chat filled the model's
 /// context window. Like [`CUT_OFF_NOTE`], only the user sees it.
-pub const CONTEXT_FULL_NOTE: &str = "\n\n(Reply cut off: this chat filled the model's context window. /new summary carries a summary of it into a new chat.)";
+pub const CONTEXT_FULL_NOTE: &str = "\n\n(Reply cut off: this chat filled the model's context window. /summary carries a summary of it into a new chat.)";
 /// Error message for a reply that filled the context window before any text.
 pub const CONTEXT_FULL_BEFORE_TEXT: &str =
     "the reply filled the model's context window before any answer text";
@@ -281,7 +281,7 @@ impl Provider for Anthropic {
             // stopped because input plus output filled the context window.
             // What came back is valid but incomplete. Without text it is the
             // same failure as an oversized prompt, so it takes that error
-            // and the runtime offers /new summary.
+            // and the runtime offers /summary.
             let context_full = stop_reason == "model_context_window_exceeded";
             if context_full && text_parts.is_empty() {
                 return Err(ProviderError::ContextWindowExceeded {

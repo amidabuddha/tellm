@@ -89,7 +89,7 @@ pub struct RoomState {
     /// replayed provider state and prompt caching keeps working.
     pub memory: Option<String>,
     /// The summary of an earlier conversation that the current one carries
-    /// (`/new summary`). It is set when that conversation ends and stays
+    /// (`/summary`). It is set when that conversation ends and stays
     /// until this one does, so it keeps the system prompt byte-stable the
     /// same way `memory` does.
     pub summary: Option<String>,
@@ -101,7 +101,7 @@ pub struct RoomState {
     /// Automatic summaries of the current conversation that failed. At
     /// [`summary::MAX_AUTOMATIC_SUMMARY_FAILURES`] the conversation is no
     /// longer summarized on its own, since each attempt sends all of it
-    /// again; `/new summary` still works.
+    /// again; `/summary` still works.
     pub failed_summaries: u8,
     history_turns: VecDeque<HistoryTurn>,
     generation: u64,

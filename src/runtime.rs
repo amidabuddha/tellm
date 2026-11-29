@@ -2423,7 +2423,7 @@ async fn send_best_effort(handles: &RuntimeHandles, chat_id: i64, text: &str) {
 }
 
 /// Asks the room's model to summarize the conversation and starts a new
-/// conversation that carries the summary (`/new summary`, or a chat that
+/// conversation that carries the summary (`/summary`, or a chat that
 /// reached its budget). The request is built exactly like a turn in the room
 /// (model, system prompt, history, tools and effort), so only its user
 /// message differs from what the provider has cached. The summary is the old
@@ -3880,7 +3880,7 @@ fn format_reject(reason: CommandReject) -> String {
             format!("Unknown command /{name}. Send /help for the list.")
         }
         CommandReject::UnknownNewOption { value } => format!(
-            "Unknown /new option \"{value}\". Use /new to start over, or /new summary to carry a summary of this chat into the new one."
+            "Unknown /new option \"{value}\". Use /new to start over, or /summary to carry a summary of this chat into the new one."
         ),
         CommandReject::MissingPairingCode => "Usage: /pair CODE.".to_string(),
         CommandReject::InvalidMemoryNumber { value } => {
@@ -5144,7 +5144,11 @@ mod tests {
 
         let sent = sent_texts(&telegram);
         assert_eq!(sent.len(), 2, "{sent:?}");
-        assert!(sent[0].contains("/new [summary]"), "{}", sent[0]);
+        assert!(
+            sent[0].contains("- /new - start a new chat\n- /summary"),
+            "{}",
+            sent[0]
+        );
         assert_eq!(sent[1], "Already using local. Nothing changed.");
         assert_eq!(
             handles.rooms.lock().await.get_or_default(42).history.len(),
