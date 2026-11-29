@@ -37,11 +37,13 @@
 //!   against Google's Interactions API reference and the Interactions `Usage`
 //!   type of googleapis js-genai). Output is billed including thinking, and
 //!   Google Search grounding is billed per search query (ai.google.dev
-//!   pricing). Tool-use prompt tokens are not priced: for Google Search they
-//!   are the grounding results, and Google's pricing says input tokens from
-//!   Grounding with Google Search are not charged (checked 2026-11-18
-//!   against cloud.google.com Vertex AI pricing; the ai.google.dev pricing
-//!   page bills grounding per query and lists no token charge for it).
+//!   pricing). Tool-use prompt tokens are not priced: Google Search, the only
+//!   Gemini tool tellm sends, reports none. Its retrieved results appear in
+//!   no token field, and the search tool's own instructions, which Google
+//!   bills for Gemini 4 Neon ("every token the model processes is counted
+//!   and billed, including ... internal tool system instructions"), are part
+//!   of `total_input_tokens` (checked 2026-11-29 against aistudio.google.com
+//!   pricing and the usage of a grounded `gemini-4-neon` request).
 
 use std::sync::OnceLock;
 use std::time::Duration;

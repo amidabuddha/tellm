@@ -418,9 +418,12 @@ calls a billing API and never fetches prices.
     `grounding_tool_count[].count` becomes web searches, which Google bills
     per query (Google's Interactions API reference and the js-genai
     Interactions `Usage` type; ai.google.dev pricing).
-    `total_tool_use_tokens` is not priced: for Google Search it holds the
-    grounding results, which Google's pricing does not charge as input
-    (cloud.google.com Vertex AI pricing).
+    `total_tool_use_tokens` is not priced: Google Search, the only Gemini
+    tool tellm sends, reports none there. Its retrieved results appear in
+    no token field, and the search tool's own instructions, which Google
+    bills for Gemini 4 Neon along with every other token the model
+    processes, are part of `total_input_tokens` (aistudio.google.com
+    pricing and the usage of a grounded request, checked 2026-11-29).
 - Cost of one reply: a cost the provider reports wins, because it is what was
   billed. Otherwise the model's optional `price` table in `config.toml` gives
   an estimate: each bucket times its per-million-token price, plus searches
