@@ -70,11 +70,16 @@ impl Trigger {
     }
 }
 
-/// The user message of a summary request.
+/// The user message of a summary request. The new conversation's system
+/// prompt holds the room's role and memory block again, so the summary
+/// leaves out what they already say; the earlier summary is replaced, so
+/// what still matters from it is carried over.
 pub const SUMMARY_REQUEST: &str = "Summarize our conversation so far so it can continue in a new \
     chat without the full history. Keep facts about my situation, decisions made, options \
-    considered and why, open questions and agreed next steps. Write compact notes in the \
-    language we have been using. Do not search the web.";
+    considered and why, open questions and agreed next steps. The new chat gets your \
+    instructions and my saved facts again, so leave out what they already say unless our \
+    conversation changed it. Any earlier summary is replaced, so carry over what still matters \
+    from it. Write compact notes in the language we have been using. Do not search the web.";
 
 const PROMPT_HEADER: &str = "Summary of the earlier part of this conversation:";
 
@@ -163,6 +168,8 @@ mod tests {
     #[test]
     fn the_request_asks_for_portable_notes_without_searching() {
         assert!(SUMMARY_REQUEST.contains("continue in a new chat"));
+        assert!(SUMMARY_REQUEST.contains("instructions and my saved facts again"));
+        assert!(SUMMARY_REQUEST.contains("carry over what still matters"));
         assert!(SUMMARY_REQUEST.contains("Do not search the web."));
         assert!(!SUMMARY_REQUEST.contains("  "), "{SUMMARY_REQUEST}");
     }

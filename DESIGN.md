@@ -515,6 +515,13 @@ calls a billing API and never fetches prices.
   compact notes (facts, decisions and why, open questions, next steps) in
   the conversation's language, without web search. The request prefix is
   therefore the one the provider has cached.
+- The summary leaves out what the new conversation gets on its own: the
+  instruction says the role and the saved memory facts come again, so the
+  notes skip what they already say unless the conversation changed it. A
+  carried summary is replaced, so the instruction asks to keep what still
+  matters from it. The role and memory stay in the summary request itself:
+  without them its system prompt would differ, and the provider could not
+  serve the history from its cache.
 - Its reply is the old conversation's last reply: its cost joins that
   conversation's total and gets the usual cost line, but its turn is not
   stored. The conversation then resets, and the room keeps the summary text,
