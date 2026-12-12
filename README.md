@@ -275,19 +275,29 @@ Model fields:
 
 OpenAI and Anthropic bill the pages a web search reads as input tokens, and
 those pages stay in the conversation, billed again with every later message.
-A `responses` model can hand its searches to another model instead:
+A `responses` model can hand its searches to another model instead, such as
+OpenAI's smaller GPT-6.2 Sol:
 
 ```toml
 [models.openai]
 # … as above
-researcher = "neon"
+researcher = "sol"
 
-[models.neon]
-wire_format = "gemini"
-model_name = "gemini-4-neon"
-api_key_secret = "gemini_api_key"
-thinking = "medium"
+[models.sol]
+wire_format = "responses"
+model_name = "gpt-6.2-sol"
+api_key_secret = "openai_api_key"   # the same key as Astra
+
+[models.sol.price]
+input = 2.0
+cached_input = 0.10
+cache_write = 2.5
+output = 10.0
+web_search = 10.0
 ```
+
+Sol pays for the pages it reads at its own lower rate, once, and Astra's
+conversation keeps only the findings.
 
 With `/websearch on`, the model gets a `research` function in place of its
 own search and calls it only when it needs facts it can't state reliably.
@@ -297,7 +307,10 @@ model.
 - The research model sees only the model's brief: not your role, memory or
   the conversation.
 - It allows up to three research calls per message, and `/websearch status` says
-  `on (research by neon)`.
+  `on (research by sol)`.
+- The reply links the sources it uses. If it links none, tellm adds a
+  Sources line with them. OpenAI requires clickable citations wherever
+  information from its web results is shown.
 - Give the research model a price table so the cost line includes its share.
 - Its provider's terms govern how its results may be used.
 

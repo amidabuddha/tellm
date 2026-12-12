@@ -639,9 +639,21 @@ calls a billing API and never fetches prices.
   model) with its own web search on.
 - Findings are the research model's text, cut at 12,000 characters since
   they are replayed with the conversation. Where the research model's wire
-  format reports cited sources (Gemini's `url_citation` annotations, checked
-  2026-12-12 against Google's Interactions API reference), up to eight are
-  listed under them. Findings written without a search are marked so.
+  format reports cited sources (the `url_citation` annotations of OpenAI
+  Responses `output_text` and Gemini Interactions `model_output`, checked
+  2026-12-12 against developers.openai.com, web search guide, and Google's
+  Interactions API reference), up to eight are listed under them as
+  Markdown links. Findings written without a search are marked so.
+- Citations: OpenAI asks that an interface showing web results, or
+  information from them, "show inline citations as prominent, clickable
+  links" (checked 2026-12-12, developers.openai.com web search guide). The
+  function's description asks the room's model to cite the sources it uses
+  inline as Markdown links. A reply that links none of the turn's sources
+  gets a `Sources:` line with up to eight links; a source counts as linked
+  when the reply holds its URL without the query, since models drop
+  tracking parameters. Only the delivered copy carries the line, like the
+  cost line, so the stored turn keeps the model's own text. Research models
+  on the Anthropic wire format report no sources to tellm yet.
 - Each call starts fresh: the research model keeps no state, and calls of
   one reply run in parallel. The function's description tells the room's
   model to make each brief self-contained, to state in a follow-up what is

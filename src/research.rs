@@ -15,7 +15,7 @@ use std::future::Future;
 use std::time::{Instant, SystemTime};
 
 use tellm_config::{ModelConfig, WireFormat};
-use tellm_core::research::{MAX_CALLS_PER_MESSAGE, ResearchCall, ResearchResult};
+use tellm_core::research::{CitedSource, MAX_CALLS_PER_MESSAGE, ResearchCall, ResearchResult};
 use tellm_core::{ChatRequest, ChatResponse, ContentPart, Usage};
 use tokio::task::JoinSet;
 
@@ -153,6 +153,7 @@ where
     let mut usage_known = true;
     let mut spend: Option<ResearchSpend> = None;
     let mut calls_left = limits.calls;
+    let mut sources = Vec::new();
     let today = console::local_date(SystemTime::now());
 
     for _ in 0..limits.main_requests {
@@ -171,7 +172,7 @@ where
         if response.research_calls.is_empty() {
             return Ok(Some(Researched {
                 response: ChatResponse {
-                    text: texts.join("\n\n"),
+                    text: with_sources(texts.join("\n\n"), &sources),
                     images,
                     turn_items,
                     usage: usage.filter(|_| usage_known),
@@ -191,6 +192,7 @@ where
             limits.refusal,
             &today,
             &dispatch,
+            &mut sources,
         )
         .await;
         if let Some(round) = round {
@@ -247,7 +249,8 @@ fn add_spend(total: &mut ResearchSpend, round: ResearchSpend) {
 
 /// Answers one reply's calls in order. Calls with a brief, within the limit,
 /// go to the research model at once, side by side; every other call gets a
-/// fixed answer. The spend is `None` when no call reached the research model.
+/// fixed answer. The sources the findings cite join `sources`, in call
+/// order. The spend is `None` when no call reached the research model.
 async fn answer_calls<D, Fut>(
     calls: &[ResearchCall],
     researcher: Option<&ResearchModel>,
@@ -255,12 +258,14 @@ async fn answer_calls<D, Fut>(
     refusal: &str,
     today: &str,
     dispatch: &D,
+    sources: &mut Vec<CitedSource>,
 ) -> (Vec<ResearchResult>, Option<ResearchSpend>)
 where
     D: Fn(ModelConfig, ChatRequest) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = Result<ChatResponse, TurnError>> + Send + 'static,
 {
     let mut outputs: Vec<Option<String>> = vec![None; calls.len()];
+    let mut call_sources: Vec<Vec<CitedSource>> = vec![Vec::new(); calls.len()];
     let mut searches = JoinSet::new();
     for (index, call) in calls.iter().enumerate() {
         let Some(brief) = &call.brief else {
@@ -307,7 +312,9 @@ where
                     (Some(first), None) => usage_sum = Some(first),
                     (None, _) => usage_unknown = true,
                 }
-                outputs[index] = Some(findings(&response, wire_format));
+                let cited = cited_sources(&response, wire_format);
+                outputs[index] = Some(findings(&response, &cited));
+                call_sources[index] = cited;
             }
             Err(error) => {
                 log::warn!(
@@ -322,6 +329,11 @@ where
         }
     }
     spend.usage = usage_sum.filter(|_| !usage_unknown);
+    for source in call_sources.into_iter().flatten() {
+        if !sources.iter().any(|known| known.url == source.url) {
+            sources.push(source);
+        }
+    }
 
     let results = calls
         .iter()
@@ -366,10 +378,20 @@ pub(crate) fn research_request(config: &ModelConfig, brief: &str, today: &str) -
     }
 }
 
+/// The sources a research model's reply cites, where its wire format reports
+/// them: `url_citation` annotations on Responses and Gemini.
+fn cited_sources(response: &ChatResponse, wire_format: Option<WireFormat>) -> Vec<CitedSource> {
+    match wire_format {
+        Some(WireFormat::Responses) => tellm_openai::cited_sources(&response.turn_items),
+        Some(WireFormat::Gemini) => tellm_gemini::cited_sources(&response.turn_items),
+        Some(WireFormat::Anthropic | WireFormat::Compat) | None => Vec::new(),
+    }
+}
+
 /// The findings the room's model gets for one call: the research model's
-/// text, cut at [`MAX_FINDINGS_CHARS`], with the sources it cited where its
-/// wire format reports them, and a note when it ran no search.
-fn findings(response: &ChatResponse, wire_format: Option<WireFormat>) -> String {
+/// text, cut at [`MAX_FINDINGS_CHARS`], with the sources it cited, and a
+/// note when it ran no search.
+fn findings(response: &ChatResponse, sources: &[CitedSource]) -> String {
     let mut text = response.text.trim().to_string();
     if text.is_empty() {
         text = "(The research model returned no findings.)".to_string();
@@ -380,24 +402,72 @@ fn findings(response: &ChatResponse, wire_format: Option<WireFormat>) -> String 
             "\n\n(Findings cut at {MAX_FINDINGS_CHARS} characters.)"
         ));
     }
-    if wire_format == Some(WireFormat::Gemini) {
-        let sources = tellm_gemini::cited_sources(&response.turn_items);
-        if !sources.is_empty() {
-            text.push_str("\n\nSources:");
-            for source in sources.iter().take(MAX_LISTED_SOURCES) {
-                let title = if source.title.is_empty() {
-                    &source.url
-                } else {
-                    &source.title
-                };
-                text.push_str(&format!("\n- {title}: {}", source.url));
-            }
+    if !sources.is_empty() {
+        text.push_str("\n\nSources:");
+        for source in sources.iter().take(MAX_LISTED_SOURCES) {
+            text.push_str(&format!("\n- {}", markdown_link(source)));
         }
     }
     if response.usage.is_some_and(|usage| usage.web_searches == 0) {
         text.insert_str(0, NO_SEARCH_PREFIX);
     }
     text
+}
+
+/// The reply as the chat gets it. Providers whose search results reach the
+/// user through the reply ask for clickable citations (OpenAI: "you must
+/// show inline citations as prominent, clickable links", checked 2026-12-12
+/// against developers.openai.com, web search guide). The function's
+/// description asks the room's model to link the sources it uses; a reply
+/// that links none of them gets a line listing them. A source counts as
+/// linked when the reply holds its URL without the query, since models
+/// often drop tracking parameters. Only the delivered copy carries the
+/// line, like the cost line, and a reply without text gets none.
+fn with_sources(text: String, sources: &[CitedSource]) -> String {
+    if text.trim().is_empty() || sources.is_empty() {
+        return text;
+    }
+    let linked = sources.iter().any(|source| {
+        let base = source.url.split(['?', '#']).next().unwrap_or_default();
+        !base.is_empty() && text.contains(base)
+    });
+    if linked {
+        return text;
+    }
+    let links: Vec<String> = sources
+        .iter()
+        .take(MAX_LISTED_SOURCES)
+        .map(markdown_link)
+        .collect();
+    format!("{text}\n\nSources: {}", links.join(" · "))
+}
+
+/// A Markdown link to a source, labelled with its title or, without one,
+/// its host. Brackets in the title and parentheses or spaces in the URL
+/// would end the link early, so they are replaced or percent-encoded.
+fn markdown_link(source: &CitedSource) -> String {
+    let title = source.title.trim();
+    let label = if title.is_empty() {
+        source
+            .url
+            .split("://")
+            .nth(1)
+            .and_then(|rest| rest.split(['/', '?', '#']).next())
+            .filter(|host| !host.is_empty())
+            .unwrap_or(&source.url)
+            .to_string()
+    } else {
+        title
+            .replace('[', "(")
+            .replace(']', ")")
+            .replace(['\n', '\r'], " ")
+    };
+    let url = source
+        .url
+        .replace(' ', "%20")
+        .replace('(', "%28")
+        .replace(')', "%29");
+    format!("[{label}]({url})")
 }
 
 #[cfg(test)]
@@ -892,10 +962,29 @@ mod tests {
             usage: usage(10, 10, 1),
             ..ChatResponse::default()
         };
+        let sources = cited_sources(&grounded, Some(WireFormat::Gemini));
         assert_eq!(
-            findings(&grounded, Some(WireFormat::Gemini)),
-            "The rate is fixed at 1.95583.\n\nSources:\n- bnb.bg: https://bnb.bg/rate\n- https://ecb.europa.eu/x: https://ecb.europa.eu/x"
+            findings(&grounded, &sources),
+            "The rate is fixed at 1.95583.\n\nSources:\n- [bnb.bg](https://bnb.bg/rate)\n- [ecb.europa.eu](https://ecb.europa.eu/x)"
         );
+        // The same annotations on a Responses message are read the same way.
+        let responses = ChatResponse {
+            turn_items: vec![json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{
+                    "type": "output_text",
+                    "text": "x",
+                    "annotations": [{"type": "url_citation", "url": "https://bnb.bg/rate", "title": "bnb.bg"}]
+                }]
+            })],
+            ..ChatResponse::default()
+        };
+        assert_eq!(
+            cited_sources(&responses, Some(WireFormat::Responses)),
+            sources[..1]
+        );
+        assert!(cited_sources(&responses, Some(WireFormat::Anthropic)).is_empty());
 
         let unsearched = ChatResponse {
             text: "From memory.".to_string(),
@@ -903,7 +992,7 @@ mod tests {
             ..ChatResponse::default()
         };
         assert_eq!(
-            findings(&unsearched, Some(WireFormat::Responses)),
+            findings(&unsearched, &[]),
             format!("{NO_SEARCH_PREFIX}From memory.")
         );
 
@@ -912,13 +1001,91 @@ mod tests {
             usage: None,
             ..ChatResponse::default()
         };
-        let cut = findings(&long, None);
+        let cut = findings(&long, &[]);
         assert!(cut.ends_with(&format!(
             "(Findings cut at {MAX_FINDINGS_CHARS} characters.)"
         )));
         assert_eq!(
             cut.chars().filter(|c| *c == 'é').count(),
             MAX_FINDINGS_CHARS
+        );
+    }
+
+    fn source(title: &str, url: &str) -> CitedSource {
+        CitedSource {
+            title: title.to_string(),
+            url: url.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_reply_that_links_none_of_its_sources_gets_a_sources_line() {
+        let sources = vec![
+            source("BNB [rates]", "https://bnb.bg/rate?utm_source=openai"),
+            source("", "https://en.wikipedia.org/wiki/Lev_(currency)"),
+        ];
+        assert_eq!(
+            with_sources("It's 1.95583.".to_string(), &sources),
+            "It's 1.95583.\n\nSources: [BNB (rates)](https://bnb.bg/rate?utm_source=openai) · \
+             [en.wikipedia.org](https://en.wikipedia.org/wiki/Lev_%28currency%29)"
+        );
+        // A reply that links one of them, even without its tracking query,
+        // is left as it is.
+        let linked = "It's 1.95583 ([BNB](https://bnb.bg/rate)).".to_string();
+        assert_eq!(with_sources(linked.clone(), &sources), linked);
+        assert_eq!(with_sources("No sources.".to_string(), &[]), "No sources.");
+        assert_eq!(with_sources(String::new(), &sources), "");
+    }
+
+    #[tokio::test]
+    async fn the_delivered_reply_carries_the_sources_but_the_stored_turn_does_not() {
+        let replies = Arc::new(Mutex::new(
+            vec![calling(0, &[Some("rate")]), answer(1, "It's 1.95583.")].into_iter(),
+        ));
+        let dispatch = move |config: ModelConfig, _request: ChatRequest| {
+            let replies = replies.clone();
+            async move {
+                if config.wire_format == WireFormat::Responses && config.model_name == "gpt-6.2-sol"
+                {
+                    return Ok(ChatResponse {
+                        text: "Fixed at 1.95583.".to_string(),
+                        turn_items: vec![json!({
+                            "type": "message",
+                            "content": [{
+                                "type": "output_text",
+                                "text": "Fixed at 1.95583.",
+                                "annotations": [{"type": "url_citation", "url": "https://bnb.bg/rate", "title": "BNB"}]
+                            }]
+                        })],
+                        usage: usage(10, 10, 1),
+                        ..ChatResponse::default()
+                    });
+                }
+                Ok(replies.lock().unwrap().next().unwrap())
+            }
+        };
+        let sol = ResearchModel {
+            key: "sol".to_string(),
+            config: model("gpt-6.2-sol", WireFormat::Responses, ThinkingLevel::Medium),
+        };
+        let done = complete_turn(
+            &astra(),
+            request(),
+            Some(&sol),
+            Limits::MESSAGE,
+            dispatch,
+            yes,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            done.response.text,
+            "It's 1.95583.\n\nSources: [BNB](https://bnb.bg/rate)"
+        );
+        assert_eq!(
+            done.response.turn_items.last().unwrap(),
+            &json!({"round": 1, "answer": "It's 1.95583."})
         );
     }
 

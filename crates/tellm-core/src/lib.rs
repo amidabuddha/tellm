@@ -269,7 +269,8 @@ pub mod research {
         conversation, and remembers no earlier call: make each brief self-contained, saying \
         what to find, why, and any constraints such as place, period, units or language, and \
         for a follow-up, what is already known and what is still missing. Include personal \
-        details only when the search needs them. You can call it at most 3 times per message; \
+        details only when the search needs them. When your answer uses the findings, cite \
+        their sources inline as Markdown links. You can call it at most 3 times per message; \
         calls made together run in parallel.";
     /// What the model reads about the brief.
     pub const BRIEF_DESCRIPTION: &str =
@@ -321,6 +322,47 @@ pub mod research {
     pub struct ResearchResult {
         pub call_id: String,
         pub output: String,
+    }
+
+    /// A web source a research model's reply cites.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct CitedSource {
+        pub title: String,
+        pub url: String,
+    }
+
+    /// The sources named by `url_citation` annotations, the shape OpenAI
+    /// Responses and Gemini Interactions share (`type`, `url`, `title`): in
+    /// order of first citation, without repeats or empty URLs. Annotations
+    /// of other types are skipped.
+    pub fn sources_from_annotations<'a>(
+        annotations: impl IntoIterator<Item = &'a Value>,
+    ) -> Vec<CitedSource> {
+        let mut sources: Vec<CitedSource> = Vec::new();
+        for annotation in annotations {
+            if annotation.get("type").and_then(Value::as_str) != Some("url_citation") {
+                continue;
+            }
+            let Some(url) = annotation
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|url| !url.is_empty())
+            else {
+                continue;
+            };
+            if sources.iter().any(|source| source.url == url) {
+                continue;
+            }
+            let title = annotation
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            sources.push(CitedSource {
+                title: title.to_string(),
+                url: url.to_string(),
+            });
+        }
+        sources
     }
 }
 

@@ -58,12 +58,20 @@
 //!   requests. The docs say nothing on replaying calls once the function is
 //!   no longer declared, so tellm sends a request without the function
 //!   through [`research_as_text`], which rewrites them as text.
+//! - Sources (checked 2026-12-12 against developers.openai.com, web search
+//!   guide): a reply that searched cites its sources as `url_citation`
+//!   annotations (`url`, `title`, `start_index`, `end_index`) on the
+//!   `output_text` of its `message` items; [`cited_sources`] reads them for a
+//!   research model's findings. OpenAI asks that an interface showing web
+//!   results, or information from them, show inline citations as prominent,
+//!   clickable links.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+pub use tellm_core::research::CitedSource;
 use tellm_core::research::{self, ResearchCall, ResearchResult};
 use tellm_core::{
     CUT_OFF_NOTE, ChatRequest, ChatResponse, ContentPart, GeneratedImage, OUTPUT_LIMIT_BEFORE_TEXT,
@@ -535,6 +543,32 @@ fn research_calls(output: &[Value]) -> Result<Vec<ResearchCall>, ProviderError> 
             })
         })
         .collect()
+}
+
+/// The sources cited by the `url_citation` annotations on the
+/// `output_text` of a reply's `message` items, in order of first citation
+/// and without repeats. Takes a reply's `turn_items` or `output`; other
+/// items are skipped.
+pub fn cited_sources(items: &[Value]) -> Vec<CitedSource> {
+    research::sources_from_annotations(
+        items
+            .iter()
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("message"))
+            .flat_map(|item| {
+                item.get("content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+            })
+            .filter(|content| content.get("type").and_then(Value::as_str) == Some("output_text"))
+            .flat_map(|content| {
+                content
+                    .get("annotations")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+            }),
+    )
 }
 
 /// Rewrites research exchanges as plain assistant text, for a request whose

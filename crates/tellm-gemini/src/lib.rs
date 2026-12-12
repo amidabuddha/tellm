@@ -56,6 +56,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tellm_core::research;
+pub use tellm_core::research::CitedSource;
 use tellm_core::{
     ChatRequest, ChatResponse, ContentPart, GeneratedImage, Provider, ProviderError, ProviderReply,
     ThinkingLevel, Usage, read_provider_response, trim_trailing_slash, usage_count,
@@ -201,58 +203,28 @@ impl Provider for Gemini {
     }
 }
 
-/// A source a grounded reply cites.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CitedSource {
-    pub title: String,
-    pub url: String,
-}
-
 /// The sources cited by the `url_citation` annotations of a reply's
 /// `model_output` steps, in order of first citation and without repeats.
 /// Takes a reply's `turn_items` or `steps`; other steps are skipped.
 pub fn cited_sources(steps: &[Value]) -> Vec<CitedSource> {
-    let mut sources: Vec<CitedSource> = Vec::new();
-    let annotations = steps
-        .iter()
-        .filter(|step| step.get("type").and_then(Value::as_str) == Some("model_output"))
-        .flat_map(|step| {
-            step.get("content")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-        })
-        .flat_map(|content| {
-            content
-                .get("annotations")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-        })
-        .filter(|annotation| {
-            annotation.get("type").and_then(Value::as_str) == Some("url_citation")
-        });
-    for annotation in annotations {
-        let Some(url) = annotation
-            .get("url")
-            .and_then(Value::as_str)
-            .filter(|url| !url.is_empty())
-        else {
-            continue;
-        };
-        if sources.iter().any(|source| source.url == url) {
-            continue;
-        }
-        let title = annotation
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        sources.push(CitedSource {
-            title: title.to_string(),
-            url: url.to_string(),
-        });
-    }
-    sources
+    research::sources_from_annotations(
+        steps
+            .iter()
+            .filter(|step| step.get("type").and_then(Value::as_str) == Some("model_output"))
+            .flat_map(|step| {
+                step.get("content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+            })
+            .flat_map(|content| {
+                content
+                    .get("annotations")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+            }),
+    )
 }
 
 /// Reads an Interaction `usage` object into disjoint [`Usage`] buckets. The

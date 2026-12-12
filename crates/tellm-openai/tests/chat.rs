@@ -6,7 +6,9 @@ use tellm_core::{
     CUT_OFF_NOTE, ChatRequest, ContentPart, OUTPUT_LIMIT_BEFORE_TEXT, Provider, ProviderError,
     ThinkingLevel,
 };
-use tellm_openai::{CONTENT_FILTER_REFUSAL, INCOMPLETE_NOTE, Responses, research_as_text};
+use tellm_openai::{
+    CONTENT_FILTER_REFUSAL, INCOMPLETE_NOTE, Responses, cited_sources, research_as_text,
+};
 use tellm_test_support::{MockHttpServer as MockOpenAi, MockResponse};
 use tokio::time::timeout;
 
@@ -990,4 +992,41 @@ fn research_as_text_keeps_the_facts_without_the_calls() {
     );
     let plain = vec![turn[0].clone(), turn[6].clone()];
     assert_eq!(research_as_text(plain.clone()), plain);
+}
+
+#[test]
+fn cited_sources_are_read_from_output_text_url_citations() {
+    let output = vec![
+        json!({ "type": "web_search_call", "action": { "type": "search", "query": "EUR BGN" } }),
+        json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "output_text",
+                    "text": "Fixed at 1.95583.",
+                    "annotations": [
+                        { "type": "url_citation", "start_index": 0, "end_index": 5, "url": "https://bnb.bg/r?utm_source=openai", "title": "BNB" },
+                        { "type": "url_citation", "url": "https://bnb.bg/r?utm_source=openai", "title": "BNB again" },
+                        { "type": "url_citation", "url": "https://ecb.europa.eu/r", "title": "ECB" }
+                    ]
+                },
+                { "type": "refusal", "annotations": [{ "type": "url_citation", "url": "https://not-text" }] }
+            ]
+        }),
+    ];
+
+    let sources = cited_sources(&output);
+
+    let pairs: Vec<(&str, &str)> = sources
+        .iter()
+        .map(|source| (source.title.as_str(), source.url.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("BNB", "https://bnb.bg/r?utm_source=openai"),
+            ("ECB", "https://ecb.europa.eu/r")
+        ]
+    );
 }
