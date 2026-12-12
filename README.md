@@ -312,7 +312,8 @@ them. A message that needs no search never reaches the research model.
 - The reply links the sources it uses. If it links none, tellm adds a
   Sources line with them. OpenAI requires clickable citations wherever
   information from its web results is shown, and Anthropic requires
-  citations to the original sources.
+  citations to the original sources. A Claude reply from its own web search
+  gets the same line, since Claude returns its citations beside the text.
 - Give the research model a price table so the cost line includes its share.
 - Its provider's terms govern how its results may be used.
 

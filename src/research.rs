@@ -78,6 +78,10 @@ pub(crate) struct Limits {
     /// last one fails the turn.
     pub(crate) main_requests: usize,
     pub(crate) refusal: &'static str,
+    /// Whether the reply gets a line listing its sources (see
+    /// [`with_sources`]). A summary's text becomes the new chat's start, so
+    /// it stays the model's own.
+    pub(crate) lists_sources: bool,
 }
 
 impl Limits {
@@ -86,6 +90,7 @@ impl Limits {
         calls: MAX_CALLS_PER_MESSAGE,
         main_requests: 5,
         refusal: LIMIT_REACHED,
+        lists_sources: true,
     };
     /// A summary request declares the function too, so its tool list (and
     /// with it the cached prefix) is the conversation's, but it never
@@ -95,6 +100,7 @@ impl Limits {
         calls: 0,
         main_requests: 2,
         refusal: NOT_WHILE_SUMMARIZING,
+        lists_sources: false,
     };
 }
 
@@ -157,6 +163,10 @@ where
 
     for _ in 0..limits.main_requests {
         let response = dispatch(main.clone(), request.clone()).await?;
+        add_sources(
+            &mut sources,
+            own_search_sources(main.wire_format, &response),
+        );
         match (response.usage, usage.as_mut()) {
             (Some(request_usage), Some(total)) => total.add(&request_usage),
             (Some(request_usage), None) => usage = Some(request_usage),
@@ -169,9 +179,14 @@ where
         images.extend(response.images);
 
         if response.research_calls.is_empty() {
+            let text = texts.join("\n\n");
             return Ok(Some(Researched {
                 response: ChatResponse {
-                    text: with_sources(texts.join("\n\n"), &sources),
+                    text: if limits.lists_sources {
+                        with_sources(text, &sources)
+                    } else {
+                        text
+                    },
                     images,
                     turn_items,
                     usage: usage.filter(|_| usage_known),
@@ -329,11 +344,7 @@ where
         }
     }
     spend.usage = usage_sum.filter(|_| !usage_unknown);
-    for source in call_sources.into_iter().flatten() {
-        if !sources.iter().any(|known| known.url == source.url) {
-            sources.push(source);
-        }
-    }
+    add_sources(sources, call_sources.into_iter().flatten());
 
     let results = calls
         .iter()
@@ -378,7 +389,30 @@ pub(crate) fn research_request(config: &ModelConfig, brief: &str, today: &str) -
     }
 }
 
-/// The sources a research model's reply cites, where its wire format reports
+/// Adds the sources not already listed, keeping the order of first mention.
+fn add_sources(sources: &mut Vec<CitedSource>, more: impl IntoIterator<Item = CitedSource>) {
+    for source in more {
+        if !sources.iter().any(|known| known.url == source.url) {
+            sources.push(source);
+        }
+    }
+}
+
+/// The sources the room's model cited from its provider's own web search,
+/// on the wire formats whose terms ask for citations to reach the user:
+/// Responses and Anthropic (see [`with_sources`]). A reply that didn't
+/// search cites none. Gemini's grounded replies are left as they are:
+/// Google's terms tie showing grounded results to its Search Suggestions,
+/// not to a list of links (checked 2026-12-12 against
+/// aistudio.google.com/docs/terms).
+fn own_search_sources(wire_format: WireFormat, response: &ChatResponse) -> Vec<CitedSource> {
+    match wire_format {
+        WireFormat::Responses | WireFormat::Anthropic => cited_sources(response, Some(wire_format)),
+        WireFormat::Gemini | WireFormat::Compat => Vec::new(),
+    }
+}
+
+/// The sources a model's reply cites, where its wire format reports
 /// them: `url_citation` annotations on Responses and Gemini,
 /// `web_search_result_location` citations on Anthropic.
 fn cited_sources(response: &ChatResponse, wire_format: Option<WireFormat>) -> Vec<CitedSource> {
@@ -417,11 +451,17 @@ fn findings(response: &ChatResponse, sources: &[CitedSource]) -> String {
 }
 
 /// The reply as the chat gets it. Providers whose search results reach the
-/// user through the reply ask for clickable citations (OpenAI: "you must
-/// show inline citations as prominent, clickable links", checked 2026-12-12
-/// against developers.openai.com, web search guide). The function's
-/// description asks the room's model to link the sources it uses; a reply
-/// that links none of them gets a line listing them. A source counts as
+/// user through the reply ask for citations the user can see (OpenAI: "you
+/// must show inline citations as prominent, clickable links", checked
+/// 2026-12-12 against developers.openai.com, web search guide; Anthropic:
+/// API output shown to end users must include citations to the original
+/// source, checked 2026-12-12 against platform.claude.com, web search
+/// tool). The sources are those the research model cited and those the
+/// room's model cited from its own provider's search. The research
+/// function's description asks the room's model to link the sources it
+/// uses, and OpenAI models link what they cite; Claude returns citations
+/// beside its text, not in it. A reply that links none of the sources gets
+/// a line listing them. A source counts as
 /// linked when the reply holds its URL without the query, since models
 /// often drop tracking parameters. Only the delivered copy carries the
 /// line, like the cost line, and a reply without text gets none.
@@ -1089,6 +1129,90 @@ mod tests {
             done.response.turn_items.last().unwrap(),
             &json!({"round": 1, "answer": "It's 1.95583."})
         );
+    }
+
+    /// A Claude reply that searched with Anthropic's own tool: its citations
+    /// sit beside the text, not in it.
+    fn claude_searched(text: &str) -> ChatResponse {
+        ChatResponse {
+            text: text.to_string(),
+            turn_items: vec![
+                json!({"role": "user", "content": [{"type": "text", "text": "Rate?"}]}),
+                json!({"role": "assistant", "content": [
+                    {"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {"query": "EUR BGN"}},
+                    {"type": "text", "text": text, "citations": [{
+                        "type": "web_search_result_location",
+                        "url": "https://bnb.bg/rate",
+                        "title": "BNB",
+                        "encrypted_index": "x",
+                        "cited_text": "1.95583"
+                    }]}
+                ]}),
+            ],
+            usage: usage(100, 10, 1),
+            ..ChatResponse::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_from_the_models_own_search_lists_what_claude_cited() {
+        let fable = model(
+            "claude-fable-5-2",
+            WireFormat::Anthropic,
+            ThinkingLevel::High,
+        );
+        let mut native = request();
+        native.research = false;
+        native.web_search = true;
+        native.history = Vec::new();
+
+        let reply = claude_searched("It's 1.95583.");
+        let (_, dispatch) = scripted(vec![reply.clone()]);
+        let done = complete_turn(&fable, native.clone(), None, Limits::MESSAGE, dispatch, yes)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            done.response.text,
+            "It's 1.95583.\n\nSources: [BNB](https://bnb.bg/rate)"
+        );
+        assert_eq!(done.response.turn_items, reply.turn_items, "stored as sent");
+
+        // A summary stays the model's own text.
+        let (_, dispatch) = scripted(vec![claude_searched("Summary.")]);
+        let done = complete_turn(&fable, native, None, Limits::SUMMARY, dispatch, yes)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.response.text, "Summary.");
+    }
+
+    #[tokio::test]
+    async fn a_grounded_gemini_reply_gets_no_sources_line() {
+        let neon = model("gemini-4-neon", WireFormat::Gemini, ThinkingLevel::Medium);
+        let grounded = ChatResponse {
+            text: "It's 1.95583.".to_string(),
+            turn_items: vec![json!({
+                "type": "model_output",
+                "content": [{
+                    "type": "text",
+                    "text": "It's 1.95583.",
+                    "annotations": [{"type": "url_citation", "url": "https://bnb.bg/rate", "title": "bnb.bg"}]
+                }]
+            })],
+            usage: usage(100, 10, 1),
+            ..ChatResponse::default()
+        };
+        let mut native = request();
+        native.research = false;
+        native.web_search = true;
+        native.history = Vec::new();
+        let (_, dispatch) = scripted(vec![grounded]);
+        let done = complete_turn(&neon, native, None, Limits::MESSAGE, dispatch, yes)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.response.text, "It's 1.95583.");
     }
 
     #[test]

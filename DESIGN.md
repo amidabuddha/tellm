@@ -703,8 +703,16 @@ calls a billing API and never fetches prices.
   inline as Markdown links. A reply that links none of the turn's sources
   gets a `Sources:` line with up to eight links; a source counts as linked
   when the reply holds its URL without the query, since models drop
-  tracking parameters. Only the delivered copy carries the line, like the
-  cost line, so the stored turn keeps the model's own text.
+  tracking parameters. The turn's sources are those the research model
+  cited and, on Responses and Anthropic, those the room's model cited from
+  its own provider's search, so a turn without a research model gets the
+  line too. That matters for Claude, whose citations come beside its text,
+  not in it; OpenAI models link what they cite. Gemini's grounded replies
+  get no line: Google's terms tie showing grounded results to its Search
+  Suggestions, not to a list of links (checked 2026-12-12,
+  aistudio.google.com/docs/terms). Only the delivered copy carries the
+  line, like the cost line, so the stored turn keeps the model's own text,
+  and a summary, whose text starts the new chat, gets none.
 - Each call starts fresh: the research model keeps no state, and calls of
   one reply run in parallel. The function's description tells the room's
   model to make each brief self-contained, to state in a follow-up what is
