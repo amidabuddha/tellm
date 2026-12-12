@@ -22,8 +22,9 @@ use crate::rooms::MAX_HISTORY_BYTES;
 ///   (developers.openai.com, compaction).
 /// - The lowest long-context price step among the presets is Grok 4.7's:
 ///   a prompt of 200K tokens or more bills the whole request at the higher
-///   rate (docs.x.ai, Grok 4.7). GPT-6.2 Astra's starts above 272K input
-///   tokens (developers.openai.com, GPT-6.2 Astra), and Claude Fable 5.2 has
+///   rate (docs.x.ai, Grok 4.7). GPT-6.3 Astra's starts above 272K input
+///   tokens (developers.openai.com, GPT-6.3 Astra, checked 2026-12-12), and
+///   Claude Fable 5.2 has
 ///   no long-prompt premium (platform.claude.com, pricing).
 /// - Context windows: Gemini 4 Carbon up to 1M tokens (deepmind.google model
 ///   card), Muse Wonder 1,048,576 (dev.meta.ai, models), Grok 4.7 500,000.

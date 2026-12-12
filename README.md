@@ -203,7 +203,7 @@ max_output_tokens = 64000
 
 [models.openai]
 wire_format = "responses"
-model_name = "gpt-6.2-astra"
+model_name = "gpt-6.3-astra"
 api_key_secret = "openai_api_key"
 thinking = "high"
 max_effort = "max"

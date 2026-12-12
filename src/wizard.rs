@@ -60,17 +60,17 @@ pub(crate) fn model_config_from_preset(preset: &ProviderPreset) -> ModelConfig {
 
 // Each preset is its lab's most capable model that an ordinary API key can
 // call; that is what tellm is for. All checked 2026-11-16 and rechecked
-// 2026-11-19, when only OpenAI's had changed, and 2026-11-27, when none had:
+// 2026-11-19 and 2026-12-12, when only OpenAI's had changed, and 2026-11-27,
+// when none had:
 // - platform.claude.com model docs: Claude Fable 5.2 uses ID claude-fable-5-2
 //   and is Anthropic's most capable generally available model (Claude Mythos
 //   5.2 is limited to verified organizations). Thinking is always adaptive,
 //   and effort accepts low/medium/high/xhigh/max.
-// - developers.openai.com API model docs (2026-11-19): GPT-6.2 Astra uses ID
-//   gpt-6.2-astra, is "our most capable model for your hardest projects",
-//   supports Responses with web search and image generation, and rejects
-//   reasoning effort "none". The page lists no other values; Artificial
-//   Analysis benchmarks it at low/medium/high/xhigh/max, the same tiers as
-//   GPT-6 Astra, whose page lists them.
+// - developers.openai.com API model docs (2026-12-12): GPT-6.3 Astra uses ID
+//   gpt-6.3-astra and is the flagship ("use GPT-6.3 Astra, our flagship
+//   model for complex reasoning and coding"). Its model page and the
+//   reasoning guide list reasoning effort low/medium/high/xhigh/max, so
+//   `low` is its lowest tier and `max` its top.
 // - docs.x.ai model docs: Grok 4.7 uses ID grok-4.7 and is the flagship; it
 //   accepts reasoning effort low/medium/high/xhigh and never max.
 // - dev.meta.ai Model API docs: Muse Wonder uses ID muse-wonder-1.0, is
@@ -108,9 +108,10 @@ pub(crate) fn model_config_from_preset(preset: &ProviderPreset) -> ModelConfig {
 // - platform.claude.com pricing: Claude Fable 5.2 is $8 input, $10 5-minute
 //   cache writes (tellm's `ephemeral` cache uses the 5-minute TTL), $0.20
 //   cache hits and $40 output per MTok; web search is $10 per 1,000.
-// - developers.openai.com model page (2026-11-19): gpt-6.2-astra is $8 input,
-//   $0.40 cached input, $10 30-minute cache writes (the default TTL, which
-//   tellm keeps) and $40 output per MTok; web search is $10 per 1,000 calls.
+// - developers.openai.com model page and pricing (2026-12-12): gpt-6.3-astra
+//   is $8 input, $0.40 cached input, $10 30-minute cache writes (the default
+//   TTL, which tellm keeps) and $40 output per MTok, rising to $16, $0.80,
+//   $20 and $60 above 272K input tokens; web search is $10 per 1,000 calls.
 // - xAI reports each response's billed cost, so the Grok preset needs none.
 // - dev.meta.ai pricing and rate limits (2026-11-27): muse-wonder-1.0 is $4
 //   input, $0.20 cached input and $20 output per MTok in Standard mode, with
@@ -146,9 +147,9 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
     },
     ProviderPreset {
         key: "openai",
-        label: "OpenAI GPT-6.2 Astra",
+        label: "OpenAI GPT-6.3 Astra",
         wire_format: WireFormat::Responses,
-        model_name: "gpt-6.2-astra",
+        model_name: "gpt-6.3-astra",
         base_url: None,
         api_key_secret: secrets::OPENAI_API_KEY,
         max_effort: Some("max"),
@@ -555,8 +556,8 @@ mod tests {
             ),
             (
                 "openai",
-                "OpenAI GPT-6.2 Astra",
-                "gpt-6.2-astra",
+                "OpenAI GPT-6.3 Astra",
+                "gpt-6.3-astra",
                 WireFormat::Responses,
             ),
             ("xai", "xAI Grok 4.7", "grok-4.7", WireFormat::Responses),

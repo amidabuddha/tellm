@@ -145,8 +145,8 @@ Validity caveats (OpenAI refreshed 2026-07-10; Anthropic refreshed
 - **"off" is configuration, like the top tier.** `/reasoning off` sends the
   model's optional `off_effort` value from `config.toml`. When that is unset
   tellm sends no reasoning setting and the provider default applies, which is
-  not "no thinking": Claude Fable 5.2 defaults to `high`; gpt-6.2-astra reasons
-  at its own default and rejects `none`; grok-4.7 defaults to `high`;
+  not "no thinking": Claude Fable 5.2 defaults to `high`; gpt-6.3-astra reasons
+  at its own default and lists no tier below `low`; grok-4.7 defaults to `high`;
   muse-wonder-1.0 defaults to `max`; Gemini 4 Carbon defaults to `medium`. None
   of the preset models can turn thinking off, so each preset writes its
   model's lowest tier (`minimal` for muse-wonder-1.0, checked 2026-11-17
@@ -163,9 +163,9 @@ Validity caveats (OpenAI refreshed 2026-07-10; Anthropic refreshed
   treats it as `high`; an older OpenAI model that stops at `high` needs
   `max_effort = "high"`), and `"high"` for chat completions and Gemini. Models
   that list a higher tier opt in with `max_effort = "max"`: OpenAI's GPT-5.6,
-  GPT-6, GPT-6.1, and GPT-6.2 families, Meta's muse-wonder-1.0, muse-spark-1.3, and
-  muse-ember-1.0, and DeepSeek over chat completions. No Grok model lists
-  `max`. Gemini 4 Neon and Gemini 4 Hydrogen list `xhigh` above `high` and opt
+  GPT-6, GPT-6.1, GPT-6.2, and GPT-6.3 families, Meta's muse-wonder-1.0,
+  muse-spark-1.3, and muse-ember-1.0, and DeepSeek over chat completions.
+  No Grok model lists `max`. Gemini 4 Neon and Gemini 4 Hydrogen list `xhigh` above `high` and opt
   in with `max_effort = "xhigh"`; Gemini 4 Carbon and Argon stop at `high`
   (checked 2026-11-27 against the model pages on aistudio.google.com/docs,
   where ai.google.dev now redirects). Built-in presets write the value their
@@ -648,7 +648,7 @@ calls a billing API and never fetches prices.
   starts at 150,000 input tokens by default, and OpenAI's compaction
   examples use `compact_threshold: 200000`. The lowest long-context price
   step among the presets is Grok 4.7's: a prompt of 200K tokens or more
-  bills the whole request at the higher rate. GPT-6.2 Astra's step is above
+  bills the whole request at the higher rate. GPT-6.3 Astra's step is above
   272K input tokens, and Claude Fable 5.2 has none. Gemini 4 Carbon and Muse
   Wonder have windows of about 1M tokens, Grok 4.7 500K.
 - When the provider says a summary request is over the model's context
@@ -1282,10 +1282,10 @@ itself.
 - First run: when `config.toml` is absent, the interactive wizard asks for a
   Telegram bot token, validates it with `getMe`, asks for one provider choice
   from the built-in list, which is each lab's most capable model that an
-  ordinary API key can call (rechecked 2026-11-27: Claude Fable 5.2, GPT-6.2
+  ordinary API key can call (rechecked 2026-12-12: Claude Fable 5.2, GPT-6.3
   Astra, Grok 4.7, Muse Wonder 1.0 in preview, Gemini 4 Carbon), each with the
   list prices that could be checked against the provider's pricing page
-  (Claude Fable 5.2 checked 2026-11-18, GPT-6.2 Astra 2026-11-19, Muse Wonder
+  (Claude Fable 5.2 checked 2026-11-18, GPT-6.3 Astra 2026-12-12, Muse Wonder
   1.0 and Gemini 4 Carbon 2026-11-27; Grok needs none because xAI reports its
   billed cost). Gemini 4 Carbon gets the price Google charges from 2026-12-01,
   twice its launch price, and no search price, because Google's first 5,000
