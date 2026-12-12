@@ -123,9 +123,13 @@ pub(crate) fn model_config_from_preset(preset: &ProviderPreset) -> ModelConfig {
 //   2026-11-30, so the preset writes the later price. Caching is implicit
 //   only and the page lists no cache-write price. Google Search grounding
 //   is free for 5,000 requests a month, shared across Gemini 3 and newer
-//   models, then $14 per 1,000. The preset leaves the search price unset,
-//   so searches count as free instead of overstating a chat that stays
-//   inside the free allowance.
+//   models and capped at 1,500 a day, then $14 per 1,000. The preset leaves
+//   the search price unset, so searches count as free instead of
+//   overstating a chat that stays inside the free allowance. Rechecked
+//   2026-12-12 against the pricing page: the same prices, and cache writes
+//   on Gemini 4 models cost 1.25 times the input rate from 2027-01-12.
+//   The Interactions usage reports no cache-write count, so the preset
+//   still writes no cache-write price.
 const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         key: "anthropic",

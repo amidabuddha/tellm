@@ -400,8 +400,10 @@ Notes:
   same steps and usage as `v1beta`, and Google supports a stable version
   for its major version's lifetime, while `v1beta` may change (checked
   2026-12-12 against aistudio.google.com, Interactions API reference and
-  API versions).
-  Gemini 4 Carbon is a drop-in model id on the same API (checked
+  API versions). Gemini 4 Argon is deprecated: from 2026-12-15 Google
+  sends its requests to Gemini 4 Carbon at Carbon's rates (checked
+  2026-12-12 against aistudio.google.com, models and changelog). Gemini 4
+  Carbon is a drop-in model id on the same API (checked
   2026-11-17 against Google's Gemini 4 Carbon developer guide), and so is
   Gemini 4 Neon, whose Interactions thinking levels are lowercase (checked
   2026-11-27 against Google Cloud's Gemini 4 Neon developer's guide).
@@ -504,6 +506,11 @@ calls a billing API and never fetches prices.
     bills for Gemini 4 Neon along with every other token the model
     processes, are part of `total_input_tokens` (aistudio.google.com
     pricing and the usage of a grounded request, checked 2026-11-29).
+    From 2027-01-12 Google bills cache writes on Gemini 4 models at 1.25
+    times the input rate, but the usage reports reads alone
+    (`total_cached_tokens`) and no write count, so the cost line cannot
+    price them (checked 2026-12-12 against aistudio.google.com pricing,
+    changelog and the Interactions API reference).
 - Cost of one reply: a cost the provider reports wins, because it is what was
   billed. Otherwise the model's optional `price` table in `config.toml` gives
   an estimate: each bucket times its per-million-token price, plus searches
@@ -1307,9 +1314,10 @@ itself.
   1.0 and Gemini 4 Carbon 2026-11-27; Grok needs none because xAI reports its
   billed cost). Gemini 4 Carbon gets the price Google charges from 2026-12-01,
   twice its launch price, and no search price, because Google's first 5,000
-  searches a month are free and a missing search price counts searches as
-  free. A secret whose `TELLM_*` variable is set is taken from it without a
-  prompt and is not stored, since that variable overrides any stored value;
+  searches a month (at most 1,500 a day) are free and a missing search price
+  counts searches as free (rechecked 2026-12-12). A secret whose `TELLM_*`
+  variable is set is taken from it without a prompt and is not stored, since
+  that variable overrides any stored value;
   a set but empty or non-UTF-8 variable stops the wizard with its name. The
   wizard validates the config it is about to write before it stores
   anything, then stores the other Telegram/provider
