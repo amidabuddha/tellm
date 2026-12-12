@@ -237,8 +237,10 @@ pub struct User {
     pub first_name: String,
     pub username: Option<String>,
     /// Whether privacy mode is off, so the bot gets every group message.
-    /// Returned only by getMe; checked 2026-11-28 against
-    /// core.telegram.org/bots/api#user.
+    /// Only getMe's `BotFullInfo` has it (always present there); since Bot
+    /// API 10.5 the `User` of a message sender no longer lists it, so it is
+    /// `None` on those (checked 2026-12-12 against
+    /// core.telegram.org/bots/api#botfullinfo and #user).
     #[serde(default)]
     pub can_read_all_group_messages: Option<bool>,
 }
@@ -414,7 +416,10 @@ impl Telegram {
 
     /// Validate the bot token and fetch bot metadata.
     pub async fn get_me(&self) -> Result<User, TelegramError> {
-        // Checked 2026-07-04 against core.telegram.org/bots/api#getme.
+        // getMe returns a BotFullInfo, whose id, is_bot, first_name,
+        // username and can_read_all_group_messages carry the names and
+        // types `User` reads (checked 2026-12-12 against
+        // core.telegram.org/bots/api#getme and #botfullinfo, Bot API 10.5).
         self.post_json("getMe", &json!({})).await
     }
 

@@ -1052,8 +1052,9 @@ that key is configured again.
 - After approval the room replies with its current model and the /model /
   /model pin next steps, with the model picker's buttons under it; a shared
   group is then asked who will use it (§ Shared groups). While privacy
-  mode is on (getMe's `can_read_all_group_messages` is false; checked
-  2026-11-28 against core.telegram.org/bots/api#user), a group's setup
+  mode is on (getMe's `can_read_all_group_messages` is false; since Bot API
+  10.5 getMe returns a `BotFullInfo` that carries it, checked 2026-12-12
+  against core.telegram.org/bots/api#botfullinfo), a group's setup
   message and the console say so: unless the bot is an admin there, it gets
   only commands and replies to its messages. Both advise making the bot an
   admin, which needs no re-add: a privacy-mode change reaches only groups
