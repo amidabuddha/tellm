@@ -53,7 +53,7 @@ equivalent, no router layer. Dispatch is a plain enum match in the binary.
 | root binary | Runtime loop, command router, sessions, pairing, wizard, local Ollama lifecycle |
 
 Inside the root binary, runtime-owned concerns are split into
-`src/{runtime,model_turn,persistence,wizard,rooms,access,commands,ollama,cost,memory,summary}.rs`.
+`src/{runtime,model_turn,persistence,wizard,rooms,access,commands,ollama,cost,memory,summary,research}.rs`.
 The private `model_turn` module owns Telegram input/attachment normalization,
 provider-neutral request construction, provider dispatch and secret lookup,
 and model-response delivery. `runtime` retains access checks, cancellation,
@@ -66,7 +66,8 @@ private `cost` module turns a reply's usage into its cost line and keeps each
 room's running total. The private `memory` module owns the owner's memory file
 and the memory block it adds to the system prompt (see § Memory). The private
 `summary` module owns the summary request and the summary block a new
-conversation carries (see § Summaries).
+conversation carries (see § Summaries). The private `research` module runs a
+turn whose model delegates web search to a research model (see § Research).
 
 ## Unified parameter set
 
@@ -76,9 +77,13 @@ The core model is deliberately minimal — only what is common across providers:
   document parts for the new user turn)
 - `thinking: off | low | medium | high | max`
 - `web_search: bool`, `image_generation: bool`
+- `research: bool`, which offers tellm's research function, and
+  `research_results`, the answers to the research calls of the request
+  before; a request that only answers calls has no `input` (§ Research)
 
 Each `ChatResponse` also carries the reply's `usage`, normalized as described
-in § Usage and cost.
+in § Usage and cost, and its `research_calls`: a reply with any is not
+finished, and the runtime answers them and continues the turn.
 
 ### Opaque provider state
 
@@ -115,6 +120,10 @@ state, so:
   whole. The runtime still never inspects the items. Anthropic removes
   thinking blocks (see Notes); the other wire formats keep their turns
   unchanged.
+- A research turn's calls and their answers are stored with the turn in the
+  wire format's own shape and replayed verbatim. A request that doesn't
+  offer the research function sends them through the wire-format crate,
+  which rewrites them as plain text (§ Research).
 
 Thinking-level translation (verified against live provider docs 2026-07-05;
 Gemini 3.6 Flash refreshed 2026-07-26;
@@ -317,6 +326,22 @@ Notes:
   against dev.meta.ai). OpenAI image generation uses `image_generation`, and
   `image_generation_call.result` base64 payloads become `GeneratedImage`; xAI
   and Meta image generation are unsupported in the Responses crate.
+- The Responses research function (checked 2026-12-12 against
+  developers.openai.com, function calling, reasoning and prompt caching;
+  dev.meta.ai, tool calling; docs.grok.com, function calling) is a flat
+  `{"type": "function", "name", "description", "parameters", "strict":
+  true}` tool, where strict mode needs every property required and
+  `additionalProperties: false`; xAI documents no `strict`, so its copy has
+  none. A call is a `function_call` output item with `call_id`, `name` and
+  `arguments` as a JSON string, and parallel calls are on by default. The
+  answer is a `function_call_output` input item with the same `call_id`.
+  Under `store: false` the reasoning items that came with the calls are
+  replayed with them in order, which verbatim `turn_items` already do. A
+  `function_call` without a `call_id` is a provider error, and so is a reply
+  with `status: incomplete` that holds a call. No `tool_choice` is sent:
+  the model decides, and Meta accepts only `auto`. Anthropic, Gemini and
+  chat-completions report the function as unsupported before any provider
+  call.
 - Chat-completions compat uses the broad OpenAI/Ollama dialect: `messages`,
   `stream: false`, `reasoning_effort`, and image input via `image_url` data
   URLs, while leaving output length to the endpoint's default rather than
@@ -384,7 +409,7 @@ calls a billing API and never fetches prices.
   Disjoint buckets matter because the shapes differ: OpenAI-style APIs count
   cache reads and writes inside their input total, while Anthropic reports
   them beside it. Each wire-format crate converts its own shape; a reply made
-  of several requests (Anthropic `pause_turn`) sums them for cost, and
+  of several requests (Anthropic `pause_turn`, a research turn) sums them for cost, and
   records the last request's input plus output as the conversation's size,
   since each request resent everything before it. `usage` is `None`
   when the provider sent no usage block, and missing fields count as zero.
@@ -452,6 +477,16 @@ calls a billing API and never fetches prices.
   `/role`, `/mode message`, and the terminal `reset`. A failed reply is not
   counted even though the provider may have billed it, so the provider's own
   billing stays the source of truth.
+- A research turn (§ Research) adds the research model's share: its usage
+  priced with its own `price` table, shown beside the amount, for example
+  `Cost ≈ $0.062 (2 searches, research ≈ $0.033)`. The searches count both
+  models' searches. The room model's tokens alone make the conversation's
+  size and its cache hit rate, since the research model's requests are not
+  part of the conversation. A research share with no known cost makes the
+  line `Cost ≥` the known part and says `research cost unknown`; research
+  calls that all failed say `research failed`. `/cost` adds a line with the
+  research model's calls, failures, searches, tokens and cost, and when a
+  cost is unknown it names the first of the two models without a price.
 
 ## Memory
 
@@ -497,7 +532,8 @@ calls a billing API and never fetches prices.
   cleared with the conversation (`/new`, `/model`, `/role`, `/mode message`,
   terminal `reset`).
 - Privacy: in a room with memory on, every request carries the facts to that
-  room's provider. tellm does not log them.
+  room's provider. tellm does not log them. A research model never gets them
+  (§ Research).
 
 ## Summaries
 
@@ -532,6 +568,11 @@ calls a billing API and never fetches prices.
   the conversation ends, so the system prompt stays byte-stable like the
   memory block. `/new`, `/model`, `/role`, `/mode message` and the terminal
   `reset` clear it with the conversation.
+- A summary never researches. In a room whose model has a research model,
+  the summary request offers the research function like every turn, so its
+  tool list and cached prefix stay the conversation's, but a call gets a
+  fixed answer that research is not available while summarizing, and the
+  request is sent at most twice.
 - A chat without history, or in message mode, has nothing to summarize and
   is told so. A failed summary request, or a reply without text, leaves the
   conversation unchanged, and the chat says so.
@@ -564,6 +605,88 @@ calls a billing API and never fetches prices.
   was too much. The kept turns go through their wire-format crate as after
   any history edit (§ Opaque provider state), and the summary message says
   how many of the oldest turns it leaves out.
+
+## Research
+
+- A room model whose table names a `researcher`, another configured model,
+  delegates web search to it. While the room's web search is on, its
+  requests offer one built-in function, `research(brief)`, in place of the
+  provider's own search tool, never both. The model calls it when it needs
+  facts it can't state reliably: current, local or specific information.
+  tellm sends the brief to the research model, which searches with its own
+  provider's search, and returns the condensed findings as the call's
+  answer. The room's model then writes the reply. A turn that needs no
+  search makes no call and never reaches the research model.
+- Why: provider search on OpenAI Responses or Anthropic bills each search
+  and bills the pages it retrieves as input tokens, which then stay in the
+  history and are sent again with every later turn. With a research model,
+  the conversation holds only the brief and the findings, a few hundred
+  tokens, and the bulk of the search stays on the research model's side.
+- The answering model never changes: the research model reports facts to
+  the room's model, never to the chat. This is one fixed function whose only
+  effect is a web search by another configured model, not a tool system or
+  model routing (see Non-goals).
+- The research request: a fixed system prompt (`RESEARCH_SYSTEM` in
+  `research.rs`) saying it is the research step for another assistant and
+  sees only the brief; it reports the facts that bear on the brief with
+  numbers, dates and units and the source of each, says where sources
+  disagree, what is missing and how recent it is, gives no advice and no
+  answer, stays under about 300 words, never invents a source or URL, and
+  writes in the brief's language. The input is `Today is YYYY-MM-DD.` and
+  the brief, so the system prompt stays byte-stable for caching. No history,
+  role, memory or carried summary. The research model runs at its own
+  configured `thinking` level (a room's `/reasoning` applies to the room's
+  model) with its own web search on.
+- Findings are the research model's text, cut at 12,000 characters since
+  they are replayed with the conversation. Where the research model's wire
+  format reports cited sources (Gemini's `url_citation` annotations, checked
+  2026-12-12 against Google's Interactions API reference), up to eight are
+  listed under them. Findings written without a search are marked so.
+- Each call starts fresh: the research model keeps no state, and calls of
+  one reply run in parallel. The function's description tells the room's
+  model to make each brief self-contained, to state in a follow-up what is
+  known and what is missing, and to include only the personal details the
+  search needs. Follow-ups go straight from the room's model to the research
+  model within the turn.
+- Limits: three research calls per user message, which the function's
+  description states. A call over the limit, one whose brief can't be read,
+  or one naming another function gets a fixed answer instead. The room's
+  model gets at most five requests per message; one still calling research
+  at the fifth fails the turn. Every call is answered: a call stored without
+  its answer would make every later request of the conversation fail.
+- Failures: a research call that fails, for example because the research
+  model's key ran out of credit, is answered with a note saying so and
+  asking the model to answer from what it knows and say it couldn't check
+  current sources; the turn goes on, and the cost line says the research
+  failed. An error from the room's model fails the turn as usual, and
+  nothing of it is stored.
+- One turn: every request of the turn and every answer are stored as one
+  turn of the history, so pruning and summary trimming never split them. The
+  reply's text is each request's text, joined by a blank line. Before each
+  round of research tellm checks that the chat still wants the turn (no
+  reset, revocation or shutdown in between); if not, it stops without
+  researching, and the generation guard applies at commit as for any turn.
+- History: the calls and answers are stored in the room model's own shape
+  (Responses `function_call` and `function_call_output` items) and replayed
+  verbatim. A request that doesn't offer the function, because web search is
+  off or the model's `researcher` was removed from the config, sends them
+  through the wire-format crate instead, which rewrites each exchange as an
+  assistant message holding its brief and findings. The stored history keeps
+  the calls, so turning web search back on replays them as they were, and
+  the rewrite is the same on every request, so the prefix stays cacheable.
+  The OpenAI docs don't say whether a call to an undeclared function may be
+  replayed, so tellm never sends one.
+- Privacy: the brief goes to the research model's provider. The role, memory
+  facts, carried summary and history do not. tellm logs research counts,
+  searches and durations, never briefs or findings.
+- Scope: a room model on the Responses wire format (OpenAI, xAI, Meta) may
+  name a researcher; the research model may be any model that can search the
+  web (not chat-completions) and has no researcher of its own.
+- The research model's provider's terms govern how its results may be
+  reused, including passing them to another provider's model. Which model
+  researches is the user's choice in `config.toml`.
+- `/websearch` and its status say `on (research by KEY)` when the room's
+  model has a research model.
 
 ## Runtime model (ported from console-chat-gpt)
 
@@ -613,7 +736,8 @@ calls a billing API and never fetches prices.
   system prompt; `/model unpin` does the same even if the effective wire format
   does not change. `/websearch` keeps the conversation: it changes the tool
   list, not the instructions, so it only triggers the opaque-state repair
-  described in § Opaque provider state. Terminal `reset` clears all in-memory
+  described in § Opaque provider state (and, with a research model, the
+  research rewrite described in § Research). Terminal `reset` clears all in-memory
   histories while keeping room settings. Monotonic room generations prevent an
   older in-flight result or rollback from repopulating reset or revoked state.
 - The `model_turn` boundary converts Telegram text, photos, and documents into
@@ -755,7 +879,7 @@ replies with the current Telegram chat id,
 changes nothing, so the conversation goes on), `/role [text]`
 with `clear|off|none|reset` clearing the role, `/reasoning
 [default|off|low|medium|high|max]`, `/websearch [on|off|status]` (no argument
-toggles), `/imagegen [on|off|status]` (no argument toggles), `/cost
+toggles; with a research model it says `on (research by KEY)`), `/imagegen [on|off|status]` (no argument toggles), `/cost
 [on|off|status]` (no argument or `status` shows the conversation's running
 cost, token breakdown, cache hit rate and size; `on`/`off` shows or hides
 the cost line under each reply; unset, it is on except in a shared group),
@@ -1047,8 +1171,10 @@ itself.
   non-compat models name a secret; compat models have a valid absolute URL;
   credential-bearing endpoints use HTTPS; non-loopback keyless compat HTTP has
   the explicit per-model opt-in described above; URLs contain no embedded
-  credentials; and each chat is pinned to at most one model. All problems are
-  reported at once; the bot refuses invalid config.
+  credentials; each chat is pinned to at most one model; and a `researcher`
+  belongs to a Responses model and names another configured model that can
+  search the web (not chat-completions) and has no researcher of its own.
+  All problems are reported at once; the bot refuses invalid config.
 - Secrets (bot token, API keys): OS keychain via `keyring-core` plus direct
   platform-store registration (Apple native keychain, Windows native, zbus
   Secret Service; checked 2026-07-05 after keyring 4.1.3's `v1` wrapper failed
@@ -1122,11 +1248,14 @@ are written. Network fallback chains get a small mocked-Telegram harness.
 
 ## Non-goals (v1)
 
-- No MCP, no tools beyond provider-native web search / image generation.
+- No MCP, no tools beyond provider-native web search / image generation and
+  tellm's one research function, whose only effect is a native web search by
+  another configured model (§ Research).
 - No streaming. No conversation persistence (the curated memory in § Memory
   holds facts, not conversations, and a carried summary lives in memory
   only, like the conversation). No multi-messenger.
-- No OpenAI Assistants, no AI-managed model routing.
+- No OpenAI Assistants, no AI-managed model routing: a research model
+  reports to the room's model and never answers the chat.
 - No PDF text extraction (native provider passthrough instead).
 
 ## Open questions

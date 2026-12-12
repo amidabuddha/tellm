@@ -1,0 +1,936 @@
+//! Delegated web research (DESIGN.md § Research). A room model whose config
+//! names a `researcher` gets tellm's research function instead of its
+//! provider's own web search. When it calls the function, tellm sends the
+//! brief to the research model, which searches with its own provider's
+//! search and answers with condensed findings, and the turn continues with
+//! them. The research model sees the brief and nothing else: no role, no
+//! memory, no summary and no history.
+//!
+//! [`complete_turn`] runs a whole turn: every request to the room's model
+//! and every research call in between. It returns one reply and one turn
+//! for the history, or an error, so a call is never stored without its
+//! answer.
+
+use std::future::Future;
+use std::time::{Instant, SystemTime};
+
+use tellm_config::{ModelConfig, WireFormat};
+use tellm_core::research::{MAX_CALLS_PER_MESSAGE, ResearchCall, ResearchResult};
+use tellm_core::{ChatRequest, ChatResponse, ContentPart, Usage};
+use tokio::task::JoinSet;
+
+use crate::console;
+use crate::model_turn::TurnError;
+
+/// A room model's research model, resolved from its `researcher` key.
+#[derive(Debug, Clone)]
+pub(crate) struct ResearchModel {
+    pub(crate) key: String,
+    pub(crate) config: ModelConfig,
+}
+
+/// The research model's system prompt. It is fixed, so the provider can
+/// cache it; the date goes into the request's input instead.
+pub(crate) const RESEARCH_SYSTEM: &str = "You are the research step for another assistant, \
+    which writes the final answer. You see only its brief, not the conversation. Search the \
+    web for what the brief asks and report what you find. Don't answer the user, give advice, \
+    recommend, or draw conclusions the sources don't state. Report the facts that bear on the \
+    brief, with numbers, dates and units, and name the source of each. Say where sources \
+    disagree, where information is missing, and how recent it is. Prefer primary and recent \
+    sources. Be compact: no introduction or closing summary, plain sentences or short bullets, \
+    under 300 words unless the brief asks for more. Never invent a source or a URL. Write in \
+    the brief's language.";
+
+/// The answer to a call over the message's research limit.
+pub(crate) const LIMIT_REACHED: &str = "Research limit for this message reached. Answer with \
+    what you have and say what you could not check.";
+/// The answer to a call made while summarizing.
+pub(crate) const NOT_WHILE_SUMMARIZING: &str = "Research is not available while summarizing. \
+    Write the summary from the conversation.";
+/// The answer to a call whose brief can't be read, or that named another
+/// function.
+pub(crate) const MALFORMED_CALL: &str =
+    "This call could not be read. Call research with a non-empty brief.";
+/// Put before findings the research model wrote without searching, so the
+/// room's model knows they weren't checked against the web.
+pub(crate) const NO_SEARCH_PREFIX: &str = "(Answered without a web search.)\n\n";
+/// Longest findings passed on. They are stored with the turn and replayed
+/// on every later request of the conversation, so a research model that
+/// ignores the length the prompt asks for can't bloat the chat.
+pub(crate) const MAX_FINDINGS_CHARS: usize = 12_000;
+/// Most sources listed under the findings.
+const MAX_LISTED_SOURCES: usize = 8;
+
+/// The answer to a call whose research request failed.
+pub(crate) fn failed(reason: &str) -> String {
+    format!(
+        "Research failed ({reason}). Answer from what you know and say that you could not \
+         check current sources."
+    )
+}
+
+/// How far one turn may go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Limits {
+    /// Research calls sent to the research model; calls past it get
+    /// `refusal`.
+    pub(crate) calls: usize,
+    /// Requests to the room's model; a model still calling research at the
+    /// last one fails the turn.
+    pub(crate) main_requests: usize,
+    pub(crate) refusal: &'static str,
+}
+
+impl Limits {
+    /// A user message: up to the limit the function's description states.
+    pub(crate) const MESSAGE: Self = Self {
+        calls: MAX_CALLS_PER_MESSAGE,
+        main_requests: 5,
+        refusal: LIMIT_REACHED,
+    };
+    /// A summary request declares the function too, so its tool list (and
+    /// with it the cached prefix) is the conversation's, but it never
+    /// researches. It gets one more request to answer after a refused call:
+    /// each one resends the whole conversation.
+    pub(crate) const SUMMARY: Self = Self {
+        calls: 0,
+        main_requests: 2,
+        refusal: NOT_WHILE_SUMMARIZING,
+    };
+}
+
+/// What a turn's research calls used.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct ResearchSpend {
+    /// Calls sent to the research model, failed ones included.
+    pub(crate) calls: u64,
+    pub(crate) failed: u64,
+    /// The successful calls' usage, summed; `None` when one of them reported
+    /// none, or none succeeded.
+    pub(crate) usage: Option<Usage>,
+}
+
+/// A finished turn: one reply holding every request's text and images, the
+/// whole exchange as one turn in `turn_items`, and the room model's usage
+/// summed over its requests (its size is the last request's). `research` is
+/// set when any call reached the research model.
+#[derive(Debug)]
+pub(crate) struct Researched {
+    pub(crate) response: ChatResponse,
+    pub(crate) research: Option<ResearchSpend>,
+}
+
+/// Runs one turn of the room's model, answering its research calls until it
+/// replies without one. `dispatch` sends a request to a model; `still_wanted`
+/// says whether the turn should go on (the chat wasn't reset, revoked or
+/// shut down) and is asked before each round of research. Returns `None`
+/// when the turn is no longer wanted.
+///
+/// If any of the room model's requests reports no usage, the turn's usage is
+/// `None`: a partial sum would understate the cost.
+pub(crate) async fn complete_turn<D, Fut, W, WFut>(
+    main: &ModelConfig,
+    mut request: ChatRequest,
+    researcher: Option<&ResearchModel>,
+    limits: Limits,
+    dispatch: D,
+    mut still_wanted: W,
+) -> Result<Option<Researched>, TurnError>
+where
+    D: Fn(ModelConfig, ChatRequest) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = Result<ChatResponse, TurnError>> + Send + 'static,
+    W: FnMut() -> WFut,
+    WFut: Future<Output = bool>,
+{
+    if !request.research {
+        request.history = without_research_calls(main.wire_format, request.history);
+    }
+    let history = request.history.clone();
+    let mut turn_items = Vec::new();
+    let mut texts: Vec<String> = Vec::new();
+    let mut images = Vec::new();
+    let mut usage: Option<Usage> = None;
+    let mut usage_known = true;
+    let mut spend: Option<ResearchSpend> = None;
+    let mut calls_left = limits.calls;
+    let today = console::local_date(SystemTime::now());
+
+    for _ in 0..limits.main_requests {
+        let response = dispatch(main.clone(), request.clone()).await?;
+        match (response.usage, usage.as_mut()) {
+            (Some(request_usage), Some(total)) => total.add(&request_usage),
+            (Some(request_usage), None) => usage = Some(request_usage),
+            (None, _) => usage_known = false,
+        }
+        turn_items.extend(response.turn_items);
+        if !response.text.trim().is_empty() {
+            texts.push(response.text);
+        }
+        images.extend(response.images);
+
+        if response.research_calls.is_empty() {
+            return Ok(Some(Researched {
+                response: ChatResponse {
+                    text: texts.join("\n\n"),
+                    images,
+                    turn_items,
+                    usage: usage.filter(|_| usage_known),
+                    research_calls: Vec::new(),
+                },
+                research: spend,
+            }));
+        }
+        if !still_wanted().await {
+            return Ok(None);
+        }
+
+        let (results, round) = answer_calls(
+            &response.research_calls,
+            researcher,
+            &mut calls_left,
+            limits.refusal,
+            &today,
+            &dispatch,
+        )
+        .await;
+        if let Some(round) = round {
+            add_spend(spend.get_or_insert_with(ResearchSpend::default), round);
+        }
+
+        request.history = history.iter().chain(&turn_items).cloned().collect();
+        request.input = Vec::new();
+        request.research_results = results;
+    }
+    Err(format!(
+        "the model was still calling research after {} requests, so this turn was not saved",
+        limits.main_requests
+    )
+    .into())
+}
+
+/// Adds one round of calls to the turn's spend. Usage covers the successful
+/// calls only, and is unknown once one of them reported none.
+/// The history a request that doesn't offer the research function sends:
+/// research exchanges become plain text, so their facts stay without calls
+/// to a function the request doesn't declare. That is the case once web
+/// search is turned off, or the model's `researcher` was removed from the
+/// config. The stored history keeps the calls; turned back on, they replay
+/// as they were. The rewrite is the same on every request, so the prefix
+/// stays cacheable.
+fn without_research_calls(
+    wire_format: WireFormat,
+    history: Vec<serde_json::Value>,
+) -> Vec<serde_json::Value> {
+    match wire_format {
+        WireFormat::Responses => tellm_openai::research_as_text(history),
+        WireFormat::Anthropic | WireFormat::Compat | WireFormat::Gemini => history,
+    }
+}
+
+fn add_spend(total: &mut ResearchSpend, round: ResearchSpend) {
+    let earlier_success = total.calls > total.failed;
+    let round_success = round.calls > round.failed;
+    total.usage = match (earlier_success, round_success) {
+        (_, false) => total.usage,
+        (false, true) => round.usage,
+        (true, true) => match (total.usage, round.usage) {
+            (Some(mut sum), Some(more)) => {
+                sum.add(&more);
+                Some(sum)
+            }
+            _ => None,
+        },
+    };
+    total.calls += round.calls;
+    total.failed += round.failed;
+}
+
+/// Answers one reply's calls in order. Calls with a brief, within the limit,
+/// go to the research model at once, side by side; every other call gets a
+/// fixed answer. The spend is `None` when no call reached the research model.
+async fn answer_calls<D, Fut>(
+    calls: &[ResearchCall],
+    researcher: Option<&ResearchModel>,
+    calls_left: &mut usize,
+    refusal: &str,
+    today: &str,
+    dispatch: &D,
+) -> (Vec<ResearchResult>, Option<ResearchSpend>)
+where
+    D: Fn(ModelConfig, ChatRequest) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = Result<ChatResponse, TurnError>> + Send + 'static,
+{
+    let mut outputs: Vec<Option<String>> = vec![None; calls.len()];
+    let mut searches = JoinSet::new();
+    for (index, call) in calls.iter().enumerate() {
+        let Some(brief) = &call.brief else {
+            outputs[index] = Some(MALFORMED_CALL.to_string());
+            continue;
+        };
+        let Some(researcher) = researcher.filter(|_| *calls_left > 0) else {
+            outputs[index] = Some(refusal.to_string());
+            continue;
+        };
+        *calls_left -= 1;
+        let send = dispatch.clone();
+        let config = researcher.config.clone();
+        let request = research_request(&config, brief, today);
+        searches.spawn(async move { (index, send(config, request).await) });
+    }
+
+    let mut spend = ResearchSpend {
+        calls: searches.len() as u64,
+        ..ResearchSpend::default()
+    };
+    // Each successful call's usage is added up; one without any makes the
+    // sum unknown, and a round where every call failed has none.
+    let mut usage_sum: Option<Usage> = None;
+    let mut usage_unknown = false;
+    let dispatched = spend.calls;
+    let started = Instant::now();
+    let wire_format = researcher.map(|researcher| researcher.config.wire_format);
+    while let Some(joined) = searches.join_next().await {
+        let (index, result) = match joined {
+            Ok(done) => done,
+            Err(error) => {
+                // A research task that panicked has no index to report; its
+                // slot is filled with the failure below.
+                log::warn!(target: "tellm::research", "research task ended abnormally: {error}");
+                spend.failed += 1;
+                continue;
+            }
+        };
+        match result {
+            Ok(response) => {
+                match (response.usage, usage_sum.as_mut()) {
+                    (Some(more), Some(sum)) => sum.add(&more),
+                    (Some(first), None) => usage_sum = Some(first),
+                    (None, _) => usage_unknown = true,
+                }
+                outputs[index] = Some(findings(&response, wire_format));
+            }
+            Err(error) => {
+                log::warn!(
+                    target: "tellm::research",
+                    "research call failed context_window={} error={:?}",
+                    error.context_window,
+                    error.message
+                );
+                spend.failed += 1;
+                outputs[index] = Some(failed(&error.message));
+            }
+        }
+    }
+    spend.usage = usage_sum.filter(|_| !usage_unknown);
+
+    let results = calls
+        .iter()
+        .zip(outputs)
+        .map(|(call, output)| ResearchResult {
+            call_id: call.call_id.clone(),
+            output: output.unwrap_or_else(|| failed("the research task ended abnormally")),
+        })
+        .collect();
+    if dispatched == 0 {
+        return (results, None);
+    }
+    log::info!(
+        target: "tellm::research",
+        "researched model={} calls={} failed={} searches={} duration_ms={}",
+        researcher.map_or("none", |researcher| researcher.key.as_str()),
+        spend.calls,
+        spend.failed,
+        spend.usage.map_or(0, |usage| usage.web_searches),
+        started.elapsed().as_millis()
+    );
+    (results, Some(spend))
+}
+
+/// The research model's request: its fixed system prompt, no history, and
+/// today's date with the brief. It searches with its provider's own search
+/// at its own configured reasoning level; a room's `/reasoning` applies to
+/// the room's model only.
+pub(crate) fn research_request(config: &ModelConfig, brief: &str, today: &str) -> ChatRequest {
+    ChatRequest {
+        model: config.model_name.clone(),
+        system: Some(RESEARCH_SYSTEM.to_string()),
+        history: Vec::new(),
+        input: vec![ContentPart::Text {
+            text: format!("Today is {today}.\n\n{brief}"),
+        }],
+        thinking: config.thinking,
+        web_search: true,
+        image_generation: false,
+        research: false,
+        research_results: Vec::new(),
+    }
+}
+
+/// The findings the room's model gets for one call: the research model's
+/// text, cut at [`MAX_FINDINGS_CHARS`], with the sources it cited where its
+/// wire format reports them, and a note when it ran no search.
+fn findings(response: &ChatResponse, wire_format: Option<WireFormat>) -> String {
+    let mut text = response.text.trim().to_string();
+    if text.is_empty() {
+        text = "(The research model returned no findings.)".to_string();
+    }
+    if text.chars().count() > MAX_FINDINGS_CHARS {
+        text = text.chars().take(MAX_FINDINGS_CHARS).collect();
+        text.push_str(&format!(
+            "\n\n(Findings cut at {MAX_FINDINGS_CHARS} characters.)"
+        ));
+    }
+    if wire_format == Some(WireFormat::Gemini) {
+        let sources = tellm_gemini::cited_sources(&response.turn_items);
+        if !sources.is_empty() {
+            text.push_str("\n\nSources:");
+            for source in sources.iter().take(MAX_LISTED_SOURCES) {
+                let title = if source.title.is_empty() {
+                    &source.url
+                } else {
+                    &source.title
+                };
+                text.push_str(&format!("\n- {title}: {}", source.url));
+            }
+        }
+    }
+    if response.usage.is_some_and(|usage| usage.web_searches == 0) {
+        text.insert_str(0, NO_SEARCH_PREFIX);
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use serde_json::json;
+    use tellm_core::ThinkingLevel;
+
+    use super::*;
+
+    fn model(name: &str, wire_format: WireFormat, thinking: ThinkingLevel) -> ModelConfig {
+        ModelConfig {
+            wire_format,
+            model_name: name.to_string(),
+            base_url: None,
+            allow_insecure_http: false,
+            api_key_secret: Some("k".to_string()),
+            thinking,
+            max_effort: None,
+            off_effort: None,
+            max_output_tokens: None,
+            price: None,
+            researcher: None,
+        }
+    }
+
+    fn astra() -> ModelConfig {
+        let mut astra = model("gpt-6.2-astra", WireFormat::Responses, ThinkingLevel::High);
+        astra.researcher = Some("neon".to_string());
+        astra
+    }
+
+    fn neon() -> ResearchModel {
+        ResearchModel {
+            key: "neon".to_string(),
+            config: model("gemini-4-neon", WireFormat::Gemini, ThinkingLevel::Medium),
+        }
+    }
+
+    fn request() -> ChatRequest {
+        ChatRequest {
+            model: "gpt-6.2-astra".to_string(),
+            system: Some("Be brief.".to_string()),
+            history: vec![json!({"old": 1})],
+            input: vec![ContentPart::Text {
+                text: "What's the EUR rate?".to_string(),
+            }],
+            thinking: ThinkingLevel::High,
+            research: true,
+            ..ChatRequest::default()
+        }
+    }
+
+    fn usage(input: u64, output: u64, searches: u64) -> Option<Usage> {
+        Some(Usage {
+            input_tokens: input,
+            output_tokens: output,
+            web_searches: searches,
+            ..Usage::default()
+        })
+    }
+
+    fn calls(briefs: &[Option<&str>]) -> Vec<ResearchCall> {
+        briefs
+            .iter()
+            .enumerate()
+            .map(|(index, brief)| ResearchCall {
+                call_id: format!("call_{index}"),
+                brief: brief.map(str::to_string),
+            })
+            .collect()
+    }
+
+    /// A main reply that calls research once per brief.
+    fn calling(round: usize, briefs: &[Option<&str>]) -> ChatResponse {
+        ChatResponse {
+            text: String::new(),
+            turn_items: vec![json!({"round": round, "calls": briefs.len()})],
+            usage: usage(100, 10, 0),
+            research_calls: calls(briefs),
+            ..ChatResponse::default()
+        }
+    }
+
+    fn answer(round: usize, text: &str) -> ChatResponse {
+        ChatResponse {
+            text: text.to_string(),
+            turn_items: vec![json!({"round": round, "answer": text})],
+            usage: usage(200, 20, 0),
+            ..ChatResponse::default()
+        }
+    }
+
+    type Sent = Arc<Mutex<Vec<(String, ChatRequest)>>>;
+    type Reply = std::pin::Pin<Box<dyn Future<Output = Result<ChatResponse, TurnError>> + Send>>;
+
+    /// A dispatcher that records every request and answers the room's model
+    /// from `main` in order; the research model answers with its brief.
+    fn scripted(
+        main: Vec<ChatResponse>,
+    ) -> (
+        Sent,
+        impl Fn(ModelConfig, ChatRequest) -> Reply + Clone + Send + 'static,
+    ) {
+        let sent: Sent = Arc::default();
+        let replies = Arc::new(Mutex::new(main.into_iter()));
+        let log = sent.clone();
+        let dispatch = move |config: ModelConfig, request: ChatRequest| {
+            log.lock()
+                .unwrap()
+                .push((config.model_name.clone(), request.clone()));
+            let replies = replies.clone();
+            Box::pin(async move {
+                if config.wire_format == WireFormat::Gemini {
+                    let ContentPart::Text { text } = &request.input[0] else {
+                        unreachable!()
+                    };
+                    let brief = text.split("\n\n").nth(1).unwrap_or_default();
+                    return Ok(ChatResponse {
+                        text: format!("Findings for {brief}"),
+                        usage: usage(50, 30, 2),
+                        ..ChatResponse::default()
+                    });
+                }
+                Ok(replies.lock().unwrap().next().expect("a scripted reply"))
+            }) as Reply
+        };
+        (sent, dispatch)
+    }
+
+    async fn yes() -> bool {
+        true
+    }
+
+    #[tokio::test]
+    async fn a_request_without_research_replays_research_exchanges_as_text() {
+        let call = json!({
+            "type": "function_call",
+            "call_id": "call_1",
+            "name": "research",
+            "arguments": "{\"brief\":\"EUR to BGN\"}"
+        });
+        let output =
+            json!({"type": "function_call_output", "call_id": "call_1", "output": "1.95583."});
+        let mut off = request();
+        off.research = false;
+        off.history = vec![json!({"old": 1}), call.clone(), output.clone()];
+
+        let (sent, dispatch) = scripted(vec![answer(0, "Still 1.95583.")]);
+        complete_turn(&astra(), off.clone(), None, Limits::MESSAGE, dispatch, yes)
+            .await
+            .unwrap();
+        assert_eq!(
+            sent.lock().unwrap()[0].1.history,
+            vec![
+                json!({"old": 1}),
+                json!({
+                    "role": "assistant",
+                    "content": tellm_core::research::exchange_as_text("EUR to BGN", "1.95583.")
+                })
+            ]
+        );
+
+        // Offered again, the calls replay as they were stored.
+        let mut on = off;
+        on.research = true;
+        let (sent, dispatch) = scripted(vec![answer(0, "Yes.")]);
+        complete_turn(&astra(), on, Some(&neon()), Limits::MESSAGE, dispatch, yes)
+            .await
+            .unwrap();
+        assert_eq!(sent.lock().unwrap()[0].1.history[1], call);
+    }
+
+    #[tokio::test]
+    async fn a_turn_without_calls_never_reaches_the_research_model() {
+        let (sent, dispatch) = scripted(vec![answer(0, "It's 1.96.")]);
+        let done = complete_turn(
+            &astra(),
+            request(),
+            Some(&neon()),
+            Limits::MESSAGE,
+            dispatch,
+            yes,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(done.response.text, "It's 1.96.");
+        assert!(done.research.is_none());
+        assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn research_findings_continue_the_turn_as_one_exchange() {
+        let (sent, dispatch) = scripted(vec![
+            calling(0, &[Some("EUR to BGN rate today")]),
+            answer(1, "It's 1.9558."),
+        ]);
+        let done = complete_turn(
+            &astra(),
+            request(),
+            Some(&neon()),
+            Limits::MESSAGE,
+            dispatch,
+            yes,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        // The research model gets its own prompt, the date and the brief:
+        // nothing of the room's role, history or settings.
+        let (name, research) = &sent[1];
+        assert_eq!(name, "gemini-4-neon");
+        assert_eq!(research.system.as_deref(), Some(RESEARCH_SYSTEM));
+        assert!(research.history.is_empty());
+        let ContentPart::Text { text } = &research.input[0] else {
+            panic!("text input")
+        };
+        assert!(text.starts_with("Today is "), "{text}");
+        assert!(text.ends_with("\n\nEUR to BGN rate today"), "{text}");
+        assert_eq!(research.thinking, ThinkingLevel::Medium);
+        assert!(research.web_search && !research.research);
+
+        // The continuation replays the first request's items and ends with
+        // the answers; its settings are the first request's.
+        let (_, continuation) = &sent[2];
+        assert_eq!(
+            continuation.history,
+            vec![json!({"old": 1}), json!({"round": 0, "calls": 1})]
+        );
+        assert!(continuation.input.is_empty());
+        assert_eq!(continuation.research_results.len(), 1);
+        assert_eq!(continuation.research_results[0].call_id, "call_0");
+        assert_eq!(
+            continuation.research_results[0].output,
+            "Findings for EUR to BGN rate today"
+        );
+        assert_eq!(continuation.system, sent[0].1.system);
+        assert!(continuation.research && !continuation.web_search);
+        assert_eq!(continuation.thinking, ThinkingLevel::High);
+
+        assert_eq!(done.response.text, "It's 1.9558.");
+        assert_eq!(
+            done.response.turn_items,
+            vec![
+                json!({"round": 0, "calls": 1}),
+                json!({"round": 1, "answer": "It's 1.9558."})
+            ]
+        );
+        // The room model's requests are summed, its size is the last one's,
+        // and the research model's usage is kept apart.
+        let main_usage = done.response.usage.unwrap();
+        assert_eq!(main_usage.input_tokens, 300);
+        assert_eq!(main_usage.output_tokens, 30);
+        assert_eq!(main_usage.context_size(), 220);
+        assert_eq!(
+            done.research,
+            Some(ResearchSpend {
+                calls: 1,
+                failed: 0,
+                usage: usage(50, 30, 2)
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn calls_of_one_reply_run_side_by_side() {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let replies = Arc::new(Mutex::new(
+            vec![
+                calling(0, &[Some("first"), Some("second")]),
+                answer(1, "Both."),
+            ]
+            .into_iter(),
+        ));
+        let dispatch = {
+            let barrier = barrier.clone();
+            move |config: ModelConfig, _request: ChatRequest| {
+                let barrier = barrier.clone();
+                let replies = replies.clone();
+                async move {
+                    if config.wire_format == WireFormat::Gemini {
+                        // Both calls must be in flight for either to pass.
+                        barrier.wait().await;
+                        return Ok(ChatResponse {
+                            text: "found".to_string(),
+                            usage: usage(1, 1, 1),
+                            ..ChatResponse::default()
+                        });
+                    }
+                    Ok(replies.lock().unwrap().next().unwrap())
+                }
+            }
+        };
+        let done = tokio::time::timeout(
+            Duration::from_secs(5),
+            complete_turn(
+                &astra(),
+                request(),
+                Some(&neon()),
+                Limits::MESSAGE,
+                dispatch,
+                yes,
+            ),
+        )
+        .await
+        .expect("the two research calls ran at the same time")
+        .unwrap()
+        .unwrap();
+        assert_eq!(done.research.unwrap().calls, 2);
+    }
+
+    #[tokio::test]
+    async fn calls_over_the_limit_and_unreadable_calls_get_fixed_answers() {
+        let (sent, dispatch) = scripted(vec![
+            calling(0, &[Some("a"), None, Some("b"), Some("c"), Some("d")]),
+            answer(1, "Done."),
+        ]);
+        let done = complete_turn(
+            &astra(),
+            request(),
+            Some(&neon()),
+            Limits::MESSAGE,
+            dispatch,
+            yes,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let sent = sent.lock().unwrap();
+        let research_requests = sent
+            .iter()
+            .filter(|(name, _)| name == "gemini-4-neon")
+            .count();
+        assert_eq!(research_requests, MAX_CALLS_PER_MESSAGE);
+        let outputs: Vec<&str> = sent[sent.len() - 1]
+            .1
+            .research_results
+            .iter()
+            .map(|result| result.output.as_str())
+            .collect();
+        assert_eq!(
+            outputs,
+            vec![
+                "Findings for a",
+                MALFORMED_CALL,
+                "Findings for b",
+                "Findings for c",
+                LIMIT_REACHED
+            ]
+        );
+        assert_eq!(done.research.unwrap().calls, 3);
+    }
+
+    #[tokio::test]
+    async fn a_model_that_keeps_calling_fails_the_turn() {
+        let replies = (0..Limits::MESSAGE.main_requests)
+            .map(|round| calling(round, &[Some("again")]))
+            .collect();
+        let (_, dispatch) = scripted(replies);
+        let error = complete_turn(
+            &astra(),
+            request(),
+            Some(&neon()),
+            Limits::MESSAGE,
+            dispatch,
+            yes,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.message.contains("still calling research"),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_research_call_is_answered_and_the_turn_goes_on() {
+        let replies = Arc::new(Mutex::new(
+            vec![calling(0, &[Some("rate")]), answer(1, "Couldn't check.")].into_iter(),
+        ));
+        let dispatch = move |config: ModelConfig, _request: ChatRequest| {
+            let replies = replies.clone();
+            async move {
+                if config.wire_format == WireFormat::Gemini {
+                    return Err(TurnError::from("api error 402: out of credit".to_string()));
+                }
+                Ok(replies.lock().unwrap().next().unwrap())
+            }
+        };
+        let done = complete_turn(
+            &astra(),
+            request(),
+            Some(&neon()),
+            Limits::MESSAGE,
+            dispatch,
+            yes,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(done.response.text, "Couldn't check.");
+        assert_eq!(
+            done.research,
+            Some(ResearchSpend {
+                calls: 1,
+                failed: 1,
+                usage: None
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_summary_never_researches() {
+        let (sent, dispatch) = scripted(vec![calling(0, &[Some("x")]), answer(1, "Summary.")]);
+        let done = complete_turn(&astra(), request(), None, Limits::SUMMARY, dispatch, yes)
+            .await
+            .unwrap()
+            .unwrap();
+        let sent = sent.lock().unwrap().clone();
+        assert!(sent.iter().all(|(name, _)| name == "gpt-6.2-astra"));
+        assert_eq!(sent[1].1.research_results[0].output, NOT_WHILE_SUMMARIZING);
+        assert_eq!(done.response.text, "Summary.");
+        assert!(done.research.is_none());
+
+        let (_, dispatch) = scripted(vec![calling(0, &[Some("x")]), calling(1, &[Some("y")])]);
+        let error = complete_turn(&astra(), request(), None, Limits::SUMMARY, dispatch, yes)
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("after 2 requests"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn a_turn_no_longer_wanted_stops_before_researching() {
+        let (sent, dispatch) = scripted(vec![calling(0, &[Some("x")])]);
+        let done = complete_turn(
+            &astra(),
+            request(),
+            Some(&neon()),
+            Limits::MESSAGE,
+            dispatch,
+            || async { false },
+        )
+        .await
+        .unwrap();
+        assert!(done.is_none());
+        assert_eq!(sent.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn texts_of_every_request_are_kept_and_unknown_usage_stays_unknown() {
+        let mut first = calling(0, &[Some("x")]);
+        first.text = "Let me check.".to_string();
+        first.usage = None;
+        let (_, dispatch) = scripted(vec![first, answer(1, "It's 7.")]);
+        let done = complete_turn(
+            &astra(),
+            request(),
+            Some(&neon()),
+            Limits::MESSAGE,
+            dispatch,
+            yes,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(done.response.text, "Let me check.\n\nIt's 7.");
+        assert_eq!(done.response.usage, None);
+    }
+
+    #[test]
+    fn findings_list_cited_sources_and_flag_unsearched_answers() {
+        let grounded = ChatResponse {
+            text: "  The rate is fixed at 1.95583.  ".to_string(),
+            turn_items: vec![json!({
+                "type": "model_output",
+                "content": [{
+                    "type": "text",
+                    "text": "The rate is fixed at 1.95583.",
+                    "annotations": [
+                        {"type": "url_citation", "url": "https://bnb.bg/rate", "title": "bnb.bg"},
+                        {"type": "url_citation", "url": "https://bnb.bg/rate", "title": "bnb.bg"},
+                        {"type": "url_citation", "url": "https://ecb.europa.eu/x", "title": ""}
+                    ]
+                }]
+            })],
+            usage: usage(10, 10, 1),
+            ..ChatResponse::default()
+        };
+        assert_eq!(
+            findings(&grounded, Some(WireFormat::Gemini)),
+            "The rate is fixed at 1.95583.\n\nSources:\n- bnb.bg: https://bnb.bg/rate\n- https://ecb.europa.eu/x: https://ecb.europa.eu/x"
+        );
+
+        let unsearched = ChatResponse {
+            text: "From memory.".to_string(),
+            usage: usage(10, 10, 0),
+            ..ChatResponse::default()
+        };
+        assert_eq!(
+            findings(&unsearched, Some(WireFormat::Responses)),
+            format!("{NO_SEARCH_PREFIX}From memory.")
+        );
+
+        let long = ChatResponse {
+            text: "é".repeat(MAX_FINDINGS_CHARS + 5),
+            usage: None,
+            ..ChatResponse::default()
+        };
+        let cut = findings(&long, None);
+        assert!(cut.ends_with(&format!(
+            "(Findings cut at {MAX_FINDINGS_CHARS} characters.)"
+        )));
+        assert_eq!(
+            cut.chars().filter(|c| *c == 'é').count(),
+            MAX_FINDINGS_CHARS
+        );
+    }
+
+    #[test]
+    fn research_text_has_no_double_spaces() {
+        for text in [
+            RESEARCH_SYSTEM,
+            LIMIT_REACHED,
+            NOT_WHILE_SUMMARIZING,
+            &failed("x"),
+        ] {
+            assert!(!text.contains("  "), "{text}");
+        }
+    }
+}

@@ -141,7 +141,7 @@ for their text instead: reply to the question to answer it.
 | `/model pin KEY` · `/model unpin` | Lock or release this chat's model (owner) |
 | `/role [TEXT\|clear]` | Show, set or clear the system prompt |
 | `/reasoning [default\|off\|low\|medium\|high\|max]` | Show or set the thinking effort |
-| `/websearch [on\|off\|status]` | Web search, where the model has it |
+| `/websearch [on\|off\|status]` | Web search, where the model has it, or its [research model](#research-model) |
 | `/imagegen [on\|off\|status]` | Image generation, where the model has it |
 | `/cost` · `/cost on\|off` | This chat's cost, or show or hide the cost line |
 | `/memory` · `/memory on\|off` | List saved facts, or use them here or not (owner) |
@@ -267,7 +267,39 @@ Model fields:
 - **`max_output_tokens`** (`anthropic` only): the reply limit, thinking
   included. The default is 16000. A higher limit means a longer wait, since
   tellm doesn't stream.
+- **`researcher`** (`responses` only): the key of another model that does
+  this model's web searches. See [Research model](#research-model).
 - **`[models.KEY.price]`:** see [Reply costs](#reply-costs).
+
+### Research model
+
+OpenAI and Anthropic bill the pages a web search reads as input tokens, and
+those pages stay in the conversation, billed again with every later message.
+A `responses` model can hand its searches to another model instead:
+
+```toml
+[models.openai]
+# … as above
+researcher = "neon"
+
+[models.neon]
+wire_format = "gemini"
+model_name = "gemini-4-neon"
+api_key_secret = "gemini_api_key"
+thinking = "medium"
+```
+
+With `/websearch on`, the model gets a `research` function in place of its
+own search and calls it only when it needs facts it can't state reliably.
+The research model searches and returns condensed findings, and the model
+writes the answer. A message that needs no search never reaches the research
+model.
+- The research model sees only the model's brief: not your role, memory or
+  the conversation.
+- It allows up to three research calls per message, and `/websearch status` says
+  `on (research by neon)`.
+- Give the research model a price table so the cost line includes its share.
+- Its provider's terms govern how its results may be used.
 
 ### rooms.toml
 
@@ -297,8 +329,10 @@ Each reply ends with a line such as
 - **Tokens:** the conversation's size. At 150k tokens tellm summarizes it into
   a fresh one.
 
-A `≥` means some replies had no known cost. `/cost` shows the totals in
-detail.
+A `≥` means some replies had no known cost. With a
+[research model](#research-model), the line adds its share, as in
+`(2 searches, research ≈ $0.033)`, and the searches count both models'.
+`/cost` shows the totals in detail.
 
 The built-in Claude, OpenAI, Meta and Gemini entries include a price table.
 Add one for any other model (US dollars; only `input` and `output` are

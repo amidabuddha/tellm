@@ -958,6 +958,41 @@ mod tests {
         assert_eq!(room.history, turn);
     }
 
+    fn research_turn(question: &str) -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({ "role": "user", "content": [{ "type": "input_text", "text": question }] }),
+            serde_json::json!({ "type": "reasoning", "encrypted_content": "opaque" }),
+            serde_json::json!({
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "research",
+                "arguments": "{\"brief\":\"EUR to BGN today\"}"
+            }),
+            serde_json::json!({
+                "type": "function_call_output",
+                "call_id": "call_1",
+                "output": "1.95583, fixed."
+            }),
+            serde_json::json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "It's 1.95583." }]
+            }),
+        ]
+    }
+
+    #[test]
+    fn pruning_keeps_a_research_turn_whole() {
+        let mut room = RoomState::new(RoomSettings {
+            web_search: true,
+            ..RoomSettings::default()
+        });
+        room.append_turn(WireFormat::Responses, research_turn("old"));
+        room.append_turn(WireFormat::Responses, research_turn("new"));
+        let newest = room.turn_history().newest(1);
+        assert_eq!(newest, research_turn("new"));
+    }
+
     #[test]
     fn thinking_only_turn_is_dropped_whole_and_pruning_stays_turn_aligned() {
         let mut room = RoomState::new(RoomSettings::default());

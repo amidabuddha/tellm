@@ -39,6 +39,8 @@ fn request() -> ChatRequest {
         thinking: ThinkingLevel::High,
         web_search: false,
         image_generation: false,
+        research: false,
+        research_results: Vec::new(),
     }
 }
 
@@ -488,4 +490,17 @@ async fn a_success_without_choices_reports_the_providers_error() {
         matches!(&partial, ProviderError::Api { status: 200, message } if message == "provider disconnected"),
         "{partial:?}"
     );
+}
+
+#[tokio::test]
+async fn research_is_reported_unsupported_before_network() {
+    let mut req = request();
+    req.research = true;
+
+    let error = Compat::new("test-key", "http://127.0.0.1:9")
+        .chat(&req)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, ProviderError::Unsupported(message) if message.contains("research")));
 }

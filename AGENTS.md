@@ -123,7 +123,9 @@ platform-gated, so only CI compiles all three.
 ## Hard boundaries (do not cross without a DESIGN.md change)
 
 - No streaming. No MCP. No agent tooling beyond provider-native web search /
-  image generation. No SDK crates for providers — raw `reqwest` + `serde`.
+  image generation and the one built-in research function, which only runs
+  a native web search on another configured model (DESIGN.md § Research).
+  No SDK crates for providers — raw `reqwest` + `serde`.
 - Secrets never enter `config.toml` or logs. No encrypted-file secret
   storage (keychain or 0600 plain file only).
 - The unified core stays minimal; provider-specific state rides in opaque

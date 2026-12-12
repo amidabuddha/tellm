@@ -43,11 +43,28 @@
 //!   caching discounts and server-side tool fees at 10^10 ticks per US dollar
 //!   (checked 2026-11-18 against docs.x.ai, cost tracking). Meta Model API
 //!   reports the same OpenAI-shaped fields and no cost.
+//! - Research (checked 2026-12-12 against developers.openai.com, function
+//!   calling, reasoning and prompt caching guides): the built-in function is
+//!   a flat `{"type": "function", "name", "description", "parameters",
+//!   "strict": true}` tool, and strict mode needs every property required
+//!   and `additionalProperties: false`. A call comes back as a
+//!   `function_call` output item with `call_id`, `name` and `arguments` as a
+//!   JSON string; parallel calls are on by default, so one reply can hold
+//!   several. The answer is a `function_call_output` input item with the
+//!   same `call_id` and a string `output`. Under `store: false` the reasoning
+//!   items returned with the calls are replayed with them in their original
+//!   order, which the verbatim `turn_items` already do. Tool definitions are
+//!   part of the cached prefix, so the definition never changes between
+//!   requests. The docs say nothing on replaying calls once the function is
+//!   no longer declared, so tellm sends a request without the function
+//!   through [`research_as_text`], which rewrites them as text.
 
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tellm_core::research::{self, ResearchCall, ResearchResult};
 use tellm_core::{
     CUT_OFF_NOTE, ChatRequest, ChatResponse, ContentPart, GeneratedImage, OUTPUT_LIMIT_BEFORE_TEXT,
     Provider, ProviderError, ProviderReply, ThinkingLevel, Usage, check_image_types,
@@ -162,10 +179,18 @@ impl Provider for Responses {
             )?;
         }
 
-        let user_message = user_message(&request.input);
+        // A continuation that only answers research calls has no new user
+        // message: the request ends with the answers.
+        let user_message = (!request.input.is_empty()).then(|| user_message(&request.input));
+        let call_outputs: Vec<Value> = request
+            .research_results
+            .iter()
+            .map(function_call_output)
+            .collect();
         let body = request_body(
             request,
             user_message.clone(),
+            &call_outputs,
             is_xai,
             is_meta,
             self.off_effort.as_deref(),
@@ -182,14 +207,30 @@ impl Provider for Responses {
             return Err(ProviderError::Refusal(refusal));
         }
 
+        let research_calls = research_calls(&output)?;
+        if !research_calls.is_empty()
+            && response_body.get("status").and_then(Value::as_str) == Some("incomplete")
+        {
+            // A call stored without its answer would make every later
+            // request of the conversation fail, so an unfinished reply that
+            // holds one is not kept.
+            return Err(ProviderError::Api {
+                status: 200,
+                message: "the reply stopped early while calling research".to_string(),
+            });
+        }
+
         let mut text = extract_text(&output);
         let images = extract_images(&output);
-        if let Some(note) = incomplete_note(&response_body, &text, &images)? {
+        if research_calls.is_empty()
+            && let Some(note) = incomplete_note(&response_body, &text, &images)?
+        {
             text.push_str(note);
         }
         let usage = usage_from_response(&response_body, &output);
-        let mut turn_items = Vec::with_capacity(1 + output.len());
-        turn_items.push(user_message);
+        let mut turn_items = Vec::with_capacity(1 + call_outputs.len() + output.len());
+        turn_items.extend(user_message);
+        turn_items.extend(call_outputs);
         turn_items.extend(output);
 
         Ok(ChatResponse {
@@ -197,6 +238,7 @@ impl Provider for Responses {
             images,
             turn_items,
             usage,
+            research_calls,
         })
     }
 }
@@ -346,7 +388,8 @@ pub fn is_meta_model_api_endpoint(base_url: Option<&str>, model_name: &str) -> b
 
 fn request_body(
     request: &ChatRequest,
-    user_message: Value,
+    user_message: Option<Value>,
+    call_outputs: &[Value],
     is_xai: bool,
     is_meta: bool,
     off_effort: Option<&str>,
@@ -357,7 +400,8 @@ fn request_body(
         input.push(system_message(system, is_xai));
     }
     input.extend(request.history.clone());
-    input.push(user_message);
+    input.extend(user_message);
+    input.extend(call_outputs.iter().cloned());
 
     let mut body = json!({
         "model": request.model,
@@ -426,11 +470,119 @@ fn tools(request: &ChatRequest, is_xai: bool) -> Vec<Value> {
             tools.push(json!({ "type": "web_search" }));
         }
     }
+    if request.research {
+        tools.push(research_tool(is_xai));
+    }
     if request.image_generation {
         // Checked 2026-07-04 against OpenAI image generation tool docs.
         tools.push(json!({ "type": "image_generation" }));
     }
     tools
+}
+
+/// The built-in research function in the Responses tool shape (see the
+/// module notes). Built from fixed constants, so it is byte-identical on
+/// every request and stays in the cached prefix. Meta documents the same
+/// flat shape with `strict`; xAI documents it without `strict`, so xAI
+/// gets none (checked 2026-12-12 against dev.meta.ai tool calling and
+/// docs.grok.com function calling, where docs.x.ai now redirects).
+fn research_tool(is_xai: bool) -> Value {
+    let mut tool = json!({
+        "type": "function",
+        "name": research::TOOL_NAME,
+        "description": research::TOOL_DESCRIPTION,
+        "parameters": research::parameters_schema(),
+    });
+    if !is_xai {
+        tool["strict"] = json!(true);
+    }
+    tool
+}
+
+fn function_call_output(result: &ResearchResult) -> Value {
+    json!({
+        "type": "function_call_output",
+        "call_id": result.call_id,
+        "output": result.output,
+    })
+}
+
+/// Every `function_call` item of a reply, in order. tellm declares only the
+/// research function, but a call of another name, or one whose arguments
+/// don't parse, is still returned (without a brief) so that it gets an
+/// answer. A call without a `call_id` can't be answered and fails the reply.
+fn research_calls(output: &[Value]) -> Result<Vec<ResearchCall>, ProviderError> {
+    output
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
+        .map(|item| {
+            let call_id = item
+                .get("call_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| ProviderError::Api {
+                    status: 200,
+                    message: "the reply has a function call without a call_id".to_string(),
+                })?;
+            let brief = (item.get("name").and_then(Value::as_str) == Some(research::TOOL_NAME))
+                .then(|| item.get("arguments").and_then(Value::as_str))
+                .flatten()
+                .and_then(|arguments| serde_json::from_str::<Value>(arguments).ok())
+                .and_then(|arguments| research::brief_from_arguments(&arguments));
+            Ok(ResearchCall {
+                call_id: call_id.to_string(),
+                brief,
+            })
+        })
+        .collect()
+}
+
+/// Rewrites research exchanges as plain assistant text, for a request whose
+/// tool list doesn't declare the function (web search turned off, or the
+/// model's research model removed from the config). Each `function_call` becomes an
+/// assistant message holding its brief and the findings it got, and the
+/// matching `function_call_output` is dropped, so the model keeps the facts
+/// without replaying a call to a function it no longer has. Everything
+/// else, reasoning items included, stays as it was.
+pub fn research_as_text(turn_items: Vec<Value>) -> Vec<Value> {
+    let outputs: HashMap<String, String> = turn_items
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call_output"))
+        .filter_map(|item| {
+            let call_id = item.get("call_id")?.as_str()?.to_string();
+            let output = item
+                .get("output")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            Some((call_id, output.to_string()))
+        })
+        .collect();
+    turn_items
+        .into_iter()
+        .filter_map(|item| match item.get("type").and_then(Value::as_str) {
+            Some("function_call") => {
+                let call_id = item
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let arguments = item
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let brief = serde_json::from_str::<Value>(arguments)
+                    .ok()
+                    .and_then(|value| research::brief_from_arguments(&value))
+                    .unwrap_or_else(|| arguments.to_string());
+                let findings = outputs.get(call_id).map(String::as_str).unwrap_or("");
+                Some(json!({
+                    "role": "assistant",
+                    "content": research::exchange_as_text(&brief, findings),
+                }))
+            }
+            Some("function_call_output") => None,
+            _ => Some(item),
+        })
+        .collect()
 }
 
 fn user_message(parts: &[ContentPart]) -> Value {

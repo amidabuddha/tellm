@@ -404,6 +404,7 @@ mod tests {
             off_effort: None,
             max_output_tokens: None,
             price: None,
+            researcher: None,
         }
     }
 

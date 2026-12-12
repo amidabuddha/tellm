@@ -54,6 +54,7 @@ pub(crate) fn model_config_from_preset(preset: &ProviderPreset) -> ModelConfig {
         off_effort: preset.off_effort.map(str::to_string),
         max_output_tokens: preset.max_output_tokens,
         price: preset.price,
+        researcher: None,
     }
 }
 

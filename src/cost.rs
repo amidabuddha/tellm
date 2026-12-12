@@ -6,6 +6,11 @@
 //! Otherwise the model's `price` table from config.toml gives an estimate,
 //! marked with "≈". Without either, the line shows token counts. Both end
 //! with the chat's size against its token budget, when the size is known.
+//!
+//! A reply that used research (DESIGN.md § Research) also paid the research
+//! model, priced with that model's own table. Its share is shown beside the
+//! reply's searches and counts toward the totals, while the token totals,
+//! the cache share and the chat's size stay the conversation model's own.
 
 use tellm_config::ModelPrice;
 use tellm_core::Usage;
@@ -24,23 +29,117 @@ pub(crate) enum CostSource {
 /// One reply's usage and, when it can be known, its cost.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ReplyCost {
+    /// The conversation model's usage, summed over the requests of the turn.
     pub(crate) usage: Option<Usage>,
     /// US dollars and where the figure came from; `None` when the provider
     /// reported no cost and the model has no price.
     pub(crate) cost: Option<(f64, CostSource)>,
+    /// What the turn's research calls used, when it made any.
+    pub(crate) research: Option<ResearchCost>,
 }
 
 impl ReplyCost {
     pub(crate) fn new(usage: Option<Usage>, price: Option<&ModelPrice>) -> Self {
-        let reported = usage
-            .and_then(|usage| usage.reported_cost_usd)
-            .map(|usd| (usd, CostSource::Reported));
-        let cost = reported.or_else(|| {
-            usage
-                .zip(price)
-                .map(|(usage, price)| (price.cost_usd(&usage), CostSource::Estimated))
-        });
-        Self { usage, cost }
+        Self {
+            usage,
+            cost: priced(usage, price),
+            research: None,
+        }
+    }
+
+    pub(crate) fn with_research(mut self, research: ResearchCost) -> Self {
+        self.research = Some(research);
+        self
+    }
+
+    /// The whole turn's cost, research included, when every part is known.
+    fn total(&self) -> Option<(f64, CostSource)> {
+        let (usd, source) = self.cost?;
+        match self.research {
+            None => Some((usd, source)),
+            Some(research) => {
+                let (research_usd, research_source) = research.cost?;
+                Some((usd + research_usd, combined(source, research_source)))
+            }
+        }
+    }
+
+    /// Every part whose cost is known, for a lower bound when some part
+    /// isn't, and whether any of it is an estimate.
+    fn known_parts(&self) -> (f64, bool) {
+        [self.cost, self.research.and_then(|research| research.cost)]
+            .into_iter()
+            .flatten()
+            .fold((0.0, false), |(usd, estimated), (part, source)| {
+                (usd + part, estimated || source == CostSource::Estimated)
+            })
+    }
+
+    /// Searches of the whole turn: the model's own and its research model's.
+    fn web_searches(&self) -> u64 {
+        let own = self.usage.map_or(0, |usage| usage.web_searches);
+        let research = self
+            .research
+            .and_then(|research| research.usage)
+            .map_or(0, |usage| usage.web_searches);
+        own.saturating_add(research)
+    }
+}
+
+/// What one turn's research calls used, priced with the research model's
+/// own table. A call that failed is not counted toward the cost, like a
+/// failed reply, so the provider's own billing stays the source of truth.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ResearchCost {
+    /// Calls sent to the research model, failed ones included.
+    pub(crate) calls: u64,
+    /// Calls that failed.
+    pub(crate) failed: u64,
+    /// The successful calls' usage, summed; `None` when one of them
+    /// reported none, or when none succeeded.
+    pub(crate) usage: Option<Usage>,
+    /// Their cost; zero when none succeeded, `None` when unknown.
+    pub(crate) cost: Option<(f64, CostSource)>,
+}
+
+impl ResearchCost {
+    pub(crate) fn new(
+        calls: u64,
+        failed: u64,
+        usage: Option<Usage>,
+        price: Option<&ModelPrice>,
+    ) -> Self {
+        let cost = if failed >= calls {
+            Some((0.0, CostSource::Reported))
+        } else {
+            priced(usage, price)
+        };
+        Self {
+            calls,
+            failed,
+            usage,
+            cost,
+        }
+    }
+}
+
+/// A reported cost wins over the configured price.
+fn priced(usage: Option<Usage>, price: Option<&ModelPrice>) -> Option<(f64, CostSource)> {
+    let reported = usage
+        .and_then(|usage| usage.reported_cost_usd)
+        .map(|usd| (usd, CostSource::Reported));
+    reported.or_else(|| {
+        usage
+            .zip(price)
+            .map(|(usage, price)| (price.cost_usd(&usage), CostSource::Estimated))
+    })
+}
+
+fn combined(left: CostSource, right: CostSource) -> CostSource {
+    if left == CostSource::Estimated || right == CostSource::Estimated {
+        CostSource::Estimated
+    } else {
+        CostSource::Reported
     }
 }
 
@@ -63,6 +162,14 @@ pub(crate) struct ChatCost {
     pub(crate) output_tokens: u64,
     pub(crate) reasoning_tokens: u64,
     pub(crate) web_searches: u64,
+    /// Research calls of the conversation's turns, failed ones included.
+    pub(crate) research_calls: u64,
+    pub(crate) research_failed: u64,
+    pub(crate) research_searches: u64,
+    pub(crate) research_input_tokens: u64,
+    pub(crate) research_output_tokens: u64,
+    /// The research share of `nano_usd`.
+    research_nano_usd: u64,
 }
 
 const NANO_USD_PER_DOLLAR: f64 = 1_000_000_000.0;
@@ -82,17 +189,39 @@ impl ChatCost {
             self.reasoning_tokens = self.reasoning_tokens.saturating_add(usage.reasoning_tokens);
             self.web_searches = self.web_searches.saturating_add(usage.web_searches);
         }
-        if let Some((usd, source)) = reply.cost {
+        if let Some(research) = &reply.research {
+            self.research_calls = self.research_calls.saturating_add(research.calls);
+            self.research_failed = self.research_failed.saturating_add(research.failed);
+            if let Some(usage) = &research.usage {
+                self.research_searches = self.research_searches.saturating_add(usage.web_searches);
+                self.research_input_tokens = self
+                    .research_input_tokens
+                    .saturating_add(usage.total_input_tokens());
+                self.research_output_tokens = self
+                    .research_output_tokens
+                    .saturating_add(usage.output_tokens);
+            }
+            if let Some((usd, _)) = research.cost {
+                self.research_nano_usd = self.research_nano_usd.saturating_add(nano_usd(usd));
+            }
+        }
+        // A reply counts as costed only when every part of it is known;
+        // the known parts still join the total, which then reads as a lower
+        // bound ("≥").
+        let (known, estimated) = reply.known_parts();
+        self.nano_usd = self.nano_usd.saturating_add(nano_usd(known));
+        self.estimated |= estimated;
+        if reply.total().is_some() {
             self.costed_replies = self.costed_replies.saturating_add(1);
-            self.estimated |= source == CostSource::Estimated;
-            // Float-to-int casts saturate, and NaN becomes 0.
-            let nano = (usd.max(0.0) * NANO_USD_PER_DOLLAR).round() as u64;
-            self.nano_usd = self.nano_usd.saturating_add(nano);
         }
     }
 
     pub(crate) fn usd(&self) -> f64 {
         self.nano_usd as f64 / NANO_USD_PER_DOLLAR
+    }
+
+    fn research_usd(&self) -> f64 {
+        self.research_nano_usd as f64 / NANO_USD_PER_DOLLAR
     }
 
     fn input_total(&self) -> u64 {
@@ -112,6 +241,11 @@ impl ChatCost {
     }
 }
 
+/// Float-to-int casts saturate, and NaN becomes 0.
+fn nano_usd(usd: f64) -> u64 {
+    (usd.max(0.0) * NANO_USD_PER_DOLLAR).round() as u64
+}
+
 /// The line appended under a reply. `chat` already includes `reply`, and
 /// `context_tokens` is the chat's size as of this reply, when known.
 pub(crate) fn cost_line(reply: &ReplyCost, chat: &ChatCost, context_tokens: Option<u64>) -> String {
@@ -119,15 +253,26 @@ pub(crate) fn cost_line(reply: &ReplyCost, chat: &ChatCost, context_tokens: Opti
         return "Cost unknown: the provider reported no usage".to_string();
     };
     let mut line = match reply.cost {
-        None => format!(
-            "Tokens {} in · {} out · no price set",
-            format_tokens(usage.total_input_tokens()),
-            format_tokens(usage.output_tokens),
-        ),
-        Some((usd, source)) => {
-            let mut line = format!("Cost {}{}", marker(source), format_usd(usd));
-            if usage.web_searches > 0 {
-                line.push_str(&format!(" ({})", searches(usage.web_searches)));
+        None => {
+            let mut line = format!(
+                "Tokens {} in · {} out · no price set",
+                format_tokens(usage.total_input_tokens()),
+                format_tokens(usage.output_tokens),
+            );
+            let notes = reply_notes(reply);
+            if !notes.is_empty() {
+                line.push_str(&format!(" · {}", notes.join(", ")));
+            }
+            line
+        }
+        Some(_) => {
+            let mut line = match reply.total() {
+                Some((usd, source)) => format!("Cost {}{}", marker(source), format_usd(usd)),
+                None => format!("Cost ≥ {}", format_usd(reply.known_parts().0)),
+            };
+            let notes = reply_notes(reply);
+            if !notes.is_empty() {
+                line.push_str(&format!(" ({})", notes.join(", ")));
             }
             line.push_str(&format!(
                 " · this chat {}{}",
@@ -143,6 +288,33 @@ pub(crate) fn cost_line(reply: &ReplyCost, chat: &ChatCost, context_tokens: Opti
     line
 }
 
+/// What the cost line says beside the amount: the turn's searches and, when
+/// it used research, the research share or what went wrong with it.
+fn reply_notes(reply: &ReplyCost) -> Vec<String> {
+    let mut notes = Vec::new();
+    let searches_run = reply.web_searches();
+    if searches_run > 0 {
+        notes.push(searches(searches_run));
+    }
+    if let Some(research) = reply.research {
+        if research.failed >= research.calls {
+            notes.push("research failed".to_string());
+        } else {
+            notes.push(match research.cost {
+                Some((usd, source)) => format!("research {}{}", marker(source), format_usd(usd)),
+                None => "research cost unknown".to_string(),
+            });
+            if research.failed > 0 {
+                notes.push(format!(
+                    "{} of {} research calls failed",
+                    research.failed, research.calls
+                ));
+            }
+        }
+    }
+    notes
+}
+
 /// The chat's size against the token budget it is summarized at.
 fn chat_size(tokens: u64) -> String {
     format!(
@@ -152,21 +324,29 @@ fn chat_size(tokens: u64) -> String {
     )
 }
 
-/// The `/cost` reply. `has_price` says whether the room's model has a price
-/// table, which decides the hint for replies whose cost is unknown;
-/// `context_tokens` is the chat's size, when known.
+/// A model named in the `/cost` reply: its key and whether it has a price
+/// table, which decides the hint for replies whose cost is unknown.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PricedModel<'a> {
+    pub(crate) key: &'a str,
+    pub(crate) has_price: bool,
+}
+
+/// The `/cost` reply. `model` is the room's model and `researcher` its
+/// research model, if it has one; `context_tokens` is the chat's size, when
+/// known.
 pub(crate) fn summary(
     chat: &ChatCost,
     show_cost: bool,
-    model_key: &str,
-    has_price: bool,
+    model: PricedModel<'_>,
+    researcher: Option<PricedModel<'_>>,
     context_tokens: Option<u64>,
 ) -> String {
     let mut lines = Vec::new();
     if chat.replies == 0 {
         lines.push("No replies in this chat yet.".to_string());
     } else {
-        let total = if chat.costed_replies == 0 {
+        let total = if chat.costed_replies == 0 && chat.nano_usd == 0 {
             "cost unknown".to_string()
         } else {
             format!("{}{}", chat_marker(chat), format_usd(chat.usd()))
@@ -212,6 +392,29 @@ pub(crate) fn summary(
         }
         lines.push(tokens);
 
+        if chat.research_calls > 0 {
+            let name = researcher.map_or("the research model", |model| model.key);
+            let mut research = format!(
+                "Research by {name}: {}",
+                plural(chat.research_calls, "call", "calls")
+            );
+            if chat.research_failed > 0 {
+                research.push_str(&format!(" ({} failed)", chat.research_failed));
+            }
+            if chat.research_searches > 0 {
+                research.push_str(&format!(" · {}", searches(chat.research_searches)));
+            }
+            research.push_str(&format!(
+                " · {} in · {} out",
+                format_tokens(chat.research_input_tokens),
+                format_tokens(chat.research_output_tokens)
+            ));
+            if chat.research_nano_usd > 0 {
+                research.push_str(&format!(" · ≈ {}", format_usd(chat.research_usd())));
+            }
+            lines.push(research);
+        }
+
         if let Some(percent) = chat.cache_hit_percent() {
             lines.push(format!(
                 "Cache: {percent}% of input tokens came from the cache."
@@ -228,10 +431,12 @@ pub(crate) fn summary(
 
         let uncosted = chat.replies - chat.costed_replies;
         if uncosted > 0 {
-            let reason = if has_price {
-                "the provider reported no usage".to_string()
-            } else {
-                format!("add a [models.{model_key}.price] table to config.toml")
+            let unpriced = std::iter::once(model)
+                .chain(researcher.filter(|_| chat.research_calls > 0))
+                .find(|model| !model.has_price);
+            let reason = match unpriced {
+                Some(model) => format!("add a [models.{}.price] table to config.toml", model.key),
+                None => "the provider reported no usage".to_string(),
             };
             lines.push(format!(
                 "{} had no cost: {reason}.",
@@ -322,6 +527,13 @@ mod tests {
         }
     }
 
+    fn gpt(has_price: bool) -> PricedModel<'static> {
+        PricedModel {
+            key: "gpt",
+            has_price,
+        }
+    }
+
     fn price() -> ModelPrice {
         ModelPrice {
             input: 8.0,
@@ -405,7 +617,7 @@ mod tests {
 
     #[test]
     fn summary_reports_totals_tokens_and_the_line_setting() {
-        let empty = summary(&ChatCost::default(), true, "gpt", false, None);
+        let empty = summary(&ChatCost::default(), true, gpt(false), None, None);
         assert!(empty.starts_with("No replies in this chat yet."), "{empty}");
         assert!(empty.contains("/cost off hides it"), "{empty}");
 
@@ -415,7 +627,7 @@ mod tests {
         reply_usage.reasoning_tokens = 6_100;
         chat.record(&ReplyCost::new(Some(reply_usage), Some(&price())));
         chat.record(&ReplyCost::new(Some(usage(100, 0, 10, 0)), None));
-        let text = summary(&chat, false, "gpt", false, Some(48_000));
+        let text = summary(&chat, false, gpt(false), None, Some(48_000));
         assert!(
             text.contains(
                 "This chat: ≥ $0.487 over 2 replies (estimated from config.toml prices)."
@@ -446,7 +658,7 @@ mod tests {
         assert!(!empty.contains("Cache:"), "{empty}");
         assert!(text.contains("/cost on shows it"), "{text}");
 
-        let priced = summary(&chat, true, "gpt", true, None);
+        let priced = summary(&chat, true, gpt(true), None, None);
         assert!(
             priced.contains("1 reply had no cost: the provider reported no usage."),
             "{priced}"
@@ -471,8 +683,102 @@ mod tests {
         chat.record(&ReplyCost::new(Some(usage(1_000, 9_000, 10, 0)), None));
         assert_eq!(chat.cache_hit_percent(), Some(45));
         assert!(
-            summary(&chat, true, "gpt", false, None)
+            summary(&chat, true, gpt(false), None, None)
                 .contains("Cache: 45% of input tokens came from the cache.")
+        );
+    }
+
+    fn neon_price() -> ModelPrice {
+        ModelPrice {
+            input: 3.0,
+            cached_input: Some(0.15),
+            cache_write: None,
+            output: 15.0,
+            web_search: None,
+        }
+    }
+
+    #[test]
+    fn research_adds_its_share_to_the_line_and_the_total() {
+        let mut chat = ChatCost::default();
+        // Astra: 1k in + 20k cached + 500 out = 0.008 + 0.008 + 0.02.
+        let research = ResearchCost::new(2, 0, Some(usage(1_000, 0, 200, 3)), Some(&neon_price()));
+        let reply = ReplyCost::new(Some(usage(1_000, 20_000, 500, 0)), Some(&price()))
+            .with_research(research);
+        chat.record(&reply);
+        // Research: 0.003 + 0.003.
+        assert_eq!(
+            cost_line(&reply, &chat, Some(21_500)),
+            "Cost ≈ $0.042 (3 searches, research ≈ $0.0060) · this chat ≈ $0.042 · 21.5k of 150k tokens"
+        );
+        assert_eq!(chat.costed_replies, 1);
+        assert_eq!(chat.research_calls, 2);
+        assert_eq!(chat.research_searches, 3);
+        // The conversation's own tokens alone make the cache share.
+        assert_eq!(chat.input_total(), 21_000);
+        assert_eq!(chat.cache_hit_percent(), Some(95));
+
+        let text = summary(
+            &chat,
+            true,
+            gpt(true),
+            Some(PricedModel {
+                key: "neon",
+                has_price: true,
+            }),
+            None,
+        );
+        assert!(
+            text.contains("Research by neon: 2 calls · 3 searches · 1k in · 200 out · ≈ $0.0060"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Tokens: 21k in (20k cached) · 500 out"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_unpriced_or_failed_research_model_never_hides_its_part() {
+        let mut chat = ChatCost::default();
+        let unpriced = ResearchCost::new(1, 0, Some(usage(1_000, 0, 200, 2)), None);
+        let reply =
+            ReplyCost::new(Some(usage(1_000, 0, 100, 0)), Some(&price())).with_research(unpriced);
+        chat.record(&reply);
+        assert_eq!(
+            cost_line(&reply, &chat, None),
+            "Cost ≥ $0.012 (2 searches, research cost unknown) · this chat ≥ $0.012"
+        );
+        let text = summary(
+            &chat,
+            true,
+            gpt(true),
+            Some(PricedModel {
+                key: "neon",
+                has_price: false,
+            }),
+            None,
+        );
+        assert!(
+            text.contains("1 reply had no cost: add a [models.neon.price] table"),
+            "{text}"
+        );
+
+        let failed = ResearchCost::new(2, 2, None, Some(&neon_price()));
+        let reply =
+            ReplyCost::new(Some(usage(1_000, 0, 100, 0)), Some(&price())).with_research(failed);
+        let mut chat = ChatCost::default();
+        chat.record(&reply);
+        assert_eq!(
+            cost_line(&reply, &chat, None),
+            "Cost ≈ $0.012 (research failed) · this chat ≈ $0.012"
+        );
+
+        let partly = ResearchCost::new(3, 1, Some(usage(1_000, 0, 0, 1)), Some(&neon_price()));
+        let reply = ReplyCost::new(Some(usage(1_000, 0, 100, 0)), None).with_research(partly);
+        assert_eq!(
+            cost_line(&reply, &chat, None),
+            "Tokens 1k in · 100 out · no price set · 1 search, research ≈ $0.0030, 1 of 3 research calls failed"
         );
     }
 

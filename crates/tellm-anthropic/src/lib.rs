@@ -207,6 +207,11 @@ impl Provider for Anthropic {
                 "Anthropic Messages does not support image generation".to_string(),
             ));
         }
+        if request.research || !request.research_results.is_empty() {
+            return Err(ProviderError::Unsupported(
+                "Anthropic Messages does not support tellm's research function yet".to_string(),
+            ));
+        }
         check_image_types(&request.input, "Anthropic Messages", is_supported_image)?;
 
         let user_message = json!({
@@ -319,6 +324,7 @@ impl Provider for Anthropic {
                 images: Vec::<GeneratedImage>::new(),
                 turn_items,
                 usage,
+                research_calls: Vec::new(),
             });
         }
 

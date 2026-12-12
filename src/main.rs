@@ -12,6 +12,7 @@ mod model_turn;
 mod ollama;
 mod persistence;
 mod prompts;
+mod research;
 mod rooms;
 mod runtime;
 mod summary;

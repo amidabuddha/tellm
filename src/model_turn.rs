@@ -13,6 +13,7 @@ use tokio::task::spawn_blocking;
 
 use crate::memory::ConversationMemory;
 use crate::ollama;
+use crate::research::ResearchModel;
 use crate::rooms::{ChatMode, FailedTurnRollback, HistoryReset, RoomState};
 use crate::summary;
 
@@ -28,6 +29,30 @@ pub(crate) struct PreparedChatRequest {
     /// once the turn commits.
     pub(crate) memory: Option<String>,
     pub(crate) memory_notice: Option<String>,
+    /// The model that searches for this one, when its config names one; the
+    /// request then offers the research function instead of web search.
+    pub(crate) researcher: Option<ResearchModel>,
+}
+
+/// The research model a room model's config names, if any. Validation at
+/// startup checks the key, so a missing one is an error, never a silent
+/// fall back to the provider's own search.
+pub(crate) fn research_model_for(
+    config: &Config,
+    model_config: &ModelConfig,
+) -> Result<Option<ResearchModel>, String> {
+    let Some(key) = &model_config.researcher else {
+        return Ok(None);
+    };
+    let research_config = config
+        .models
+        .get(key)
+        .cloned()
+        .ok_or_else(|| format!("research model \"{key}\" was not found"))?;
+    Ok(Some(ResearchModel {
+        key: key.clone(),
+        config: research_config,
+    }))
 }
 
 /// `fresh_memory` is what a conversation starting now would get. It is used
@@ -36,12 +61,13 @@ pub(crate) struct PreparedChatRequest {
 pub(crate) fn prepare_chat_request(
     room: &mut RoomState,
     model_config: ModelConfig,
+    researcher: Option<ResearchModel>,
     input: Vec<ContentPart>,
     fresh_memory: ConversationMemory,
 ) -> PreparedChatRequest {
     let start = room.begin_turn(model_config.wire_format);
     let reset_notice = reset_notice(start.reset);
-    let mut request = chat_request_from_room(room, &model_config, input);
+    let mut request = chat_request_from_room(room, &model_config, researcher.is_some(), input);
     let (memory, memory_notice) = if request.history.is_empty() {
         (fresh_memory.prompt, fresh_memory.notice)
     } else {
@@ -63,6 +89,7 @@ pub(crate) fn prepare_chat_request(
         reset_notice,
         memory,
         memory_notice,
+        researcher,
     }
 }
 
@@ -72,9 +99,10 @@ pub(crate) fn prepare_chat_request(
 pub(crate) fn prepare_standalone_request(
     room: &RoomState,
     model_config: ModelConfig,
+    researcher: Option<ResearchModel>,
     input: Vec<ContentPart>,
 ) -> PreparedChatRequest {
-    let mut request = chat_request_from_room(room, &model_config, input);
+    let mut request = chat_request_from_room(room, &model_config, researcher.is_some(), input);
     request.history = Vec::new();
     PreparedChatRequest {
         model_config,
@@ -84,6 +112,7 @@ pub(crate) fn prepare_standalone_request(
         reset_notice: None,
         memory: None,
         memory_notice: None,
+        researcher,
     }
 }
 
@@ -102,11 +131,15 @@ fn system_prompt(
     (!blocks.is_empty()).then(|| blocks.join("\n\n"))
 }
 
+/// With a research model, the room's web search setting offers the research
+/// function instead of the provider's own search; never both.
 fn chat_request_from_room(
     room: &RoomState,
     model_config: &ModelConfig,
+    has_researcher: bool,
     input: Vec<ContentPart>,
 ) -> ChatRequest {
+    let research = room.settings.web_search && has_researcher;
     ChatRequest {
         model: model_config.model_name.clone(),
         system: room.settings.role.clone(),
@@ -116,8 +149,10 @@ fn chat_request_from_room(
         },
         input,
         thinking: room.settings.thinking.unwrap_or(model_config.thinking),
-        web_search: room.settings.web_search,
+        web_search: room.settings.web_search && !research,
         image_generation: room.settings.image_generation,
+        research,
+        research_results: Vec::new(),
     }
 }
 
@@ -669,6 +704,7 @@ mod tests {
             images,
             turn_items: vec![serde_json::json!({ "type": "reasoning", "id": "rs_1" })],
             usage: None,
+            research_calls: Vec::new(),
         };
         let image = || GeneratedImage {
             media_type: "image/png".to_string(),
@@ -839,6 +875,7 @@ mod tests {
         let request = chat_request_from_room(
             &room,
             &model,
+            false,
             vec![ContentPart::Text {
                 text: "draw this".to_string(),
             }],
@@ -848,6 +885,63 @@ mod tests {
         assert!(request.web_search);
         assert_eq!(request.model, "gpt-5.5");
         assert_eq!(request.thinking, tellm_core::ThinkingLevel::High);
+    }
+
+    #[test]
+    fn a_research_model_replaces_web_search_and_only_when_it_is_on() {
+        let on = RoomState::new(RoomSettings {
+            web_search: true,
+            ..RoomSettings::default()
+        });
+        let off = RoomState::new(RoomSettings::default());
+        let model = model(WireFormat::Responses);
+
+        let research = chat_request_from_room(&on, &model, true, text("rate?"));
+        assert!(research.research && !research.web_search);
+        let native = chat_request_from_room(&on, &model, false, text("rate?"));
+        assert!(native.web_search && !native.research);
+        let neither = chat_request_from_room(&off, &model, true, text("rate?"));
+        assert!(!neither.web_search && !neither.research);
+
+        // A shared group's standalone request follows the same rule.
+        let neon = ResearchModel {
+            key: "neon".to_string(),
+            config: self::model(WireFormat::Gemini),
+        };
+        let standalone = prepare_standalone_request(&on, model.clone(), Some(neon), text("rate?"));
+        assert!(standalone.request.research && !standalone.request.web_search);
+        assert_eq!(standalone.researcher.unwrap().key, "neon");
+    }
+
+    #[test]
+    fn the_research_model_is_resolved_from_the_room_models_config() {
+        let mut astra = model(WireFormat::Responses);
+        astra.researcher = Some("neon".to_string());
+        let mut neon = model(WireFormat::Gemini);
+        neon.model_name = "gemini-4-neon".to_string();
+        let config = Config {
+            default_model: "astra".to_string(),
+            models: BTreeMap::from([
+                ("astra".to_string(), astra.clone()),
+                ("neon".to_string(), neon),
+            ]),
+            telegram: tellm_config::TelegramConfig::default(),
+        };
+        let resolved = research_model_for(&config, &astra).unwrap().unwrap();
+        assert_eq!(resolved.key, "neon");
+        assert_eq!(resolved.config.model_name, "gemini-4-neon");
+        assert!(
+            research_model_for(&config, &config.models["neon"])
+                .unwrap()
+                .is_none()
+        );
+
+        astra.researcher = Some("gone".to_string());
+        assert!(
+            research_model_for(&config, &astra)
+                .unwrap_err()
+                .contains("\"gone\"")
+        );
     }
 
     #[test]
@@ -861,6 +955,7 @@ mod tests {
         let request = chat_request_from_room(
             &room,
             &model,
+            false,
             vec![ContentPart::Text {
                 text: "think less".to_string(),
             }],
@@ -886,6 +981,7 @@ mod tests {
         let message_request = chat_request_from_room(
             &room,
             &model,
+            false,
             vec![ContentPart::Text {
                 text: "fresh".to_string(),
             }],
@@ -896,6 +992,7 @@ mod tests {
         let chat_request = chat_request_from_room(
             &room,
             &model,
+            false,
             vec![ContentPart::Text {
                 text: "continue".to_string(),
             }],
@@ -926,6 +1023,7 @@ mod tests {
         let prepared = prepare_chat_request(
             &mut room,
             model(WireFormat::Responses),
+            None,
             text("hi"),
             fresh("Facts v1", Some("note")),
         );
@@ -948,6 +1046,7 @@ mod tests {
         let prepared = prepare_chat_request(
             &mut room,
             model(WireFormat::Responses),
+            None,
             text("and then?"),
             fresh("Facts v2", Some("note")),
         );
@@ -970,6 +1069,7 @@ mod tests {
         let prepared = prepare_chat_request(
             &mut room,
             model(WireFormat::Responses),
+            None,
             text("one-off"),
             fresh("Facts v2", None),
         );
@@ -1011,6 +1111,7 @@ mod tests {
         let first = prepare_chat_request(
             &mut room,
             model(WireFormat::Responses),
+            None,
             text("hi"),
             fresh("Facts v1", None),
         );
@@ -1021,6 +1122,7 @@ mod tests {
         let later = prepare_chat_request(
             &mut room,
             model(WireFormat::Responses),
+            None,
             text("and then?"),
             fresh("Facts v2", None),
         );
@@ -1037,6 +1139,7 @@ mod tests {
         let prepared = prepare_chat_request(
             &mut room,
             model(WireFormat::Anthropic),
+            None,
             text("hi"),
             ConversationMemory::default(),
         );
@@ -1171,6 +1274,7 @@ mod tests {
             off_effort: None,
             max_output_tokens: None,
             price: None,
+            researcher: None,
         }
     }
 }

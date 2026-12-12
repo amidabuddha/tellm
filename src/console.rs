@@ -58,6 +58,19 @@ fn local_timestamp(now: SystemTime) -> String {
         .unwrap_or_else(|| format!("unix:{}.{millis:03}", elapsed.as_secs()))
 }
 
+/// Today's local date as `YYYY-MM-DD`, falling back to UTC, then to the
+/// Unix epoch day count when the platform can't break the time down.
+pub(crate) fn local_date(now: SystemTime) -> String {
+    let elapsed = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let Ok(seconds) = libc::time_t::try_from(elapsed.as_secs()) else {
+        return format!("unix day {}", elapsed.as_secs() / 86_400);
+    };
+    local_time_parts(seconds)
+        .or_else(|| utc_time_parts(seconds))
+        .map(|(parts, _)| format!("{:04}-{:02}-{:02}", parts.year, parts.month, parts.day))
+        .unwrap_or_else(|| format!("unix day {}", elapsed.as_secs() / 86_400))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TimeParts {
     year: i32,
@@ -187,6 +200,14 @@ fn utc_time_parts(_seconds: libc::time_t) -> Option<(TimeParts, i64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_date_is_the_timestamps_date() {
+        let now = UNIX_EPOCH + std::time::Duration::from_secs(1_765_540_800);
+        let date = local_date(now);
+        assert_eq!(date.len(), 10, "{date}");
+        assert!(local_timestamp(now).starts_with(&date), "{date}");
+    }
 
     #[test]
     fn timestamp_is_rfc3339_with_milliseconds_and_offset() {

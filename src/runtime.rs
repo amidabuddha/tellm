@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant as StdInstant, SystemTime, UNIX_EPOCH};
 
-use tellm_config::{Access, ChatConfig, Config, WireFormat, secrets};
+use tellm_config::{Access, ChatConfig, Config, ModelConfig, WireFormat, secrets};
 use tellm_core::{ChatRequest, ChatResponse, ContentPart};
 use tellm_telegram::{CommandScope, IncomingMessage, Target, Telegram, TelegramError};
 use tokio::sync::mpsc::error::TrySendError;
@@ -26,6 +26,7 @@ use crate::model_turn::{self, PreparedChatRequest};
 use crate::ollama;
 use crate::persistence::{self, Persistence};
 use crate::prompts::{self, Prompt};
+use crate::research;
 use crate::rooms::{self, ChatMode, RoomState, RoomStates};
 use crate::summary;
 
@@ -93,10 +94,34 @@ struct RuntimeHandles {
     /// The command menus tellm last set, so an unchanged one isn't sent
     /// again.
     menus: MenuCache,
+    /// Sends one request to a model: [`provider_dispatcher`] in production,
+    /// mock providers in tests.
+    dispatch: Dispatcher,
 }
 
 /// Each scope's command list as tellm last set it: (name, description).
 type MenuCache = Arc<StdMutex<BTreeMap<CommandScope, Vec<(String, String)>>>>;
+
+/// A model request in flight, owned so that research calls can run as tasks.
+type ModelReply = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<ChatResponse, model_turn::TurnError>> + Send>,
+>;
+type Dispatcher = Arc<dyn Fn(ModelConfig, ChatRequest) -> ModelReply + Send + Sync>;
+
+/// Sends requests to the providers themselves.
+fn provider_dispatcher() -> Dispatcher {
+    Arc::new(|model, request| {
+        Box::pin(async move { model_turn::dispatch_provider(&model, &request).await })
+    })
+}
+
+/// The dispatcher as the plain function [`research::complete_turn`] takes.
+fn dispatch_fn(
+    handles: &RuntimeHandles,
+) -> impl Fn(ModelConfig, ChatRequest) -> ModelReply + Clone + Send + 'static {
+    let dispatch = handles.dispatch.clone();
+    move |model, request| dispatch(model, request)
+}
 
 impl RuntimeHandles {
     /// The handles to answer `message` with: for a message in a forum topic,
@@ -403,6 +428,7 @@ impl Runtime {
             workers: Arc::clone(&workers),
             queue_full_notices: Arc::new(StdMutex::new(BTreeSet::new())),
             menus: Arc::default(),
+            dispatch: provider_dispatcher(),
         };
         tokio::spawn(sync_all_menus(handles.clone()));
         let mut dispatchers = BTreeMap::new();
@@ -1898,7 +1924,7 @@ async fn handle_command(
             send_command_reply(handles, chat_id, &reasoning_set_reply(thinking)).await
         }
         CommandAction::ShowWebSearch { enabled } => {
-            let state = if enabled { "on" } else { "off" };
+            let state = web_search_state(enabled, chat_id, handles).await;
             send_command_reply(handles, chat_id, &format!("Web search: {state}.")).await
         }
         CommandAction::SetWebSearch { enabled } => {
@@ -1908,7 +1934,7 @@ async fn handle_command(
                     room.set_web_search(enabled);
                 })
                 .await?;
-            let state = if enabled { "on" } else { "off" };
+            let state = web_search_state(enabled, chat_id, handles).await;
             send_command_reply(handles, chat_id, &format!("Web search set to {state}.")).await
         }
         CommandAction::ShowImageGeneration { enabled } => {
@@ -1936,17 +1962,24 @@ async fn handle_command(
                 let mut rooms = handles.rooms.lock().await;
                 let room = rooms.get_or_default(chat_id);
                 let model_key = selected_model_key(&config, room, chat_id);
-                let has_price = config
-                    .models
-                    .get(&model_key)
-                    .is_some_and(|model| model.price.is_some());
+                let model = config.models.get(&model_key);
+                let researcher_key = model.and_then(|model| model.researcher.as_deref());
                 let shared = groups::chat_kind(&config, chat_id) == ChatKind::SharedGroup;
                 let shown = room.settings.shows_cost(shared);
                 let summary = cost::summary(
                     &room.cost,
                     shown,
-                    &model_key,
-                    has_price,
+                    cost::PricedModel {
+                        key: &model_key,
+                        has_price: model.is_some_and(|model| model.price.is_some()),
+                    },
+                    researcher_key.map(|key| cost::PricedModel {
+                        key,
+                        has_price: config
+                            .models
+                            .get(key)
+                            .is_some_and(|model| model.price.is_some()),
+                    }),
                     room.context_tokens,
                 );
                 (summary, shown)
@@ -2262,10 +2295,28 @@ async fn run_model_turn(
     }
 
     let typing = AbortOnDrop(spawn_typing_indicator(handles.telegram.clone(), chat_id));
-    let response = model_turn::dispatch_provider(&prepared.model_config, &prepared.request)
-        .await
-        .and_then(model_turn::require_reply_content);
+    // One turn may take several requests when the model calls research; it
+    // is stored and billed as one, and only once every call is answered.
+    let generation = prepared.generation;
+    let completed = research::complete_turn(
+        &prepared.model_config,
+        prepared.request.clone(),
+        prepared.researcher.as_ref(),
+        research::Limits::MESSAGE,
+        dispatch_fn(handles),
+        || turn_still_wanted(chat_id, generation, handles, cancelled),
+    )
+    .await;
     typing.abort();
+    let (response, research_spend) = match completed {
+        Ok(Some(done)) => (
+            model_turn::require_reply_content(done.response),
+            done.research,
+        ),
+        // The chat was reset, revoked or shut down during research.
+        Ok(None) => return Ok(()),
+        Err(error) => (Err(error), None),
+    };
 
     match response {
         Ok(mut response) => {
@@ -2273,8 +2324,16 @@ async fn run_model_turn(
                 return Ok(());
             }
             let turn_items = std::mem::take(&mut response.turn_items);
-            let reply_cost =
+            let mut reply_cost =
                 cost::ReplyCost::new(response.usage, prepared.model_config.price.as_ref());
+            if let (Some(spend), Some(researcher)) = (research_spend, &prepared.researcher) {
+                reply_cost = reply_cost.with_research(cost::ResearchCost::new(
+                    spend.calls,
+                    spend.failed,
+                    spend.usage,
+                    researcher.config.price.as_ref(),
+                ));
+            }
             // The cost joins the room's total only with the turn it paid for,
             // so a reply dropped by a reset never counts toward the new chat.
             let committed = {
@@ -2359,6 +2418,44 @@ async fn run_model_turn(
             Ok(())
         }
     }
+}
+
+/// "on" or "off", naming the research model when the room's model searches
+/// through one.
+async fn web_search_state(enabled: bool, chat_id: i64, handles: &RuntimeHandles) -> String {
+    if !enabled {
+        return "off".to_string();
+    }
+    let config = handles.config.lock().await;
+    let mut rooms = handles.rooms.lock().await;
+    let room = rooms.get_or_default(chat_id);
+    let model_key = selected_model_key(&config, room, chat_id);
+    match config
+        .models
+        .get(&model_key)
+        .and_then(|model| model.researcher.as_deref())
+    {
+        Some(researcher) => format!("on (research by {researcher})"),
+        None => "on".to_string(),
+    }
+}
+
+/// Whether a turn in progress should go on: the worker may still reply, and
+/// the room's conversation is the one the turn started in (a terminal
+/// `reset` or `/new` starts another without cancelling the worker).
+async fn turn_still_wanted(
+    chat_id: i64,
+    generation: u64,
+    handles: &RuntimeHandles,
+    cancelled: &AtomicBool,
+) -> bool {
+    if !worker_can_reply(chat_id, handles, cancelled).await {
+        return false;
+    }
+    let rooms = handles.rooms.lock().await;
+    rooms
+        .get(chat_id)
+        .is_some_and(|room| room.generation() == generation)
 }
 
 /// Runs after each committed reply. A chat whose context reached its token
@@ -2475,9 +2572,23 @@ async fn summarize_into_new_chat(
     };
 
     let typing = AbortOnDrop(spawn_typing_indicator(handles.telegram.clone(), chat_id));
+    // The request keeps the conversation's tools, research included, so the
+    // provider's cache still matches; a research call is refused.
     let (response, left_out) = send_summary_request(prepared.request, &turns, |request| {
         let model_config = prepared.model_config.clone();
-        async move { model_turn::dispatch_provider(&model_config, &request).await }
+        let dispatch = dispatch_fn(handles);
+        async move {
+            research::complete_turn(
+                &model_config,
+                request,
+                None,
+                research::Limits::SUMMARY,
+                dispatch,
+                || async { true },
+            )
+            .await
+            .map(|done| done.expect("a summary turn is always wanted").response)
+        }
     })
     .await;
     typing.abort();
@@ -2608,9 +2719,13 @@ async fn build_chat_request(
         .get(&model_key)
         .cloned()
         .ok_or_else(|| format!("configured model \"{model_key}\" was not found"))?;
+    // Resolved before the turn begins: preparing it may already reset the
+    // room's history for a new wire format, and nothing after that may fail.
+    let researcher = model_turn::research_model_for(&config, &model_config)?;
     Ok(model_turn::prepare_chat_request(
         room,
         model_config,
+        researcher,
         input,
         fresh_memory,
     ))
@@ -2635,9 +2750,11 @@ async fn build_standalone_request(
         .get(&model_key)
         .cloned()
         .ok_or_else(|| format!("configured model \"{model_key}\" was not found"))?;
+    let researcher = model_turn::research_model_for(&config, &model_config)?;
     Ok(model_turn::prepare_standalone_request(
         room,
         model_config,
+        researcher,
         input,
     ))
 }
@@ -3978,6 +4095,7 @@ mod tests {
             workers: Arc::new(StdMutex::new(BTreeMap::new())),
             queue_full_notices: Arc::new(StdMutex::new(BTreeSet::new())),
             menus: Arc::default(),
+            dispatch: provider_dispatcher(),
         };
 
         assert!(persist_paired_chat(42, Some(7), &handles).await.unwrap());
@@ -4058,6 +4176,7 @@ mod tests {
             workers: Arc::new(StdMutex::new(BTreeMap::new())),
             queue_full_notices: Arc::new(StdMutex::new(BTreeSet::new())),
             menus: Arc::default(),
+            dispatch: provider_dispatcher(),
         };
 
         let error = persist_provisional_pair(42, Some(7), &handles)
@@ -4176,6 +4295,7 @@ mod tests {
             workers,
             queue_full_notices: Arc::new(StdMutex::new(BTreeSet::new())),
             menus: Arc::default(),
+            dispatch: provider_dispatcher(),
         };
 
         let task_handles = handles.clone();
@@ -6170,6 +6290,7 @@ mod tests {
             workers: Arc::new(StdMutex::new(BTreeMap::new())),
             queue_full_notices: Arc::new(StdMutex::new(BTreeSet::new())),
             menus: Arc::default(),
+            dispatch: provider_dispatcher(),
         }
     }
 
@@ -6401,6 +6522,8 @@ mod tests {
             thinking: tellm_core::ThinkingLevel::Low,
             web_search: false,
             image_generation: false,
+            research: false,
+            research_results: Vec::new(),
         }
     }
 
@@ -6428,6 +6551,7 @@ mod tests {
             images: Vec::new(),
             turn_items: Vec::new(),
             usage: None,
+            research_calls: Vec::new(),
         }
     }
 
@@ -6711,6 +6835,244 @@ mod tests {
         telegram
     }
 
+    type SentRequests = Arc<StdMutex<Vec<(String, ChatRequest)>>>;
+
+    /// Handles whose default model "astra" (Responses) has "neon" (Gemini)
+    /// as its research model, with web search on in chat 42. Requests go
+    /// to a scripted dispatcher: astra answers from `main_replies` in order,
+    /// neon with findings for its brief.
+    async fn research_handles(
+        telegram: &MockHttpServer,
+        main_replies: Vec<ChatResponse>,
+    ) -> (RuntimeHandles, SentRequests) {
+        let provider = MockHttpServer::start(Vec::new());
+        let mut handles = mock_handles(telegram, &provider);
+        let mut astra = test_model(WireFormat::Responses);
+        astra.model_name = "gpt-6.2-astra".to_string();
+        astra.researcher = Some("neon".to_string());
+        astra.price = Some(tellm_config::ModelPrice {
+            input: 8.0,
+            cached_input: Some(0.4),
+            cache_write: None,
+            output: 40.0,
+            web_search: Some(10.0),
+        });
+        let mut neon = test_model(WireFormat::Gemini);
+        neon.model_name = "gemini-4-neon".to_string();
+        neon.thinking = tellm_core::ThinkingLevel::Medium;
+        neon.price = Some(tellm_config::ModelPrice {
+            input: 3.0,
+            cached_input: Some(0.15),
+            cache_write: None,
+            output: 15.0,
+            web_search: Some(14.0),
+        });
+        {
+            let mut config = handles.config.lock().await;
+            config.default_model = "astra".to_string();
+            config.models =
+                BTreeMap::from([("astra".to_string(), astra), ("neon".to_string(), neon)]);
+        }
+        handles
+            .rooms
+            .lock()
+            .await
+            .get_or_default(42)
+            .set_web_search(true);
+
+        let sent: SentRequests = Arc::default();
+        let replies = Arc::new(StdMutex::new(main_replies.into_iter()));
+        let log = Arc::clone(&sent);
+        handles.dispatch = Arc::new(move |model: ModelConfig, request: ChatRequest| {
+            log.lock()
+                .unwrap()
+                .push((model.model_name.clone(), request.clone()));
+            let replies = Arc::clone(&replies);
+            Box::pin(async move {
+                if model.wire_format == WireFormat::Gemini {
+                    return Ok(ChatResponse {
+                        text: "The rate is fixed at 1.95583.".to_string(),
+                        usage: Some(tellm_core::Usage {
+                            input_tokens: 500,
+                            output_tokens: 200,
+                            web_searches: 2,
+                            ..tellm_core::Usage::default()
+                        }),
+                        ..ChatResponse::default()
+                    });
+                }
+                Ok(replies.lock().unwrap().next().expect("a scripted reply"))
+            })
+        });
+        (handles, sent)
+    }
+
+    fn main_reply(
+        text: &str,
+        item: serde_json::Value,
+        input_tokens: u64,
+        output_tokens: u64,
+        calls: &[&str],
+    ) -> ChatResponse {
+        ChatResponse {
+            text: text.to_string(),
+            turn_items: vec![item],
+            usage: Some(tellm_core::Usage {
+                input_tokens,
+                output_tokens,
+                ..tellm_core::Usage::default()
+            }),
+            research_calls: calls
+                .iter()
+                .enumerate()
+                .map(|(index, brief)| tellm_core::research::ResearchCall {
+                    call_id: format!("call_{index}"),
+                    brief: Some(brief.to_string()),
+                })
+                .collect(),
+            ..ChatResponse::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_research_turn_is_stored_as_one_turn_and_billed_with_its_research() {
+        let telegram = telegram_mock();
+        let (handles, sent) = research_handles(
+            &telegram,
+            vec![
+                main_reply(
+                    "",
+                    serde_json::json!({"round": 0}),
+                    1_000,
+                    100,
+                    &["EUR to BGN rate today"],
+                ),
+                main_reply(
+                    "It's 1.95583.",
+                    serde_json::json!({"round": 1}),
+                    2_000,
+                    50,
+                    &[],
+                ),
+            ],
+        )
+        .await;
+
+        handle_model_message(
+            42,
+            text_message("What's the rate?"),
+            &handles,
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+
+        let sent = sent.lock().unwrap().clone();
+        let models: Vec<&str> = sent.iter().map(|(model, _)| model.as_str()).collect();
+        assert_eq!(
+            models,
+            vec!["gpt-6.2-astra", "gemini-4-neon", "gpt-6.2-astra"]
+        );
+        assert!(sent[0].1.research && !sent[0].1.web_search);
+        // The research model gets the brief, not the room's role or history.
+        assert_eq!(sent[1].1.system.as_deref(), Some(research::RESEARCH_SYSTEM));
+        assert!(sent[1].1.history.is_empty());
+        assert_eq!(sent[1].1.thinking, tellm_core::ThinkingLevel::Medium);
+
+        let rooms = handles.rooms.lock().await;
+        let room = rooms.get(42).unwrap();
+        assert_eq!(
+            room.history,
+            vec![
+                serde_json::json!({"round": 0}),
+                serde_json::json!({"round": 1})
+            ]
+        );
+        assert_eq!(
+            room.turn_history().len(),
+            1,
+            "one turn across both requests"
+        );
+        assert_eq!(room.context_tokens, Some(2_050), "the last request's size");
+        assert_eq!(room.cost.research_calls, 1);
+        assert_eq!(room.cost.research_searches, 2);
+        drop(rooms);
+
+        // Astra: 3,000 in and 150 out = $0.030. Neon: 500 in, 200 out and two
+        // searches = $0.0325.
+        assert_eq!(
+            sent_texts(&telegram),
+            vec![
+                "It's 1.95583.\n\nCost ≈ $0.062 (2 searches, research ≈ $0.033) · \
+                 this chat ≈ $0.062 · 2k of 150k tokens"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_summary_in_a_research_room_never_reaches_the_research_model() {
+        let telegram = telegram_mock();
+        let (handles, sent) = research_handles(
+            &telegram,
+            vec![
+                main_reply("", serde_json::json!({"round": 0}), 1_000, 10, &["x"]),
+                main_reply("- Notes.", serde_json::json!({"round": 1}), 1_100, 20, &[]),
+            ],
+        )
+        .await;
+        handles.rooms.lock().await.get_or_default(42).append_turn(
+            WireFormat::Responses,
+            vec![serde_json::json!({ "role": "user", "content": "I move in May." })],
+        );
+
+        handle_command(
+            42,
+            CommandAction::SummarizeChat,
+            None,
+            &handles,
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+
+        let sent = sent.lock().unwrap().clone();
+        assert!(sent.iter().all(|(model, _)| model == "gpt-6.2-astra"));
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].1.research, "the tool list stays the conversation's");
+        assert_eq!(
+            sent[1].1.research_results[0].output,
+            research::NOT_WHILE_SUMMARIZING
+        );
+        let rooms = handles.rooms.lock().await;
+        assert_eq!(rooms.get(42).unwrap().summary.as_deref(), Some("- Notes."));
+    }
+
+    #[tokio::test]
+    async fn web_search_status_names_the_research_model() {
+        let telegram = telegram_mock();
+        let (handles, _sent) = research_handles(&telegram, Vec::new()).await;
+
+        for action in [
+            CommandAction::ShowWebSearch { enabled: true },
+            CommandAction::SetWebSearch { enabled: false },
+            CommandAction::SetWebSearch { enabled: true },
+        ] {
+            handle_command(42, action, None, &handles, &AtomicBool::new(false))
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            sent_texts(&telegram),
+            vec![
+                "Web search: on (research by neon).".to_string(),
+                "Web search set to off.".to_string(),
+                "Web search set to on (research by neon).".to_string(),
+            ]
+        );
+    }
+
     fn test_model(wire_format: WireFormat) -> ModelConfig {
         ModelConfig {
             wire_format,
@@ -6723,6 +7085,7 @@ mod tests {
             off_effort: None,
             max_output_tokens: None,
             price: None,
+            researcher: None,
         }
     }
 }

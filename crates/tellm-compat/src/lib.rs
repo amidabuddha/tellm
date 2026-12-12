@@ -186,6 +186,7 @@ impl Provider for Compat {
             images: Vec::<GeneratedImage>::new(),
             turn_items: vec![user_message, message],
             usage,
+            research_calls: Vec::new(),
         })
     }
 }
@@ -251,6 +252,11 @@ impl Compat {
 }
 
 fn validate_supported(request: &ChatRequest) -> Result<(), ProviderError> {
+    if request.research || !request.research_results.is_empty() {
+        return Err(ProviderError::Unsupported(
+            "chat completions compat does not support tellm's research function".to_string(),
+        ));
+    }
     if request.web_search {
         return Err(ProviderError::Unsupported(
             "chat completions compat does not support provider-native web search".to_string(),

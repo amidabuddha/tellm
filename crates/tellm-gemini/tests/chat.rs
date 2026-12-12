@@ -49,6 +49,8 @@ fn request() -> ChatRequest {
         thinking: ThinkingLevel::High,
         web_search: true,
         image_generation: false,
+        research: false,
+        research_results: Vec::new(),
     }
 }
 
@@ -494,4 +496,57 @@ async fn a_non_json_error_page_keeps_its_status() {
         matches!(&error, ProviderError::Api { status: 502, message } if message == "502 Bad Gateway"),
         "{error:?}"
     );
+}
+
+#[tokio::test]
+async fn research_as_a_room_model_is_reported_unsupported_before_network() {
+    let mut req = request();
+    req.research = true;
+
+    let error = Gemini::new("test-key", Some("http://127.0.0.1:9".to_string()))
+        .chat(&req)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, ProviderError::Unsupported(message) if message.contains("research")),);
+}
+
+#[test]
+fn cited_sources_are_read_from_url_citations_once_each_in_order() {
+    let steps = vec![
+        json!({ "type": "user_input", "content": [{ "type": "text", "text": "rate?" }] }),
+        json!({ "type": "google_search_call", "arguments": { "queries": ["EUR BGN rate"] } }),
+        json!({
+            "type": "model_output",
+            "content": [
+                {
+                    "type": "text",
+                    "text": "Fixed at 1.95583.",
+                    "annotations": [
+                        { "type": "url_citation", "url": "https://bnb.bg/r", "title": "BNB", "start_index": 0, "end_index": 8 },
+                        { "type": "url_citation", "url": "https://ecb.europa.eu/r", "title": "ECB" },
+                        { "type": "url_citation", "url": "https://bnb.bg/r", "title": "BNB again" },
+                        { "type": "url_citation", "url": "" },
+                        { "type": "file_citation", "url": "https://not-a-web-source" }
+                    ]
+                },
+                { "type": "text", "text": "No annotations here." }
+            ]
+        }),
+    ];
+
+    let sources = tellm_gemini::cited_sources(&steps);
+
+    let pairs: Vec<(&str, &str)> = sources
+        .iter()
+        .map(|source| (source.title.as_str(), source.url.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("BNB", "https://bnb.bg/r"),
+            ("ECB", "https://ecb.europa.eu/r")
+        ]
+    );
+    assert!(tellm_gemini::cited_sources(&steps[..2]).is_empty());
 }

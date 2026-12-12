@@ -100,6 +100,15 @@ pub struct ModelConfig {
     /// (xAI, OpenRouter), and token counts otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price: Option<ModelPrice>,
+    /// Key of another configured model that searches the web for this one.
+    /// With it set, a room's web search gives this model tellm's research
+    /// function instead of its provider's own search: the model calls it
+    /// when it needs facts, and the research model answers each call with a
+    /// search of its own (DESIGN.md § Research). Only the `responses` wire
+    /// format takes it; the research model must be able to search, so it
+    /// can't be a `compat` model, and it can't name a researcher of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub researcher: Option<String>,
 }
 
 /// US-dollar list prices for one model. Token prices are per million tokens;
@@ -400,6 +409,33 @@ impl Config {
                     problems.push(format!(
                         "model \"{key}\": max_output_tokens must be greater than zero"
                     ));
+                }
+            }
+
+            if let Some(researcher) = &model.researcher {
+                if model.wire_format != WireFormat::Responses {
+                    problems.push(format!(
+                        "model \"{key}\": researcher is only used by the responses wire format"
+                    ));
+                }
+                match self.models.get(researcher) {
+                    None => problems.push(format!(
+                        "model \"{key}\": researcher \"{researcher}\" is not defined under [models]"
+                    )),
+                    Some(_) if researcher == key => problems.push(format!(
+                        "model \"{key}\": researcher must name another model"
+                    )),
+                    Some(research_model) if research_model.wire_format == WireFormat::Compat => {
+                        problems.push(format!(
+                            "model \"{key}\": researcher \"{researcher}\" can't search the web (wire_format \"compat\")"
+                        ));
+                    }
+                    Some(research_model) if research_model.researcher.is_some() => {
+                        problems.push(format!(
+                            "model \"{key}\": researcher \"{researcher}\" must not have a researcher of its own"
+                        ));
+                    }
+                    Some(_) => {}
                 }
             }
 
@@ -1435,6 +1471,7 @@ mod tests {
             off_effort: None,
             max_output_tokens: None,
             price: None,
+            researcher: None,
         }
     }
 
@@ -2042,6 +2079,95 @@ telegram_chat_ids = [42]
         };
         // 2 + 4 + 2 + 5, searches free
         assert!((minimal.cost_usd(&usage) - 13.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn researcher_roundtrips_through_toml_and_is_optional() {
+        let mut astra = model(WireFormat::Responses, None);
+        astra.researcher = Some("neon".to_string());
+        let c = config(
+            &[("astra", astra), ("neon", model(WireFormat::Gemini, None))],
+            "astra",
+        );
+
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.contains("researcher = \"neon\""), "{text}");
+        assert_eq!(
+            text.matches("researcher").count(),
+            1,
+            "unset is not written: {text}"
+        );
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.models["astra"].researcher.as_deref(), Some("neon"));
+        assert_eq!(back.models["neon"].researcher, None);
+        assert!(back.validate().is_ok(), "{:?}", back.validate());
+    }
+
+    #[test]
+    fn researcher_must_name_another_model_that_can_search() {
+        let with_researcher = |wire_format, researcher: &str| {
+            let mut main = model(wire_format, None);
+            main.researcher = Some(researcher.to_string());
+            main
+        };
+        let local = model(WireFormat::Compat, Some("http://localhost:11434/v1"));
+
+        let cases = [
+            (
+                config(
+                    &[("astra", with_researcher(WireFormat::Responses, "nope"))],
+                    "astra",
+                ),
+                "is not defined",
+            ),
+            (
+                config(
+                    &[("astra", with_researcher(WireFormat::Responses, "astra"))],
+                    "astra",
+                ),
+                "another model",
+            ),
+            (
+                config(
+                    &[
+                        ("astra", with_researcher(WireFormat::Responses, "local")),
+                        ("local", local),
+                    ],
+                    "astra",
+                ),
+                "can't search",
+            ),
+            (
+                config(
+                    &[
+                        ("astra", with_researcher(WireFormat::Responses, "sol")),
+                        ("sol", with_researcher(WireFormat::Responses, "neon")),
+                        ("neon", model(WireFormat::Gemini, None)),
+                    ],
+                    "astra",
+                ),
+                "of its own",
+            ),
+        ];
+        for (c, expected) in cases {
+            let p = problems(&c);
+            assert_eq!(p.len(), 1, "{expected}: {p:?}");
+            assert!(p[0].contains(expected), "{expected}: {p:?}");
+        }
+
+        // Only Responses models can call the research function so far.
+        for wire_format in [WireFormat::Anthropic, WireFormat::Gemini] {
+            let c = config(
+                &[
+                    ("main", with_researcher(wire_format, "neon")),
+                    ("neon", model(WireFormat::Gemini, None)),
+                ],
+                "main",
+            );
+            let p = problems(&c);
+            assert_eq!(p.len(), 1, "{wire_format:?}: {p:?}");
+            assert!(p[0].contains("responses wire format"), "{p:?}");
+        }
     }
 
     #[test]

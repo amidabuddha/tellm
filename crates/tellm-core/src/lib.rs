@@ -18,6 +18,13 @@
 //! returns [`ChatResponse::turn_items`] — the full exchange in its own history
 //! shape — which the runtime appends to the room's history verbatim. Switching
 //! a room's wire format resets the opaque history.
+//!
+//! # Research
+//!
+//! A main model may be offered one built-in function, [`research`], instead
+//! of its provider's own web search. The runtime answers each call with a
+//! separate request to the room's research model and continues the turn with
+//! the findings; see the [`research`] module.
 
 use core::future::Future;
 
@@ -106,7 +113,7 @@ pub enum ContentPart {
 }
 
 /// The unified, provider-agnostic request.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ChatRequest {
     pub model: String,
     /// Kept byte-stable by the runtime so Anthropic prompt caching works —
@@ -118,11 +125,20 @@ pub struct ChatRequest {
     /// which is also the only one to rewrite a kept turn after the runtime
     /// pruned or left out earlier turns or changed the tool list.
     pub history: Vec<serde_json::Value>,
-    /// The new user turn, unified.
+    /// The new user turn, unified. Empty on a continuation that only
+    /// carries [`ChatRequest::research_results`].
     pub input: Vec<ContentPart>,
     pub thinking: ThinkingLevel,
     pub web_search: bool,
     pub image_generation: bool,
+    /// Offers the model the built-in [`research`] function. The runtime sets
+    /// it instead of `web_search`, never together with it. Its definition is
+    /// fixed, so the tool list stays byte-stable for prompt caching.
+    pub research: bool,
+    /// Answers to the research calls of the previous request of this turn,
+    /// one per call. A request that carries them continues that turn:
+    /// `history` ends with the calls, and `input` is normally empty.
+    pub research_results: Vec<research::ResearchResult>,
 }
 
 #[derive(Debug, Clone)]
@@ -202,7 +218,7 @@ impl Usage {
 
 /// A completed model reply. No streaming: Telegram delivers whole messages,
 /// so providers are called in non-streaming mode by design.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ChatResponse {
     /// Display text, extracted for Telegram delivery.
     pub text: String,
@@ -217,6 +233,95 @@ pub struct ChatResponse {
     /// [`Usage::context_size`] gives the conversation's size after it.
     /// `None` when the provider sent no usage block.
     pub usage: Option<Usage>,
+    /// Research calls the model made, in its order. When there are any, the
+    /// turn is unfinished: `turn_items` end with the calls, and the runtime
+    /// must answer every one of them in a continuation request before the
+    /// turn can be stored, because a call without its answer makes every
+    /// later request of the conversation fail.
+    pub research_calls: Vec<research::ResearchCall>,
+}
+
+/// The one function tellm offers a model (DESIGN.md § Research): a request
+/// to a separate research model, which searches the web with its provider's
+/// own search and answers with condensed findings. Each wire-format crate
+/// declares it in its own tool shape from these constants, so the
+/// definition is the same on every request and stays in the cached prefix.
+pub mod research {
+    use serde_json::{Value, json};
+
+    /// The function's name.
+    pub const TOOL_NAME: &str = "research";
+    /// Its one parameter.
+    pub const BRIEF_PARAMETER: &str = "brief";
+    /// How many research calls one user message may make. Calls over it are
+    /// answered with a note instead of a search; the description states the
+    /// limit so the model plans for it.
+    pub const MAX_CALLS_PER_MESSAGE: usize = 3;
+    /// What the model reads about the function. The research model sees the
+    /// brief and nothing else, so the brief must stand on its own; it keeps
+    /// no memory between calls, so a follow-up restates what is known.
+    pub const TOOL_DESCRIPTION: &str = "Look up facts on the web through a separate research \
+        assistant, which searches and returns condensed findings with their sources. Call it \
+        only when your answer depends on facts you cannot state reliably from your own \
+        knowledge: anything that may have changed since your training (news, prices, \
+        schedules, versions, availability, rules) or specifics you are unsure of. Don't call it \
+        for what you know well. The assistant sees only the brief, nothing of this \
+        conversation, and remembers no earlier call: make each brief self-contained, saying \
+        what to find, why, and any constraints such as place, period, units or language, and \
+        for a follow-up, what is already known and what is still missing. Include personal \
+        details only when the search needs them. You can call it at most 3 times per message; \
+        calls made together run in parallel.";
+    /// What the model reads about the brief.
+    pub const BRIEF_DESCRIPTION: &str =
+        "The self-contained research request: what to find, why, and any constraints.";
+
+    /// The parameters as a JSON Schema object. It meets OpenAI's strict
+    /// mode (every property required, no additional properties) and is a
+    /// plain object schema for Anthropic's `input_schema`.
+    pub fn parameters_schema() -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                BRIEF_PARAMETER: {
+                    "type": "string",
+                    "description": BRIEF_DESCRIPTION,
+                }
+            },
+            "required": [BRIEF_PARAMETER],
+            "additionalProperties": false,
+        })
+    }
+
+    /// The brief in a call's arguments object, trimmed, or `None` when it is
+    /// missing, not a string, or blank.
+    pub fn brief_from_arguments(arguments: &Value) -> Option<String> {
+        let brief = arguments.get(BRIEF_PARAMETER)?.as_str()?.trim();
+        (!brief.is_empty()).then(|| brief.to_string())
+    }
+
+    /// A research call and its answer as plain text, for a stored turn whose
+    /// conversation no longer declares the function (web search turned off):
+    /// the model keeps the facts without a call to a function it lacks.
+    pub fn exchange_as_text(brief: &str, findings: &str) -> String {
+        format!("(Earlier web research. Brief: {brief}\n\nFindings: {findings})")
+    }
+
+    /// A function call the model made in a reply.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ResearchCall {
+        /// The provider's id for the call; its answer must name it.
+        pub call_id: String,
+        /// The brief, or `None` when the call named another function or its
+        /// arguments could not be read. Such a call still gets an answer.
+        pub brief: Option<String>,
+    }
+
+    /// The answer to one [`ResearchCall`].
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ResearchResult {
+        pub call_id: String,
+        pub output: String,
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -418,6 +523,37 @@ mod tests {
         });
         assert_eq!(usage.total_input_tokens(), 240, "billing sums both");
         assert_eq!(usage.context_size(), 137, "size comes from the later one");
+    }
+
+    #[test]
+    fn research_briefs_must_be_nonblank_strings() {
+        let brief = |value| research::brief_from_arguments(&value);
+        assert_eq!(
+            brief(serde_json::json!({"brief": "  EUR to BGN rate today \n"})),
+            Some("EUR to BGN rate today".to_string())
+        );
+        assert_eq!(brief(serde_json::json!({"brief": "  "})), None);
+        assert_eq!(brief(serde_json::json!({"brief": 7})), None);
+        assert_eq!(brief(serde_json::json!({"query": "x"})), None);
+        assert_eq!(brief(serde_json::json!("brief")), None);
+    }
+
+    #[test]
+    fn research_description_states_the_call_limit() {
+        let limit = format!(
+            "at most {} times per message",
+            research::MAX_CALLS_PER_MESSAGE
+        );
+        assert!(research::TOOL_DESCRIPTION.contains(&limit));
+        assert!(!research::TOOL_DESCRIPTION.contains("  "));
+    }
+
+    #[test]
+    fn research_schema_is_strict_compatible() {
+        let schema = research::parameters_schema();
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(schema["required"], serde_json::json!(["brief"]));
+        assert_eq!(schema["properties"]["brief"]["type"], "string");
     }
 
     #[test]

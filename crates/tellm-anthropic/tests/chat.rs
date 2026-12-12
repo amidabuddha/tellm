@@ -55,6 +55,8 @@ fn request() -> ChatRequest {
         thinking: ThinkingLevel::High,
         web_search: true,
         image_generation: false,
+        research: false,
+        research_results: Vec::new(),
     }
 }
 
@@ -730,4 +732,17 @@ async fn images_in_unsupported_formats_are_refused_before_sending() {
         "{error:?}"
     );
     assert!(mock.requests().is_empty());
+}
+
+#[tokio::test]
+async fn research_is_reported_unsupported_before_network() {
+    let mut req = request();
+    req.research = true;
+
+    let error = Anthropic::new("test-key", Some("http://127.0.0.1:9".to_string()))
+        .chat(&req)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, ProviderError::Unsupported(message) if message.contains("research")));
 }

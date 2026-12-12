@@ -1,11 +1,12 @@
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tellm_core::research::{self, ResearchCall, ResearchResult};
 use tellm_core::{
     CUT_OFF_NOTE, ChatRequest, ContentPart, OUTPUT_LIMIT_BEFORE_TEXT, Provider, ProviderError,
     ThinkingLevel,
 };
-use tellm_openai::{CONTENT_FILTER_REFUSAL, INCOMPLETE_NOTE, Responses};
+use tellm_openai::{CONTENT_FILTER_REFUSAL, INCOMPLETE_NOTE, Responses, research_as_text};
 use tellm_test_support::{MockHttpServer as MockOpenAi, MockResponse};
 use tokio::time::timeout;
 
@@ -53,6 +54,8 @@ fn request() -> ChatRequest {
         thinking: ThinkingLevel::High,
         web_search: true,
         image_generation: true,
+        research: false,
+        research_results: Vec::new(),
     }
 }
 
@@ -731,4 +734,260 @@ async fn images_in_unsupported_formats_are_refused_before_sending() {
         "{error:?}"
     );
     assert!(mock.requests().is_empty());
+}
+
+/// A request whose room has a research model: web search on, so the
+/// research function is offered in place of the provider's search.
+fn research_request() -> ChatRequest {
+    let mut req = request();
+    req.history = Vec::new();
+    req.input = vec![ContentPart::Text {
+        text: "What's the EUR to BGN rate?".to_string(),
+    }];
+    req.web_search = false;
+    req.image_generation = false;
+    req.research = true;
+    req
+}
+
+fn research_call_item(call_id: &str, arguments: &str) -> Value {
+    json!({
+        "type": "function_call",
+        "id": format!("fc_{call_id}"),
+        "call_id": call_id,
+        "name": "research",
+        "arguments": arguments
+    })
+}
+
+fn expected_research_tool() -> Value {
+    json!({
+        "type": "function",
+        "name": "research",
+        "description": research::TOOL_DESCRIPTION,
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "brief": { "type": "string", "description": research::BRIEF_DESCRIPTION }
+            },
+            "required": ["brief"],
+            "additionalProperties": false
+        },
+        "strict": true
+    })
+}
+
+#[tokio::test]
+async fn research_is_offered_as_a_function_and_its_calls_come_back_unanswered() {
+    let output = json!([
+        { "type": "reasoning", "id": "rs_1", "encrypted_content": "enc", "summary": [] },
+        research_call_item("call_1", "{\"brief\":\"EUR to BGN rate today\"}"),
+        research_call_item("call_2", "{\"brief\":\"  \"}"),
+        {
+            "type": "function_call",
+            "id": "fc_3",
+            "call_id": "call_3",
+            "name": "lookup",
+            "arguments": "{\"brief\":\"x\"}"
+        },
+        research_call_item("call_4", "not json")
+    ]);
+    let mock = MockOpenAi::start(vec![MockResponse::json(
+        200,
+        json!({ "status": "completed", "output": output }),
+    )]);
+
+    let response = client(&mock).chat(&research_request()).await.unwrap();
+
+    let body = mock.requests()[0].json_body();
+    assert_eq!(body["tools"], json!([expected_research_tool()]));
+    assert_missing(&body, "tool_choice");
+    assert_missing(&body, "parallel_tool_calls");
+
+    assert_eq!(response.text, "");
+    assert_eq!(
+        response.research_calls,
+        vec![
+            ResearchCall {
+                call_id: "call_1".to_string(),
+                brief: Some("EUR to BGN rate today".to_string()),
+            },
+            ResearchCall {
+                call_id: "call_2".to_string(),
+                brief: None,
+            },
+            ResearchCall {
+                call_id: "call_3".to_string(),
+                brief: None,
+            },
+            ResearchCall {
+                call_id: "call_4".to_string(),
+                brief: None,
+            },
+        ]
+    );
+    assert_eq!(response.turn_items.len(), 6);
+    assert_eq!(response.turn_items[0]["role"], "user");
+    assert_eq!(response.turn_items[1..], output.as_array().unwrap()[..]);
+}
+
+#[tokio::test]
+async fn a_continuation_answers_the_calls_with_the_same_tools_and_no_new_message() {
+    let first_output = json!([
+        { "type": "reasoning", "id": "rs_1", "encrypted_content": "enc", "summary": [] },
+        research_call_item("call_1", "{\"brief\":\"EUR to BGN rate today\"}")
+    ]);
+    let answer = json!([{
+        "type": "message",
+        "role": "assistant",
+        "content": [{ "type": "output_text", "text": "It's 1.95583." }]
+    }]);
+    let mock = MockOpenAi::start(vec![
+        MockResponse::json(200, json!({ "output": first_output })),
+        MockResponse::json(
+            200,
+            json!({ "output": answer, "usage": { "input_tokens": 900, "output_tokens": 12 } }),
+        ),
+    ]);
+    let responses = client(&mock);
+
+    let first = responses.chat(&research_request()).await.unwrap();
+    let mut continuation = research_request();
+    continuation.history = first.turn_items.clone();
+    continuation.input = Vec::new();
+    continuation.research_results = vec![ResearchResult {
+        call_id: "call_1".to_string(),
+        output: "1.95583, fixed since 1999.".to_string(),
+    }];
+    let second = responses.chat(&continuation).await.unwrap();
+
+    let requests = mock.requests();
+    let (first_body, second_body) = (requests[0].json_body(), requests[1].json_body());
+    assert_eq!(
+        first_body["tools"].to_string(),
+        second_body["tools"].to_string(),
+        "the tool list is part of the cached prefix"
+    );
+    let input = second_body["input"].as_array().unwrap();
+    assert_eq!(input.len(), 5);
+    assert_eq!(input[0]["role"], "developer");
+    assert_eq!(input[1]["role"], "user");
+    assert_eq!(
+        input[2]["encrypted_content"], "enc",
+        "reasoning is replayed"
+    );
+    assert_eq!(input[3]["type"], "function_call");
+    assert_eq!(
+        input[4],
+        json!({
+            "type": "function_call_output",
+            "call_id": "call_1",
+            "output": "1.95583, fixed since 1999."
+        })
+    );
+
+    assert_eq!(second.text, "It's 1.95583.");
+    assert!(second.research_calls.is_empty());
+    assert_eq!(
+        second.turn_items[0], input[4],
+        "the answers are part of the turn"
+    );
+    assert_eq!(second.turn_items[1..], answer.as_array().unwrap()[..]);
+    assert_eq!(second.usage.unwrap().input_tokens, 900);
+}
+
+#[tokio::test]
+async fn an_unfinished_reply_holding_a_call_is_an_error() {
+    let mock = MockOpenAi::start(vec![incomplete(
+        "max_output_tokens",
+        json!([research_call_item("call_1", "{\"brief\":\"x\"}")]),
+    )]);
+
+    let error = client(&mock).chat(&research_request()).await.unwrap_err();
+
+    assert!(
+        matches!(&error, ProviderError::Api { message, .. } if message.contains("calling research")),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_call_without_a_call_id_is_an_error() {
+    let mock = MockOpenAi::start(vec![MockResponse::json(
+        200,
+        json!({ "output": [{ "type": "function_call", "name": "research", "arguments": "{}" }] }),
+    )]);
+
+    let error = client(&mock).chat(&research_request()).await.unwrap_err();
+
+    assert!(
+        matches!(&error, ProviderError::Api { message, .. } if message.contains("call_id")),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn xai_and_meta_get_the_research_function_in_their_documented_shape() {
+    for (model, strict) in [("grok-4.5", false), ("muse-spark-1.1", true)] {
+        let mock = MockOpenAi::start(vec![MockResponse::json(
+            200,
+            json!({ "output": [{
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "ok" }]
+            }] }),
+        )]);
+        let mut req = research_request();
+        req.model = model.to_string();
+
+        client(&mock).chat(&req).await.unwrap();
+
+        let mut expected = expected_research_tool();
+        if !strict {
+            expected.as_object_mut().unwrap().remove("strict");
+        }
+        assert_eq!(
+            mock.requests()[0].json_body()["tools"],
+            json!([expected]),
+            "{model}"
+        );
+    }
+}
+
+#[test]
+fn research_as_text_keeps_the_facts_without_the_calls() {
+    let turn = vec![
+        json!({ "role": "user", "content": [{ "type": "input_text", "text": "rate?" }] }),
+        json!({ "type": "reasoning", "id": "rs_1", "encrypted_content": "enc" }),
+        research_call_item("call_1", "{\"brief\":\"EUR to BGN\"}"),
+        research_call_item("call_2", "unreadable"),
+        json!({ "type": "function_call_output", "call_id": "call_1", "output": "1.95583." }),
+        json!({ "type": "function_call_output", "call_id": "call_2", "output": "Bad call." }),
+        json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "output_text", "text": "It's 1.95583." }]
+        }),
+    ];
+
+    let rewritten = research_as_text(turn.clone());
+
+    assert_eq!(
+        rewritten,
+        vec![
+            turn[0].clone(),
+            turn[1].clone(),
+            json!({
+                "role": "assistant",
+                "content": research::exchange_as_text("EUR to BGN", "1.95583.")
+            }),
+            json!({
+                "role": "assistant",
+                "content": research::exchange_as_text("unreadable", "Bad call.")
+            }),
+            turn[6].clone(),
+        ]
+    );
+    let plain = vec![turn[0].clone(), turn[6].clone()];
+    assert_eq!(research_as_text(plain.clone()), plain);
 }
