@@ -665,8 +665,13 @@ calls a billing API and never fetches prices.
   answer. The room's model then writes the reply to the user. A turn that needs no
   search makes no call and never reaches the research model.
 - Why: provider search on OpenAI Responses or Anthropic bills each search
-  and bills the pages it retrieves as input tokens, which then stay in the
-  history and are sent again with every later turn. With a research model,
+  and bills the pages it retrieves as input tokens, once for every pass the
+  model makes over them within the reply. Anthropic also keeps them in the
+  history (`web_search_tool_result` blocks), where they are sent again with
+  every later turn; OpenAI's `web_search_call` items carry no page content.
+  A live run on 2026-12-12 showed the difference: after a reply with six
+  searches, GPT-6.3 Astra's next request measured 8.8k tokens; after one
+  with four, Claude Fable 5.2's measured 83.1k. With a research model,
   the conversation holds only the brief and the findings, a few hundred
   tokens, and the bulk of the search stays on the research model's side.
 - The answering model never changes: the findings are the function's

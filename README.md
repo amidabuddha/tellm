@@ -273,8 +273,9 @@ Model fields:
 
 ### Research model
 
-OpenAI and Anthropic bill the pages a web search reads as input tokens, and
-those pages stay in the conversation, billed again with every later message.
+OpenAI and Anthropic bill the pages a web search reads as input tokens, read
+again after each search within the reply. Anthropic also keeps the pages in
+the conversation and bills them again with every later message.
 A `responses` or `anthropic` model can leave the searching to another model
 instead, such as OpenAI's smaller GPT-6.2 Sol:
 
