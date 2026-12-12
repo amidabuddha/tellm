@@ -31,15 +31,14 @@ pub(crate) struct ResearchModel {
 
 /// The research model's system prompt. It is fixed, so the provider can
 /// cache it; the date goes into the request's input instead.
-pub(crate) const RESEARCH_SYSTEM: &str = "You are the research step for another assistant, \
-    which writes the final answer. You see only its brief, not the conversation. Search the \
-    web for what the brief asks and report what you find. Don't answer the user, give advice, \
-    recommend, or draw conclusions the sources don't state. Report the facts that bear on the \
-    brief, with numbers, dates and units, and name the source of each. Say where sources \
-    disagree, where information is missing, and how recent it is. Prefer primary and recent \
-    sources. Be compact: no introduction or closing summary, plain sentences or short bullets, \
-    under 300 words unless the brief asks for more. Never invent a source or a URL. Write in \
-    the brief's language.";
+pub(crate) const RESEARCH_SYSTEM: &str = "Search the web for what the brief asks and \
+    report what you find. The brief is all you get: there is no conversation before it. \
+    Report the facts that bear on the brief, with numbers, dates and units, and name the \
+    source of each. Report findings, not advice: don't recommend or draw conclusions the \
+    sources don't state. Say where sources disagree, where information is missing, and how \
+    recent it is. Prefer primary and recent sources. Be compact: no introduction or closing \
+    summary, plain sentences or short bullets, under 300 words unless the brief asks for \
+    more. Never invent a source or a URL. Write in the brief's language.";
 
 /// The answer to a call over the message's research limit.
 pub(crate) const LIMIT_REACHED: &str = "Research limit for this message reached. Answer with \

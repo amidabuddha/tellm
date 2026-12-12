@@ -627,12 +627,12 @@ calls a billing API and never fetches prices.
   effect is a web search by another configured model, not a tool system or
   model routing (see Non-goals).
 - The research request: a fixed system prompt (`RESEARCH_SYSTEM` in
-  `research.rs`) saying it is the research step for another assistant and
-  sees only the brief; it reports the facts that bear on the brief with
-  numbers, dates and units and the source of each, says where sources
-  disagree, what is missing and how recent it is, gives no advice and no
-  answer, stays under about 300 words, never invents a source or URL, and
-  writes in the brief's language. The input is `Today is YYYY-MM-DD.` and
+  `research.rs`) that names no reader: search the web for what the brief
+  asks, with the brief as all there is; report the facts that bear on it
+  with numbers, dates and units and the source of each; say where sources
+  disagree, what is missing and how recent it is; findings, not advice or
+  conclusions the sources don't state; under about 300 words; never invent
+  a source or URL; write in the brief's language. The input is `Today is YYYY-MM-DD.` and
   the brief, so the system prompt stays byte-stable for caching. No history,
   role, memory or carried summary. The research model runs at its own
   configured `thinking` level (a room's `/reasoning` applies to the room's
