@@ -498,7 +498,10 @@ calls a billing API and never fetches prices.
 - The line ends with the conversation's size against its token budget, in
   the same token format, for example `· 48k of 150k tokens` (§ Summaries).
   It is left out when the size is unknown: the provider reported no usage,
-  or the room is in message mode. `/cost` shows the size too.
+  or the room is in message mode. After a reply that couldn't measure it
+  (a native web search on Responses or Anthropic, § Summaries) it reads
+  `· ≥ 6k of 150k tokens`: the last measured size. `/cost` shows the size
+  too.
 - `/cost` also shows the conversation's cache hit rate: cache reads as a
   share of all input tokens (ordinary, cache reads and cache writes), summed
   over its replies. It appears once a reply has reported nonzero input.
@@ -614,7 +617,18 @@ calls a billing API and never fetches prices.
   cache reads, cache writes) plus its output tokens, as the provider
   reported them; for a reply that took several requests, the last one's.
   Unknown usage records no size, and message mode records
-  none. When the size reaches `CONTEXT_SUMMARY_TOKENS` (150,000), or the
+  none. A reply whose provider ran its own web search inside the request on
+  the Responses or Anthropic wire format measures nothing: after each search
+  the model reads the conversation again, and the usage bills every pass,
+  so its input counts the conversation several times over. A live run on
+  2026-12-12 showed it: GPT-6.3 Astra reported 54.1k after a reply with six
+  searches and 8.8k for the next one without, and Claude Fable 5.2 115.4k
+  then 77.8k; neither provider documents how such a reply's input is
+  counted (checked 2026-12-12). Such a reply keeps the last measured size
+  as a lower bound, shown as `≥`, until a later reply measures it again; a
+  lower bound at the budget still triggers the summary. Gemini's grounding
+  bills none of the retrieved results, so its replies measure as usual, and
+  a research turn's model never searches itself. When the size reaches `CONTEXT_SUMMARY_TOKENS` (150,000), or the
   history passes the 4 MiB cap, tellm sends a short notice and runs the
   summary right after delivering that reply, while the provider's cache
   still holds the conversation. It runs in the chat's worker, so the next

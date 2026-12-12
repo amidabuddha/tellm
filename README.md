@@ -342,7 +342,9 @@ Each reply ends with a line such as
 - **This chat:** everything since the conversation started. It starts over with
   `/new`, `/model`, `/role` and `/mode message`.
 - **Tokens:** the conversation's size. At 150k tokens tellm summarizes it into
-  a fresh one.
+  a fresh one. After the model's own web search on OpenAI or Claude it reads
+  `≥ 6k`: that reply can't measure the conversation, so the figure is the
+  last measured size until the next reply.
 
 A `≥` means some replies had no known cost. With a
 [research model](#research-model), the line adds its share, as in

@@ -1980,7 +1980,7 @@ async fn handle_command(
                             .get(key)
                             .is_some_and(|model| model.price.is_some()),
                     }),
-                    room.context_tokens,
+                    room.context_size(),
                 );
                 (summary, shown)
             };
@@ -2347,10 +2347,13 @@ async fn run_model_turn(
                         )
                         .then(|| {
                             room.cost.record(&reply_cost);
-                            room.record_context(reply_cost.usage.as_ref());
+                            room.record_context(
+                                prepared.model_config.wire_format,
+                                reply_cost.usage.as_ref(),
+                            );
                             room.memory = prepared.memory.clone();
                             room.settings.shows_cost(false).then(|| {
-                                cost::cost_line(&reply_cost, &room.cost, room.context_tokens)
+                                cost::cost_line(&reply_cost, &room.cost, room.context_size())
                             })
                         }),
                     // No conversation grows, so the cost line has no chat size;
@@ -2633,11 +2636,11 @@ async fn summarize_into_new_chat(
         rooms.get_mut(chat_id).and_then(|room| {
             (room.generation() == prepared.generation).then(|| {
                 room.cost.record(&reply_cost);
-                room.record_context(reply_cost.usage.as_ref());
+                room.record_context(prepared.model_config.wire_format, reply_cost.usage.as_ref());
                 let cost_line = room
                     .settings
                     .shows_cost(false)
-                    .then(|| cost::cost_line(&reply_cost, &room.cost, room.context_tokens));
+                    .then(|| cost::cost_line(&reply_cost, &room.cost, room.context_size()));
                 room.continue_from_summary(summary.clone());
                 cost_line
             })

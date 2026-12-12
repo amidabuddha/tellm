@@ -8,7 +8,7 @@ use tellm_core::{ThinkingLevel, Usage};
 
 use tellm_config::{ConfigError, WireFormat};
 
-use crate::cost::ChatCost;
+use crate::cost::{ChatCost, ChatSize};
 use crate::summary;
 
 const ROOMS_FILE: &str = "rooms.toml";
@@ -98,6 +98,10 @@ pub struct RoomState {
     /// provider reported it. `None` when the provider reported no usage, in
     /// message mode, and before the first reply.
     pub context_tokens: Option<u64>,
+    /// Whether `context_tokens` is only a lower bound: a reply since the last
+    /// measurement couldn't measure the conversation (see
+    /// [`RoomState::record_context`]), which has grown since.
+    pub context_at_least: bool,
     /// Automatic summaries of the current conversation that failed. At
     /// [`summary::MAX_AUTOMATIC_SUMMARY_FAILURES`] the conversation is no
     /// longer summarized on its own, since each attempt sends all of it
@@ -143,6 +147,7 @@ impl RoomState {
             memory: None,
             summary: None,
             context_tokens: None,
+            context_at_least: false,
             failed_summaries: 0,
             history_turns: VecDeque::new(),
             generation: 0,
@@ -204,17 +209,38 @@ impl RoomState {
         self.memory = None;
         self.summary = None;
         self.context_tokens = None;
+        self.context_at_least = false;
         self.failed_summaries = 0;
     }
 
     /// Records the conversation's size after a committed reply, from the
     /// usage the provider reported for it. A message-mode request carries no
-    /// conversation, so it has no size to record.
-    pub fn record_context(&mut self, usage: Option<&Usage>) {
-        self.context_tokens = match self.settings.mode {
-            ChatMode::Chat => usage.map(Usage::context_size),
-            ChatMode::Message => None,
-        };
+    /// conversation, so it has no size to record. A reply that can't measure
+    /// the conversation (see [`reply_measures_conversation`]) keeps the last
+    /// measured size as a lower bound, until a later reply measures it again.
+    pub fn record_context(&mut self, wire_format: WireFormat, usage: Option<&Usage>) {
+        if self.settings.mode == ChatMode::Message {
+            self.context_tokens = None;
+            self.context_at_least = false;
+            return;
+        }
+        match usage {
+            Some(usage) if !reply_measures_conversation(wire_format, usage) => {
+                self.context_at_least = self.context_tokens.is_some();
+            }
+            usage => {
+                self.context_tokens = usage.map(Usage::context_size);
+                self.context_at_least = false;
+            }
+        }
+    }
+
+    /// The conversation's size for display, when known.
+    pub fn context_size(&self) -> Option<ChatSize> {
+        self.context_tokens.map(|tokens| ChatSize {
+            tokens,
+            at_least: self.context_at_least,
+        })
     }
 
     /// Whether the conversation has grown enough to be summarized into a new
@@ -384,6 +410,23 @@ impl RoomState {
             total.saturating_add(turn.approx_bytes)
         })
     }
+}
+
+/// Whether a reply's input plus output is the conversation's size. On the
+/// Responses and Anthropic wire formats the provider runs its own web search
+/// inside the request: after each search the model reads the conversation
+/// again, and the reply's usage bills every pass. Its input then counts the
+/// conversation several times over. A live run on 2026-12-12 showed it:
+/// GPT-6.3 Astra reported 54.1k after a reply with six searches and 8.8k for
+/// the next reply without any, and Claude Fable 5.2 115.4k then 77.8k,
+/// though a history never shrinks. Neither provider documents how such a
+/// reply's input is counted (checked 2026-12-12 against
+/// developers.openai.com and platform.claude.com). Gemini's grounding
+/// reports none of the retrieved results, and its sizes grew steadily in the
+/// same run. A research turn's main model never searches itself, so its
+/// size is measured as usual.
+fn reply_measures_conversation(wire_format: WireFormat, usage: &Usage) -> bool {
+    usage.web_searches == 0 || !matches!(wire_format, WireFormat::Responses | WireFormat::Anthropic)
 }
 
 /// How a wire format's crate rewrites a kept turn once what precedes it
@@ -869,22 +912,86 @@ mod tests {
             ..Usage::default()
         };
 
-        room.record_context(Some(&usage));
+        room.record_context(WireFormat::Anthropic, Some(&usage));
         assert_eq!(room.context_tokens, Some(127_500));
 
-        room.record_context(None);
+        room.record_context(WireFormat::Anthropic, None);
         assert_eq!(
             room.context_tokens, None,
             "unknown usage means unknown size"
         );
 
-        room.record_context(Some(&usage));
+        room.record_context(WireFormat::Anthropic, Some(&usage));
         room.reset_history();
         assert_eq!(room.context_tokens, None);
 
         room.settings.mode = ChatMode::Message;
-        room.record_context(Some(&usage));
+        room.record_context(WireFormat::Anthropic, Some(&usage));
         assert_eq!(room.context_tokens, None);
+    }
+
+    #[test]
+    fn a_reply_that_searched_natively_keeps_the_last_size_as_a_lower_bound() {
+        let plain = |tokens: u64| Usage {
+            input_tokens: tokens,
+            ..Usage::default()
+        };
+        let searched = |tokens: u64| Usage {
+            input_tokens: tokens,
+            web_searches: 6,
+            ..Usage::default()
+        };
+        let size = |tokens: u64, at_least: bool| Some(ChatSize { tokens, at_least });
+
+        for wire_format in [WireFormat::Responses, WireFormat::Anthropic] {
+            let mut room = RoomState::new(RoomSettings::default());
+            room.record_context(wire_format, Some(&searched(54_100)));
+            assert_eq!(room.context_size(), None, "nothing measured yet");
+
+            room.record_context(wire_format, Some(&plain(6_000)));
+            room.record_context(wire_format, Some(&searched(54_100)));
+            assert_eq!(room.context_size(), size(6_000, true), "{wire_format:?}");
+            room.record_context(wire_format, Some(&searched(90_000)));
+            assert_eq!(room.context_size(), size(6_000, true));
+
+            room.record_context(wire_format, Some(&plain(8_800)));
+            assert_eq!(room.context_size(), size(8_800, false), "measured again");
+
+            room.record_context(wire_format, Some(&searched(54_100)));
+            room.reset_history();
+            assert_eq!(room.context_size(), None);
+        }
+
+        // Gemini grounding bills no retrieved results, so its replies measure.
+        let mut room = RoomState::new(RoomSettings::default());
+        room.record_context(WireFormat::Gemini, Some(&searched(9_300)));
+        assert_eq!(room.context_size(), size(9_300, false));
+    }
+
+    #[test]
+    fn a_lower_bound_still_triggers_the_summary_once_it_reaches_the_budget() {
+        let mut room = RoomState::new(RoomSettings::default());
+        room.begin_turn(WireFormat::Anthropic);
+        room.append_turn(WireFormat::Anthropic, vec![serde_json::json!({"turn": 1})]);
+        let searched = Usage {
+            input_tokens: 400_000,
+            web_searches: 2,
+            ..Usage::default()
+        };
+        room.record_context(WireFormat::Anthropic, Some(&searched));
+        assert_eq!(
+            room.summary_due(),
+            None,
+            "an inflated search reply doesn't trigger it"
+        );
+
+        let at_budget = Usage {
+            input_tokens: summary::CONTEXT_SUMMARY_TOKENS,
+            ..Usage::default()
+        };
+        room.record_context(WireFormat::Anthropic, Some(&at_budget));
+        room.record_context(WireFormat::Anthropic, Some(&searched));
+        assert_eq!(room.summary_due(), Some(summary::Trigger::TokenBudget));
     }
 
     #[test]

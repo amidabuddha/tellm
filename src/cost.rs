@@ -247,8 +247,8 @@ fn nano_usd(usd: f64) -> u64 {
 }
 
 /// The line appended under a reply. `chat` already includes `reply`, and
-/// `context_tokens` is the chat's size as of this reply, when known.
-pub(crate) fn cost_line(reply: &ReplyCost, chat: &ChatCost, context_tokens: Option<u64>) -> String {
+/// `context` is the chat's size as of this reply, when known.
+pub(crate) fn cost_line(reply: &ReplyCost, chat: &ChatCost, context: Option<ChatSize>) -> String {
     let Some(usage) = reply.usage else {
         return "Cost unknown: the provider reported no usage".to_string();
     };
@@ -282,8 +282,8 @@ pub(crate) fn cost_line(reply: &ReplyCost, chat: &ChatCost, context_tokens: Opti
             line
         }
     };
-    if let Some(tokens) = context_tokens {
-        line.push_str(&format!(" · {}", chat_size(tokens)));
+    if let Some(size) = context {
+        line.push_str(&format!(" · {}", chat_size(size)));
     }
     line
 }
@@ -316,10 +316,29 @@ fn reply_notes(reply: &ReplyCost) -> Vec<String> {
 }
 
 /// The chat's size against the token budget it is summarized at.
-fn chat_size(tokens: u64) -> String {
+/// A chat's size in tokens, and whether it is only a lower bound because a
+/// reply since the last measurement couldn't measure it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChatSize {
+    pub(crate) tokens: u64,
+    pub(crate) at_least: bool,
+}
+
+impl ChatSize {
+    #[cfg(test)]
+    pub(crate) fn exact(tokens: u64) -> Self {
+        Self {
+            tokens,
+            at_least: false,
+        }
+    }
+}
+
+fn chat_size(size: ChatSize) -> String {
     format!(
-        "{} of {} tokens",
-        format_tokens(tokens),
+        "{}{} of {} tokens",
+        if size.at_least { "≥ " } else { "" },
+        format_tokens(size.tokens),
         format_tokens(CONTEXT_SUMMARY_TOKENS)
     )
 }
@@ -333,14 +352,13 @@ pub(crate) struct PricedModel<'a> {
 }
 
 /// The `/cost` reply. `model` is the room's model and `researcher` its
-/// research model, if it has one; `context_tokens` is the chat's size, when
-/// known.
+/// research model, if it has one; `context` is the chat's size, when known.
 pub(crate) fn summary(
     chat: &ChatCost,
     show_cost: bool,
     model: PricedModel<'_>,
     researcher: Option<PricedModel<'_>>,
-    context_tokens: Option<u64>,
+    context: Option<ChatSize>,
 ) -> String {
     let mut lines = Vec::new();
     if chat.replies == 0 {
@@ -421,10 +439,15 @@ pub(crate) fn summary(
             ));
         }
 
-        if let Some(tokens) = context_tokens {
+        if let Some(size) = context {
+            let measured = if size.at_least {
+                ", as measured before the model's own web search"
+            } else {
+                ""
+            };
             lines.push(format!(
-                "Chat size: {}; at {} tellm summarizes it into a new chat.",
-                chat_size(tokens),
+                "Chat size: {}{measured}; at {} tellm summarizes it into a new chat.",
+                chat_size(size),
                 format_tokens(CONTEXT_SUMMARY_TOKENS)
             ));
         }
@@ -569,8 +592,21 @@ mod tests {
             "Cost ≈ $0.160 (2 searches) · this chat ≈ $0.160"
         );
         assert_eq!(
-            cost_line(&first, &chat, Some(61_000)),
+            cost_line(&first, &chat, Some(ChatSize::exact(61_000))),
             "Cost ≈ $0.160 (2 searches) · this chat ≈ $0.160 · 61k of 150k tokens"
+        );
+        let lower_bound = ChatSize {
+            tokens: 6_000,
+            at_least: true,
+        };
+        assert_eq!(
+            cost_line(&first, &chat, Some(lower_bound)),
+            "Cost ≈ $0.160 (2 searches) · this chat ≈ $0.160 · ≥ 6k of 150k tokens"
+        );
+        assert!(
+            summary(&chat, true, gpt(false), None, Some(lower_bound)).contains(
+                "Chat size: ≥ 6k of 150k tokens, as measured before the model's own web search; at 150k"
+            )
         );
 
         let unpriced = ReplyCost::new(Some(usage(12_300, 0, 1_240, 0)), None);
@@ -580,7 +616,7 @@ mod tests {
             "Tokens 12.3k in · 1.2k out · no price set"
         );
         assert_eq!(
-            cost_line(&unpriced, &chat, Some(13_540)),
+            cost_line(&unpriced, &chat, Some(ChatSize::exact(13_540))),
             "Tokens 12.3k in · 1.2k out · no price set · 13.5k of 150k tokens"
         );
 
@@ -589,7 +625,7 @@ mod tests {
         let reported = ReplyCost::new(Some(billed), None);
         chat.record(&reported);
         assert_eq!(
-            cost_line(&reported, &chat, Some(151_200)),
+            cost_line(&reported, &chat, Some(ChatSize::exact(151_200))),
             "Cost $0.0042 (1 search) · this chat ≥ $0.164 · 151.2k of 150k tokens"
         );
 
@@ -627,7 +663,13 @@ mod tests {
         reply_usage.reasoning_tokens = 6_100;
         chat.record(&ReplyCost::new(Some(reply_usage), Some(&price())));
         chat.record(&ReplyCost::new(Some(usage(100, 0, 10, 0)), None));
-        let text = summary(&chat, false, gpt(false), None, Some(48_000));
+        let text = summary(
+            &chat,
+            false,
+            gpt(false),
+            None,
+            Some(ChatSize::exact(48_000)),
+        );
         assert!(
             text.contains(
                 "This chat: ≥ $0.487 over 2 replies (estimated from config.toml prices)."
@@ -708,7 +750,7 @@ mod tests {
         chat.record(&reply);
         // Research: 0.003 + 0.003.
         assert_eq!(
-            cost_line(&reply, &chat, Some(21_500)),
+            cost_line(&reply, &chat, Some(ChatSize::exact(21_500))),
             "Cost ≈ $0.040 (3 searches, research ≈ $0.0040) · this chat ≈ $0.040 · 21.5k of 150k tokens"
         );
         assert_eq!(chat.costed_replies, 1);
