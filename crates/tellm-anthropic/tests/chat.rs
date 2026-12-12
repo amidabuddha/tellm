@@ -133,8 +133,10 @@ async fn chat_maps_request_and_preserves_turn_items_verbatim() {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].method, "POST");
     assert_eq!(requests[0].path, "/v1/messages");
-    assert_eq!(requests[0].header("x-api-key"), Some("test-key"));
-    assert_eq!(requests[0].header("anthropic-version"), Some(API_VERSION));
+    assert_eq!(requests[0].header("authorization"), Some("Bearer test-key"));
+    assert_eq!(requests[0].header("x-api-key"), None);
+    assert_eq!(requests[0].header("anthropic-version"), Some("2026-10-21"));
+    assert_eq!(API_VERSION, "2026-10-21");
 
     let body = requests[0].json_body();
     assert_eq!(body["model"], "claude-opus-4-8");

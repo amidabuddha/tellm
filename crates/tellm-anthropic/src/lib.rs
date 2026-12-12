@@ -90,8 +90,13 @@ use tellm_core::{
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
-/// checked 2026-07-04 against platform.claude.com/docs/en/api/messages/create
-pub const API_VERSION: &str = "2023-06-01";
+/// The latest API version (checked 2026-12-12 against platform.claude.com,
+/// versioning and the 2026-10-21 migration guide). Over `2023-06-01` it
+/// rejects `temperature`, `top_p` and `top_k`, a `document` block directly
+/// in an assistant message, and a user text block with `citations`. tellm
+/// sends none of them: documents and plain text come only from the user's
+/// own message, and citations only ever sit on the assistant's text.
+pub const API_VERSION: &str = "2026-10-21";
 /// checked 2026-07-04 against platform.claude.com (web-search-tool docs)
 pub const WEB_SEARCH_TOOL_TYPE: &str = "web_search_20260318";
 pub const WEB_SEARCH_MAX_USES: u32 = 5;
@@ -432,7 +437,10 @@ impl Anthropic {
         let response = self
             .http
             .post(format!("{}/v1/messages", self.base_url))
-            .header("x-api-key", &self.api_key)
+            // The API takes the key in either header; the SDKs send it as a
+            // bearer token from 2026-10-21 on (checked 2026-12-12 against
+            // platform.claude.com, the 2026-10-21 migration guide).
+            .bearer_auth(&self.api_key)
             .header("anthropic-version", API_VERSION)
             .timeout(request_timeout_for(
                 self.request_timeout,

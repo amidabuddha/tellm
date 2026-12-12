@@ -222,6 +222,15 @@ Notes:
   search through server-side code execution (dynamic filtering), which tellm
   doesn't want for plain chat.
 - Anthropic `budget_tokens` is **dead** on current models (400) — never send it.
+- Anthropic requests send `anthropic-version: 2026-10-21`, the latest API
+  version, and the key as `Authorization: Bearer`, which the API accepts
+  like `x-api-key` and the SDKs send from that version on (checked
+  2026-12-12 against platform.claude.com, versioning and the 2026-10-21
+  migration guide). The version rejects `temperature`, `top_p` and `top_k`,
+  a `document` block directly in an assistant message, and a user text
+  block with `citations`. tellm sends none of these: documents and plain
+  text come only from the user's own message, and citations only sit on the
+  assistant's text, which is replayed as the assistant's.
 - Anthropic prompt caching (checked 2026-12-12 against platform.claude.com,
   prompt caching): a breakpoint caches the prompt up to itself only, so a
   marker on the system block alone left every turn re-billing the whole
