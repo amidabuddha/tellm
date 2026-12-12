@@ -368,7 +368,9 @@ pub mod research {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
-    #[error("http error: {0}")]
+    /// Shown with its causes (see [`http_error_text`]), so a timeout and a
+    /// dropped connection read differently in the log and the chat.
+    #[error("http error: {}", http_error_text(.0))]
     Http(#[from] reqwest::Error),
     #[error("api error {status}: {message}")]
     Api { status: u16, message: String },
@@ -381,6 +383,26 @@ pub enum ProviderError {
     Refusal(String),
     #[error("not supported by this provider: {0}")]
     Unsupported(String),
+}
+
+/// A transport error followed by its causes. reqwest's own message names
+/// only the stage, as in "error sending request for url (…)", which reads
+/// the same for the request timeout and for a connection the other end
+/// closed; the reason ("operation timed out", "connection closed before
+/// message completed") is in its source chain. A cause whose text the line
+/// already holds is skipped, since hyper and the OS can repeat one.
+pub fn http_error_text(error: &reqwest::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        if !cause_text.is_empty() && !text.contains(&cause_text) {
+            text.push_str(": ");
+            text.push_str(&cause_text);
+        }
+        source = cause.source();
+    }
+    text
 }
 
 /// Implemented by each wire-format crate (`tellm-anthropic`, `tellm-openai`,

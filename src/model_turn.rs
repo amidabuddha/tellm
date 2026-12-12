@@ -231,6 +231,10 @@ pub(crate) fn provider_error_reply(error: &TurnError) -> String {
         );
     } else if message.contains("output limit") {
         reply.push_str("\nTip: /reasoning low, or /summary if this chat is long");
+    } else if message.ends_with("operation timed out") {
+        // The transport error's cause (`tellm_core::http_error_text`): the
+        // reply took longer than the client waits for one.
+        reply.push_str("\nTip: a lower /reasoning level answers sooner");
     }
     reply
 }
@@ -680,6 +684,21 @@ mod tests {
         let reply = provider_error_reply(&error);
 
         assert!(reply.contains("max_output_tokens"), "{reply}");
+    }
+
+    #[test]
+    fn a_timed_out_request_suggests_less_reasoning_and_a_dropped_one_does_not() {
+        let timed_out = reply_to(
+            "http error: error sending request for url (https://api.openai.com/v1/responses): operation timed out",
+        );
+        assert!(
+            timed_out.contains("Tip: a lower /reasoning level"),
+            "{timed_out}"
+        );
+        let dropped = reply_to(
+            "http error: error sending request for url (https://api.openai.com/v1/responses): client error (SendRequest): connection closed before message completed",
+        );
+        assert!(!dropped.contains("Tip:"), "{dropped}");
     }
 
     #[test]

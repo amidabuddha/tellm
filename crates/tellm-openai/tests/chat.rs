@@ -652,7 +652,41 @@ async fn stalled_provider_request_times_out_instead_of_hanging() {
     .unwrap_err();
 
     assert!(matches!(error, ProviderError::Http(_)), "{error}");
+    assert!(
+        error.to_string().ends_with(": operation timed out"),
+        "the cause is part of the message: {error}"
+    );
     assert_eq!(mock.requests()[0].path, "/responses");
+}
+
+#[tokio::test]
+async fn a_connection_closed_without_a_reply_names_that_cause() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buffer = [0; 4096];
+        let _ = stream.read(&mut buffer);
+        // Closed with no response, as a proxy does when its upstream dies.
+    });
+    let mut req = request();
+    req.image_generation = false;
+
+    let error = Responses::new("test-key", Some(base_url))
+        .chat(&req)
+        .await
+        .unwrap_err();
+
+    let message = error.to_string();
+    assert!(
+        message.starts_with("http error: error sending request for url ("),
+        "{message}"
+    );
+    assert!(
+        message.contains("closed") && !message.contains("timed out"),
+        "a dropped connection is told apart from a timeout: {message}"
+    );
 }
 
 fn assert_missing(value: &Value, key: &str) {

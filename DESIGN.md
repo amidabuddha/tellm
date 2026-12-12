@@ -427,6 +427,11 @@ Notes:
   wire-format client share a process-wide `reqwest` connection pool. Telegram
   calls use bounded request/upload/download timeouts and long-poll timeout plus
   a grace window.
+- A transport error is reported with its cause from the error's source
+  chain, as in "error sending request for url (…): operation timed out", in
+  the log and in the chat's error reply. reqwest's own message reads the same
+  for a timeout and for a connection the other end closed. A timeout's reply
+  suggests a lower `/reasoning` level.
 
 ## Usage and cost
 
