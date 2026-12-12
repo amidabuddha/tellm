@@ -222,9 +222,21 @@ Notes:
   search through server-side code execution (dynamic filtering), which tellm
   doesn't want for plain chat.
 - Anthropic `budget_tokens` is **dead** on current models (400) — never send it.
-- Anthropic prompt caching: `cache_control: {type: ephemeral}` on the system
-  block; keep the system prompt byte-stable (no timestamps — see the
-  silent-invalidator list in Anthropic's caching docs).
+- Anthropic prompt caching (checked 2026-12-12 against platform.claude.com,
+  prompt caching): a breakpoint caches the prompt up to itself only, so a
+  marker on the system block alone left every turn re-billing the whole
+  history at the full input rate. Each request now sends three
+  `{type: ephemeral}` markers (5-minute TTL): on the system block, which
+  keeps tools and system cached when the history changes; the top-level
+  `cache_control` (automatic caching), which lands on the last cacheable
+  block and moves forward as the conversation grows; and the last block of
+  the last user message before the final one, where the previous request's
+  automatic breakpoint wrote its entry. The third is there because a hit is
+  looked for at most 20 positions back from a breakpoint, and a reply with
+  many search and citation blocks can push the new breakpoint past the last
+  write. Markers change no content; they exist only in the request body,
+  never in stored turns. Keep the system prompt byte-stable (no timestamps —
+  see the silent-invalidator list in Anthropic's caching docs).
 - Handle Anthropic `stop_reason: refusal` before reading content.
 - Handle Anthropic `stop_reason: pause_turn` inside the provider crate by
   continuing the request with the paused assistant message appended; return all
@@ -361,9 +373,8 @@ Notes:
   No `tool_choice` is sent: Claude Fable 5.2 and the other models with
   preserved thinking reject forced tool use with a 400, and a change would
   invalidate the cached messages. No `strict` either: tellm checks the brief
-  itself. tellm marks only the system block for caching; the docs say a
-  follow-up request carrying tool results caches the history before it,
-  thinking included, without a marker.
+  itself. Each follow-up request reads the history from the cache like any
+  other request (prompt caching above).
 - Chat-completions compat uses the broad OpenAI/Ollama dialect: `messages`,
   `stream: false`, `reasoning_effort`, and image input via `image_url` data
   URLs, while leaving output length to the endpoint's default rather than

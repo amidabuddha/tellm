@@ -6,8 +6,18 @@
 //!   `budget_tokens` is rejected on current models — never send it. `Off`
 //!   sends neither, unless the model's `off_effort` names an effort, which
 //!   then goes out without a `thinking` field.
-//! - Prompt caching: `cache_control: {"type": "ephemeral"}` on the system
-//!   block; keep the system prompt byte-stable (no timestamps).
+//! - Prompt caching (checked 2026-12-12 against platform.claude.com, prompt
+//!   caching): a breakpoint caches the prompt up to itself only, so three
+//!   `{"type": "ephemeral"}` markers go out. One sits on the system block,
+//!   which keeps the tools and system cached when the history changes. One
+//!   is the top-level `cache_control` (automatic caching), which lands on the
+//!   last cacheable block and so caches the whole conversation. One sits on
+//!   the last block of the last user message before the final one, where
+//!   the previous request's automatic breakpoint landed: a hit is looked
+//!   for at most 20 positions back from a breakpoint, and a reply with many
+//!   search and citation blocks can push the new one past that. Markers
+//!   change no content, and the stored turns never carry them. Keep the
+//!   system prompt byte-stable (no timestamps).
 //! - Web search: `{"type": "web_search_20260318", "name": "web_search",
 //!   "allowed_callers": ["direct"], "max_uses": N}`. The `["direct"]` pin is
 //!   REQUIRED for tellm: from `_20260209` onward the default routes search
@@ -64,9 +74,8 @@
 //!   `tool_choice` is sent: Claude Fable 5.2 and the other models with
 //!   preserved thinking reject forced tool use, and changing it would
 //!   invalidate cached messages. `strict` is left off: tellm checks the
-//!   brief on arrival anyway. The follow-up request that carries tool
-//!   results is cached with the history before it, thinking blocks
-//!   included, without a `cache_control` marker.
+//!   brief on arrival anyway. Each follow-up request reads the history from
+//!   the cache like any other request (see prompt caching above).
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -702,17 +711,48 @@ fn is_thinking_block(block: &Value) -> bool {
     )
 }
 
+/// The cache marker every breakpoint uses: the default 5-minute TTL.
+fn ephemeral() -> Value {
+    json!({ "type": "ephemeral" })
+}
+
+/// Puts a cache breakpoint where the previous request of the conversation
+/// ended: the last block of the last user message before the final message.
+/// That request's automatic breakpoint wrote a cache entry there, so this one
+/// is found even when the reply after it added more blocks than the lookback
+/// reaches. A first message has no earlier user message and gets none.
+fn mark_previous_request_end(messages: &mut [Value]) {
+    let Some((_, earlier)) = messages.split_last_mut() else {
+        return;
+    };
+    let last_block = earlier
+        .iter_mut()
+        .rev()
+        .find(|message| message.get("role").and_then(Value::as_str) == Some("user"))
+        .and_then(|message| message.get_mut("content"))
+        .and_then(Value::as_array_mut)
+        .and_then(|content| content.last_mut())
+        .and_then(Value::as_object_mut);
+    if let Some(block) = last_block {
+        block.insert("cache_control".to_string(), ephemeral());
+    }
+}
+
 fn request_body(
     request: &ChatRequest,
-    messages: Vec<Value>,
+    mut messages: Vec<Value>,
     off_effort: Option<&str>,
     max_effort: Option<&str>,
     max_tokens: u32,
 ) -> Value {
+    mark_previous_request_end(&mut messages);
     let mut body = json!({
         "model": request.model,
         "max_tokens": max_tokens,
         "messages": messages,
+        // Automatic caching: the breakpoint lands on the last cacheable block
+        // and moves forward as the conversation grows.
+        "cache_control": ephemeral(),
     });
 
     if let Some(system) = &request.system {
@@ -722,7 +762,7 @@ fn request_body(
             {
                 "type": "text",
                 "text": system,
-                "cache_control": { "type": "ephemeral" },
+                "cache_control": ephemeral(),
             }
         ]);
     }

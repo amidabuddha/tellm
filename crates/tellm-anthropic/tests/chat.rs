@@ -167,8 +167,25 @@ async fn chat_maps_request_and_preserves_turn_items_verbatim() {
         ])
     );
 
+    assert_eq!(
+        body["cache_control"],
+        json!({ "type": "ephemeral" }),
+        "automatic caching covers the whole conversation"
+    );
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 3);
+    assert_eq!(
+        messages[0],
+        json!({
+            "role": "user",
+            "content": [{
+                "type": "text",
+                "text": "Earlier question",
+                "cache_control": { "type": "ephemeral" }
+            }]
+        }),
+        "the previous request's end gets its own breakpoint"
+    );
     assert_eq!(
         messages[1]["content"][0]["content"][0]["encrypted_content"], "opaque-ciphertext",
         "history must be sent back verbatim"
@@ -265,6 +282,12 @@ async fn pause_turn_continues_with_paused_assistant_message() {
         json!({ "role": "assistant", "content": paused_assistant_content }),
         "pause_turn continuation must resend the paused assistant message"
     );
+    assert_eq!(
+        second_messages[2]["content"][2]["cache_control"],
+        json!({ "type": "ephemeral" }),
+        "the continuation marks where the paused request ended"
+    );
+    assert!(!response.turn_items[0].to_string().contains("cache_control"));
 }
 
 #[tokio::test]
@@ -916,4 +939,62 @@ async fn a_tool_call_without_an_id_is_an_error() {
         matches!(&error, ProviderError::Api { message, .. } if message.contains("without an id")),
         "{error:?}"
     );
+}
+
+#[tokio::test]
+async fn each_request_marks_where_the_previous_one_ended_and_stores_no_markers() {
+    let mock = MockAnthropic::start(vec![
+        MockResponse::json(
+            200,
+            json!({
+                "content": [tool_use("toolu_1", json!({ "brief": "EUR to BGN rate today" }))],
+                "stop_reason": "tool_use"
+            }),
+        ),
+        MockResponse::json(
+            200,
+            json!({
+                "content": [{ "type": "text", "text": "It's 1.95583." }],
+                "stop_reason": "end_turn"
+            }),
+        ),
+    ]);
+    let anthropic = client(&mock);
+
+    let first = anthropic.chat(&research_request()).await.unwrap();
+    let mut continuation = research_request();
+    continuation.history = first.turn_items.clone();
+    continuation.input = Vec::new();
+    continuation.research_results = vec![ResearchResult {
+        call_id: "toolu_1".to_string(),
+        output: "1.95583, fixed since 1999.".to_string(),
+    }];
+    let second = anthropic.chat(&continuation).await.unwrap();
+
+    let requests = mock.requests();
+    let (first_body, second_body) = (requests[0].json_body(), requests[1].json_body());
+    for body in [&first_body, &second_body] {
+        assert_eq!(body["cache_control"], json!({ "type": "ephemeral" }));
+    }
+    assert!(
+        first_body["messages"][0]["content"][0]
+            .get("cache_control")
+            .is_none(),
+        "a first message has no earlier request to mark"
+    );
+    assert_eq!(
+        second_body["messages"][0]["content"][0]["cache_control"],
+        json!({ "type": "ephemeral" }),
+        "the first request ended at the question"
+    );
+    assert!(
+        second_body["messages"][2]["content"][0]
+            .get("cache_control")
+            .is_none(),
+        "the final message is left to automatic caching"
+    );
+    for item in first.turn_items.iter().chain(&second.turn_items) {
+        assert!(!item.to_string().contains("cache_control"), "{item}");
+    }
+    assert_eq!(continuation.history, first.turn_items);
 }
