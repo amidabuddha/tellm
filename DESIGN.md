@@ -89,7 +89,9 @@ finished, and the runtime answers them and continues the turn.
 
 Provider conversations carry state that must be echoed back **verbatim** on
 later turns: Anthropic web-search results include `encrypted_content`
-(missing or modified ⇒ 400), and OpenAI Responses reasoning/function-call
+(missing or modified ⇒ 400), Anthropic thinking blocks must come back
+unmodified with the `tool_use` blocks they accompany, and OpenAI Responses
+reasoning/function-call
 items must be replayed in stateless usage (the Python reference already does
 this via `response_parser`). A fully unified history type would destroy that
 state, so:
@@ -123,7 +125,8 @@ state, so:
 - A research turn's calls and their answers are stored with the turn in the
   wire format's own shape and replayed verbatim. A request that doesn't
   offer the research function sends them through the wire-format crate,
-  which rewrites them as plain text (§ Research).
+  which rewrites them as plain text (§ Research); on Anthropic that rewrite
+  also removes every thinking block, since it changes what precedes them.
 
 Thinking-level translation (verified against live provider docs 2026-07-05;
 Gemini 3.6 Flash refreshed 2026-07-26;
@@ -339,9 +342,28 @@ Notes:
   replayed with them in order, which verbatim `turn_items` already do. A
   `function_call` without a `call_id` is a provider error, and so is a reply
   with `status: incomplete` that holds a call. No `tool_choice` is sent:
-  the model decides, and Meta accepts only `auto`. Anthropic, Gemini and
+  the model decides, and Meta accepts only `auto`. Gemini and
   chat-completions report the function as unsupported before any provider
   call.
+- The Anthropic research function (checked 2026-12-12 against
+  platform.claude.com: define tools, handle tool calls, thinking with tool
+  use, handling stop reasons, prompt caching) is a client tool `{"name",
+  "description", "input_schema"}`. A reply that calls it stops with
+  `stop_reason: "tool_use"` and holds one `tool_use` block (`id`, `name`,
+  `input`) per call, and each gets its own `tool_result`. The next
+  request appends that reply unchanged as an assistant message and follows
+  it with a user message whose `tool_result` blocks (`tool_use_id`,
+  `content`) come first, with the same `tools`. The reply's thinking blocks
+  must come back complete and unmodified, which verbatim `turn_items` do. A
+  reply that stops at `max_tokens` or the context window while holding a
+  `tool_use` block has an incomplete call and fails with the same tips as a
+  reply cut off before any text; a `tool_use` without an `id` is an error.
+  No `tool_choice` is sent: Claude Fable 5.2 and the other models with
+  preserved thinking reject forced tool use with a 400, and a change would
+  invalidate the cached messages. No `strict` either: tellm checks the brief
+  itself. tellm marks only the system block for caching; the docs say a
+  follow-up request carrying tool results caches the history before it,
+  thinking included, without a marker.
 - Chat-completions compat uses the broad OpenAI/Ollama dialect: `messages`,
   `stream: false`, `reasoning_effort`, and image input via `image_url` data
   URLs, while leaving output length to the endpoint's default rather than
@@ -615,15 +637,15 @@ calls a billing API and never fetches prices.
   facts it can't state reliably: current, local or specific information.
   tellm sends the brief to the research model, which searches with its own
   provider's search, and returns the condensed findings as the call's
-  answer. The room's model then writes the reply. A turn that needs no
+  answer. The room's model then writes the reply to the user. A turn that needs no
   search makes no call and never reaches the research model.
 - Why: provider search on OpenAI Responses or Anthropic bills each search
   and bills the pages it retrieves as input tokens, which then stay in the
   history and are sent again with every later turn. With a research model,
   the conversation holds only the brief and the findings, a few hundred
   tokens, and the bulk of the search stays on the research model's side.
-- The answering model never changes: the research model reports facts to
-  the room's model, never to the chat. This is one fixed function whose only
+- The answering model never changes: the findings are the function's
+  result, and only the room's model writes to the chat. This is one fixed function whose only
   effect is a web search by another configured model, not a tool system or
   model routing (see Non-goals).
 - The research request: a fixed system prompt (`RESEARCH_SYSTEM` in
@@ -640,20 +662,24 @@ calls a billing API and never fetches prices.
 - Findings are the research model's text, cut at 12,000 characters since
   they are replayed with the conversation. Where the research model's wire
   format reports cited sources (the `url_citation` annotations of OpenAI
-  Responses `output_text` and Gemini Interactions `model_output`, checked
-  2026-12-12 against developers.openai.com, web search guide, and Google's
-  Interactions API reference), up to eight are listed under them as
-  Markdown links. Findings written without a search are marked so.
+  Responses `output_text` and Gemini Interactions `model_output`, and the
+  `web_search_result_location` citations of Anthropic text blocks, checked
+  2026-12-12 against developers.openai.com, web search guide, Google's
+  Interactions API reference and platform.claude.com, web search tool), up
+  to eight are listed under them as Markdown links. Findings written
+  without a search are marked so.
 - Citations: OpenAI asks that an interface showing web results, or
   information from them, "show inline citations as prominent, clickable
-  links" (checked 2026-12-12, developers.openai.com web search guide). The
+  links" (checked 2026-12-12, developers.openai.com web search guide), and
+  Anthropic that API output shown to end users include citations to the
+  original source (checked 2026-12-12, platform.claude.com web search
+  tool). The
   function's description asks the room's model to cite the sources it uses
   inline as Markdown links. A reply that links none of the turn's sources
   gets a `Sources:` line with up to eight links; a source counts as linked
   when the reply holds its URL without the query, since models drop
   tracking parameters. Only the delivered copy carries the line, like the
-  cost line, so the stored turn keeps the model's own text. Research models
-  on the Anthropic wire format report no sources to tellm yet.
+  cost line, so the stored turn keeps the model's own text.
 - Each call starts fresh: the research model keeps no state, and calls of
   one reply run in parallel. The function's description tells the room's
   model to make each brief self-contained, to state in a follow-up what is
@@ -679,20 +705,25 @@ calls a billing API and never fetches prices.
   reset, revocation or shutdown in between); if not, it stops without
   researching, and the generation guard applies at commit as for any turn.
 - History: the calls and answers are stored in the room model's own shape
-  (Responses `function_call` and `function_call_output` items) and replayed
-  verbatim. A request that doesn't offer the function, because web search is
+  (Responses `function_call` and `function_call_output` items; Anthropic
+  `tool_use` blocks in assistant messages and `tool_result` blocks in user
+  messages) and replayed verbatim. A request that doesn't offer the function, because web search is
   off or the model's `researcher` was removed from the config, sends them
   through the wire-format crate instead, which rewrites each exchange as an
-  assistant message holding its brief and findings. The stored history keeps
+  assistant message holding its brief and findings. On Anthropic the
+  rewrite merges the assistant messages it leaves side by side, so roles
+  still alternate, and removes every thinking block, which the changed
+  messages would invalidate; the `/websearch` toggle has removed them from
+  the stored history already (Notes). The stored history keeps
   the calls, so turning web search back on replays them as they were, and
   the rewrite is the same on every request, so the prefix stays cacheable.
   The OpenAI docs don't say whether a call to an undeclared function may be
-  replayed, so tellm never sends one.
+  replayed, so tellm never sends one, on either wire format.
 - Privacy: the brief goes to the research model's provider. The role, memory
   facts, carried summary and history do not. tellm logs research counts,
   searches and durations, never briefs or findings.
-- Scope: a room model on the Responses wire format (OpenAI, xAI, Meta) may
-  name a researcher; the research model may be any model that can search the
+- Scope: a room model on the Responses (OpenAI, xAI, Meta) or Anthropic
+  wire format may name a researcher; the research model may be any model that can search the
   web (not chat-completions) and has no researcher of its own.
 - The research model's provider's terms govern how its results may be
   reused, including passing them to another provider's model. Which model
@@ -1184,7 +1215,8 @@ itself.
   credential-bearing endpoints use HTTPS; non-loopback keyless compat HTTP has
   the explicit per-model opt-in described above; URLs contain no embedded
   credentials; each chat is pinned to at most one model; and a `researcher`
-  belongs to a Responses model and names another configured model that can
+  belongs to a Responses or Anthropic model and names another configured
+  model that can
   search the web (not chat-completions) and has no researcher of its own.
   All problems are reported at once; the bot refuses invalid config.
 - Secrets (bot token, API keys): OS keychain via `keyring-core` plus direct
@@ -1266,8 +1298,8 @@ are written. Network fallback chains get a small mocked-Telegram harness.
 - No streaming. No conversation persistence (the curated memory in § Memory
   holds facts, not conversations, and a carried summary lives in memory
   only, like the conversation). No multi-messenger.
-- No OpenAI Assistants, no AI-managed model routing: a research model
-  reports to the room's model and never answers the chat.
+- No OpenAI Assistants, no AI-managed model routing: a research model's
+  findings are a function result, and it never answers the chat.
 - No PDF text extraction (native provider passthrough instead).
 
 ## Open questions

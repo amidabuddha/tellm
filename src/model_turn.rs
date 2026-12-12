@@ -671,6 +671,18 @@ mod tests {
     }
 
     #[test]
+    fn a_research_call_cut_off_by_the_output_limit_gets_the_same_tip() {
+        let error = TurnError::from(tellm_core::ProviderError::Api {
+            status: 200,
+            message: tellm_anthropic::RESEARCH_CALL_OVER_OUTPUT_LIMIT.to_string(),
+        });
+
+        let reply = provider_error_reply(&error);
+
+        assert!(reply.contains("max_output_tokens"), "{reply}");
+    }
+
+    #[test]
     fn unsupported_image_types_suggest_sending_a_photo() {
         let error = TurnError::from(tellm_core::ProviderError::Unsupported(
             "Anthropic Messages does not support image media type image/heic".to_string(),
@@ -904,34 +916,34 @@ mod tests {
         assert!(!neither.web_search && !neither.research);
 
         // A shared group's standalone request follows the same rule.
-        let neon = ResearchModel {
-            key: "neon".to_string(),
-            config: self::model(WireFormat::Gemini),
+        let sol = ResearchModel {
+            key: "sol".to_string(),
+            config: self::model(WireFormat::Responses),
         };
-        let standalone = prepare_standalone_request(&on, model.clone(), Some(neon), text("rate?"));
+        let standalone = prepare_standalone_request(&on, model.clone(), Some(sol), text("rate?"));
         assert!(standalone.request.research && !standalone.request.web_search);
-        assert_eq!(standalone.researcher.unwrap().key, "neon");
+        assert_eq!(standalone.researcher.unwrap().key, "sol");
     }
 
     #[test]
     fn the_research_model_is_resolved_from_the_room_models_config() {
         let mut astra = model(WireFormat::Responses);
-        astra.researcher = Some("neon".to_string());
-        let mut neon = model(WireFormat::Gemini);
-        neon.model_name = "gemini-4-neon".to_string();
+        astra.researcher = Some("sol".to_string());
+        let mut sol = model(WireFormat::Responses);
+        sol.model_name = "gpt-6.2-sol".to_string();
         let config = Config {
             default_model: "astra".to_string(),
             models: BTreeMap::from([
                 ("astra".to_string(), astra.clone()),
-                ("neon".to_string(), neon),
+                ("sol".to_string(), sol),
             ]),
             telegram: tellm_config::TelegramConfig::default(),
         };
         let resolved = research_model_for(&config, &astra).unwrap().unwrap();
-        assert_eq!(resolved.key, "neon");
-        assert_eq!(resolved.config.model_name, "gemini-4-neon");
+        assert_eq!(resolved.key, "sol");
+        assert_eq!(resolved.config.model_name, "gpt-6.2-sol");
         assert!(
-            research_model_for(&config, &config.models["neon"])
+            research_model_for(&config, &config.models["sol"])
                 .unwrap()
                 .is_none()
         );

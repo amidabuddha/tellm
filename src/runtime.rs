@@ -6837,10 +6837,10 @@ mod tests {
 
     type SentRequests = Arc<StdMutex<Vec<(String, ChatRequest)>>>;
 
-    /// Handles whose default model "astra" (Responses) has "neon" (Gemini)
-    /// as its research model, with web search on in chat 42. Requests go
-    /// to a scripted dispatcher: astra answers from `main_replies` in order,
-    /// neon with findings for its brief.
+    /// Handles whose default model "astra" has "sol" as its research model,
+    /// with web search on in chat 42. Requests go to a scripted dispatcher:
+    /// astra answers from `main_replies` in order, sol with findings for
+    /// its brief.
     async fn research_handles(
         telegram: &MockHttpServer,
         main_replies: Vec<ChatResponse>,
@@ -6849,7 +6849,7 @@ mod tests {
         let mut handles = mock_handles(telegram, &provider);
         let mut astra = test_model(WireFormat::Responses);
         astra.model_name = "gpt-6.2-astra".to_string();
-        astra.researcher = Some("neon".to_string());
+        astra.researcher = Some("sol".to_string());
         astra.price = Some(tellm_config::ModelPrice {
             input: 8.0,
             cached_input: Some(0.4),
@@ -6857,21 +6857,21 @@ mod tests {
             output: 40.0,
             web_search: Some(10.0),
         });
-        let mut neon = test_model(WireFormat::Gemini);
-        neon.model_name = "gemini-4-neon".to_string();
-        neon.thinking = tellm_core::ThinkingLevel::Medium;
-        neon.price = Some(tellm_config::ModelPrice {
-            input: 3.0,
-            cached_input: Some(0.15),
-            cache_write: None,
-            output: 15.0,
-            web_search: Some(14.0),
+        let mut sol = test_model(WireFormat::Responses);
+        sol.model_name = "gpt-6.2-sol".to_string();
+        sol.thinking = tellm_core::ThinkingLevel::Medium;
+        sol.price = Some(tellm_config::ModelPrice {
+            input: 2.0,
+            cached_input: Some(0.10),
+            cache_write: Some(2.5),
+            output: 10.0,
+            web_search: Some(10.0),
         });
         {
             let mut config = handles.config.lock().await;
             config.default_model = "astra".to_string();
             config.models =
-                BTreeMap::from([("astra".to_string(), astra), ("neon".to_string(), neon)]);
+                BTreeMap::from([("astra".to_string(), astra), ("sol".to_string(), sol)]);
         }
         handles
             .rooms
@@ -6889,7 +6889,7 @@ mod tests {
                 .push((model.model_name.clone(), request.clone()));
             let replies = Arc::clone(&replies);
             Box::pin(async move {
-                if model.wire_format == WireFormat::Gemini {
+                if model.model_name == "gpt-6.2-sol" {
                     return Ok(ChatResponse {
                         text: "The rate is fixed at 1.95583.".to_string(),
                         usage: Some(tellm_core::Usage {
@@ -6971,7 +6971,7 @@ mod tests {
         let models: Vec<&str> = sent.iter().map(|(model, _)| model.as_str()).collect();
         assert_eq!(
             models,
-            vec!["gpt-6.2-astra", "gemini-4-neon", "gpt-6.2-astra"]
+            vec!["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-astra"]
         );
         assert!(sent[0].1.research && !sent[0].1.web_search);
         // The research model gets the brief, not the room's role or history.
@@ -6998,13 +6998,13 @@ mod tests {
         assert_eq!(room.cost.research_searches, 2);
         drop(rooms);
 
-        // Astra: 3,000 in and 150 out = $0.030. Neon: 500 in, 200 out and two
-        // searches = $0.0325.
+        // Astra: 3,000 in and 150 out = $0.030. Sol: 500 in, 200 out and two
+        // searches = $0.023.
         assert_eq!(
             sent_texts(&telegram),
             vec![
-                "It's 1.95583.\n\nCost ≈ $0.062 (2 searches, research ≈ $0.033) · \
-                 this chat ≈ $0.062 · 2k of 150k tokens"
+                "It's 1.95583.\n\nCost ≈ $0.053 (2 searches, research ≈ $0.023) · \
+                 this chat ≈ $0.053 · 2k of 150k tokens"
                     .to_string()
             ]
         );
@@ -7066,9 +7066,9 @@ mod tests {
         assert_eq!(
             sent_texts(&telegram),
             vec![
-                "Web search: on (research by neon).".to_string(),
+                "Web search: on (research by sol).".to_string(),
                 "Web search set to off.".to_string(),
-                "Web search set to on (research by neon).".to_string(),
+                "Web search set to on (research by sol).".to_string(),
             ]
         );
     }

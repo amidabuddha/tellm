@@ -267,16 +267,16 @@ Model fields:
 - **`max_output_tokens`** (`anthropic` only): the reply limit, thinking
   included. The default is 16000. A higher limit means a longer wait, since
   tellm doesn't stream.
-- **`researcher`** (`responses` only): the key of another model that does
-  this model's web searches. See [Research model](#research-model).
+- **`researcher`** (`responses` and `anthropic`): the key of another model
+  that does the web searches. See [Research model](#research-model).
 - **`[models.KEY.price]`:** see [Reply costs](#reply-costs).
 
 ### Research model
 
 OpenAI and Anthropic bill the pages a web search reads as input tokens, and
 those pages stay in the conversation, billed again with every later message.
-A `responses` model can hand its searches to another model instead, such as
-OpenAI's smaller GPT-6.2 Sol:
+A `responses` or `anthropic` model can leave the searching to another model
+instead, such as OpenAI's smaller GPT-6.2 Sol:
 
 ```toml
 [models.openai]
@@ -296,21 +296,23 @@ output = 10.0
 web_search = 10.0
 ```
 
-Sol pays for the pages it reads at its own lower rate, once, and Astra's
-conversation keeps only the findings.
+Sol reads the pages once, at its lower rate, and the conversation keeps only
+its findings. Claude works the same way: add `researcher = "sol"` to
+`[models.anthropic]`.
 
 With `/websearch on`, the model gets a `research` function in place of its
 own search and calls it only when it needs facts it can't state reliably.
-The research model searches and returns condensed findings, and the model
-writes the answer. A message that needs no search never reaches the research
-model.
+The research model searches the web for the model's brief and returns
+condensed findings with their sources, and the model writes your answer from
+them. A message that needs no search never reaches the research model.
 - The research model sees only the model's brief: not your role, memory or
   the conversation.
 - It allows up to three research calls per message, and `/websearch status` says
   `on (research by sol)`.
 - The reply links the sources it uses. If it links none, tellm adds a
   Sources line with them. OpenAI requires clickable citations wherever
-  information from its web results is shown.
+  information from its web results is shown, and Anthropic requires
+  citations to the original sources.
 - Give the research model a price table so the cost line includes its share.
 - Its provider's terms govern how its results may be used.
 

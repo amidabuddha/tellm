@@ -49,11 +49,31 @@
 //!   `server_tool_use.web_search_requests` counts billed searches (checked
 //!   2026-11-18 against platform.claude.com, prompt caching and pricing).
 //!   A reply that took `pause_turn` continuations sums every request.
+//! - Research (checked 2026-12-12 against platform.claude.com, define tools,
+//!   handle tool calls, thinking with tool use, handling stop reasons and
+//!   prompt caching): the built-in function is a client tool `{"name",
+//!   "description", "input_schema"}`. A reply that calls it stops with
+//!   `stop_reason: "tool_use"` and holds one `tool_use` block (`id`, `name`,
+//!   `input`) per call, and each gets its own `tool_result`. The next request
+//!   keeps the same `tools`, appends the reply unchanged as an assistant
+//!   message, and follows it with a user message whose `tool_result` blocks
+//!   (`tool_use_id`, `content`) come first, one per call. Thinking blocks of
+//!   that reply must be passed back complete and unmodified, which the
+//!   verbatim `turn_items` do. A reply cut off at `max_tokens` with a
+//!   `tool_use` block holds an incomplete call, so it is an error. No
+//!   `tool_choice` is sent: Claude Fable 5.2 and the other models with
+//!   preserved thinking reject forced tool use, and changing it would
+//!   invalidate cached messages. `strict` is left off: tellm checks the
+//!   brief on arrival anyway. The follow-up request that carries tool
+//!   results is cached with the history before it, thinking blocks
+//!   included, without a `cache_control` marker.
 
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+pub use tellm_core::research::CitedSource;
+use tellm_core::research::{self, ResearchCall, ResearchResult};
 use tellm_core::{
     ChatRequest, ChatResponse, ContentPart, GeneratedImage, Provider, ProviderError, ProviderReply,
     ThinkingLevel, Usage, check_image_types, read_provider_response, trim_trailing_slash,
@@ -95,6 +115,15 @@ pub const CONTEXT_FULL_NOTE: &str = "\n\n(Reply cut off: this chat filled the mo
 /// Error message for a reply that filled the context window before any text.
 pub const CONTEXT_FULL_BEFORE_TEXT: &str =
     "the reply filled the model's context window before any answer text";
+/// Error message for a reply that reached `max_tokens` while writing a
+/// research call. Like [`OUTPUT_LIMIT_BEFORE_TEXT`], it names `max_tokens`
+/// so the runtime's tip points at `max_output_tokens`.
+pub const RESEARCH_CALL_OVER_OUTPUT_LIMIT: &str =
+    "the reply reached the max_tokens output limit while calling research";
+/// Error message for a reply that filled the context window while writing a
+/// research call.
+pub const RESEARCH_CALL_OVER_CONTEXT_WINDOW: &str =
+    "the reply filled the model's context window while calling research";
 pub const PROVIDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const PROVIDER_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 /// Idle time before TCP keep-alive probes start. A non-streamed reply sends
@@ -207,16 +236,16 @@ impl Provider for Anthropic {
                 "Anthropic Messages does not support image generation".to_string(),
             ));
         }
-        if request.research || !request.research_results.is_empty() {
-            return Err(ProviderError::Unsupported(
-                "Anthropic Messages does not support tellm's research function yet".to_string(),
-            ));
-        }
         check_image_types(&request.input, "Anthropic Messages", is_supported_image)?;
 
+        // A continuation answers the research calls of the reply before it:
+        // its user message starts with one `tool_result` per call.
+        let mut user_content: Vec<Value> =
+            request.research_results.iter().map(tool_result).collect();
+        user_content.extend(content_parts_to_anthropic(&request.input));
         let user_message = json!({
             "role": "user",
-            "content": content_parts_to_anthropic(&request.input),
+            "content": user_content,
         });
 
         let mut messages = request.history.clone();
@@ -260,6 +289,31 @@ impl Provider for Anthropic {
                 }));
             }
 
+            // A call cut off at `max_tokens` or the context window has
+            // incomplete input (the docs say to retry with a higher
+            // `max_tokens`), and a call stored without its answer would make
+            // every later request fail. The errors match the ones for a reply
+            // cut off before any text, so the runtime gives the same tips.
+            let calls = research_calls(&content)?;
+            if !calls.is_empty() && stop_reason != "tool_use" {
+                return Err(match stop_reason {
+                    "max_tokens" => ProviderError::Api {
+                        status: 200,
+                        message: RESEARCH_CALL_OVER_OUTPUT_LIMIT.to_string(),
+                    },
+                    "model_context_window_exceeded" => ProviderError::ContextWindowExceeded {
+                        status: 200,
+                        message: RESEARCH_CALL_OVER_CONTEXT_WINDOW.to_string(),
+                    },
+                    _ => ProviderError::Api {
+                        status: 200,
+                        message: format!(
+                            "the reply called research but stopped with \"{stop_reason}\""
+                        ),
+                    },
+                });
+            }
+
             let assistant_message = json!({
                 "role": "assistant",
                 "content": content,
@@ -292,6 +346,20 @@ impl Provider for Anthropic {
                 return Err(ProviderError::ContextWindowExceeded {
                     status: 200,
                     message: CONTEXT_FULL_BEFORE_TEXT.to_string(),
+                });
+            }
+
+            if !calls.is_empty() {
+                assistant_messages.push(assistant_message);
+                let mut turn_items = Vec::with_capacity(1 + assistant_messages.len());
+                turn_items.push(user_message);
+                turn_items.extend(assistant_messages);
+                return Ok(ChatResponse {
+                    text: text_parts.join(""),
+                    images: Vec::new(),
+                    turn_items,
+                    usage,
+                    research_calls: calls,
                 });
             }
 
@@ -444,6 +512,189 @@ pub fn without_thinking_blocks(turn_items: Vec<Value>) -> Vec<Value> {
     kept
 }
 
+/// Rewrites the research exchanges of a history as plain text, for a request
+/// whose tool list doesn't declare the function (web search turned off, or
+/// the model's research model removed from the config). Each `tool_use`
+/// block becomes a text block holding its brief and the findings its
+/// `tool_result` gave; the `tool_result` blocks are dropped, a user message
+/// left empty goes, and assistant messages that end up next to each other
+/// are merged, so the roles still alternate. Rewriting a message changes
+/// what precedes every later thinking block, so a history that held an
+/// exchange loses all of them, as after any change before them (see
+/// [`without_thinking_blocks`]). A history without an exchange is returned
+/// unchanged.
+pub fn research_as_text(turn_items: Vec<Value>) -> Vec<Value> {
+    let is_tool_block =
+        |block: &Value, kind: &str| block.get("type").and_then(Value::as_str) == Some(kind);
+    let has_exchange = turn_items.iter().any(|item| {
+        item.get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|content| content.iter().any(|block| is_tool_block(block, "tool_use")))
+    });
+    if !has_exchange {
+        return turn_items;
+    }
+
+    let mut findings: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for block in turn_items
+        .iter()
+        .filter_map(|item| item.get("content").and_then(Value::as_array))
+        .flatten()
+        .filter(|block| is_tool_block(block, "tool_result"))
+    {
+        let Some(id) = block.get("tool_use_id").and_then(Value::as_str) else {
+            continue;
+        };
+        findings.insert(id.to_string(), tool_result_text(block));
+    }
+
+    let mut rewritten: Vec<Value> = Vec::with_capacity(turn_items.len());
+    for mut item in without_thinking_blocks(turn_items) {
+        let role = item.get("role").and_then(Value::as_str).map(str::to_string);
+        if let Some(content) = item.get_mut("content").and_then(Value::as_array_mut) {
+            let blocks = std::mem::take(content);
+            *content = blocks
+                .into_iter()
+                .filter(|block| !is_tool_block(block, "tool_result"))
+                .map(|block| {
+                    if !is_tool_block(&block, "tool_use") {
+                        return block;
+                    }
+                    let id = block.get("id").and_then(Value::as_str).unwrap_or_default();
+                    let input = block.get("input").cloned().unwrap_or(Value::Null);
+                    let brief =
+                        research::brief_from_arguments(&input).unwrap_or_else(|| input.to_string());
+                    let found = findings.get(id).map(String::as_str).unwrap_or_default();
+                    json!({ "type": "text", "text": research::exchange_as_text(&brief, found) })
+                })
+                .collect();
+            if content.is_empty() {
+                continue;
+            }
+        }
+        match rewritten.last_mut() {
+            Some(previous)
+                if role.as_deref() == Some("assistant")
+                    && previous.get("role").and_then(Value::as_str) == Some("assistant") =>
+            {
+                let more = item
+                    .get_mut("content")
+                    .and_then(Value::as_array_mut)
+                    .map(std::mem::take)
+                    .unwrap_or_default();
+                if let Some(content) = previous.get_mut("content").and_then(Value::as_array_mut) {
+                    content.extend(more);
+                }
+            }
+            _ => rewritten.push(item),
+        }
+    }
+    rewritten
+}
+
+/// The sources a web-searching reply cites, from the `citations` of its
+/// assistant text blocks (type `web_search_result_location`, with `url` and
+/// `title`; checked 2026-12-12 against platform.claude.com, web search
+/// tool), in order of first citation and without repeats. Takes a reply's
+/// `turn_items`.
+pub fn cited_sources(turn_items: &[Value]) -> Vec<CitedSource> {
+    let mut sources: Vec<CitedSource> = Vec::new();
+    let citations = turn_items
+        .iter()
+        .filter(|item| item.get("role").and_then(Value::as_str) == Some("assistant"))
+        .filter_map(|item| item.get("content").and_then(Value::as_array))
+        .flatten()
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+        .filter_map(|block| block.get("citations").and_then(Value::as_array))
+        .flatten()
+        .filter(|citation| {
+            citation.get("type").and_then(Value::as_str) == Some("web_search_result_location")
+        });
+    for citation in citations {
+        let Some(url) = citation
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|url| !url.is_empty())
+        else {
+            continue;
+        };
+        if sources.iter().any(|source| source.url == url) {
+            continue;
+        }
+        sources.push(CitedSource {
+            title: citation
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            url: url.to_string(),
+        });
+    }
+    sources
+}
+
+/// A `tool_result` block's content as text: a string as it is, or the text
+/// of its text blocks.
+fn tool_result_text(block: &Value) -> String {
+    match block.get("content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn tool_result(result: &ResearchResult) -> Value {
+    json!({
+        "type": "tool_result",
+        "tool_use_id": result.call_id,
+        "content": result.output,
+    })
+}
+
+/// Every `tool_use` block of a reply, in order. tellm declares only the
+/// research function, but a call of another name, or one without a usable
+/// brief, is still returned (without a brief) so that it gets an answer. A
+/// call without an `id` can't be answered and fails the reply.
+fn research_calls(content: &[Value]) -> Result<Vec<ResearchCall>, ProviderError> {
+    content
+        .iter()
+        .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
+        .map(|block| {
+            let call_id = block
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| ProviderError::Api {
+                    status: 200,
+                    message: "the reply has a tool call without an id".to_string(),
+                })?;
+            let brief = (block.get("name").and_then(Value::as_str) == Some(research::TOOL_NAME))
+                .then(|| block.get("input"))
+                .flatten()
+                .and_then(research::brief_from_arguments);
+            Ok(ResearchCall {
+                call_id: call_id.to_string(),
+                brief,
+            })
+        })
+        .collect()
+}
+
+/// The built-in research function as an Anthropic client tool. Built from
+/// fixed constants, so it is byte-identical on every request and the tool
+/// list, which comes first in the cached prefix, never changes.
+fn research_tool() -> Value {
+    json!({
+        "name": research::TOOL_NAME,
+        "description": research::TOOL_DESCRIPTION,
+        "input_schema": research::parameters_schema(),
+    })
+}
+
 fn is_thinking_block(block: &Value) -> bool {
     matches!(
         block.get("type").and_then(Value::as_str),
@@ -476,17 +727,22 @@ fn request_body(
         ]);
     }
 
+    let mut tools = Vec::new();
     if request.web_search {
         // Checked 2026-07-04 against web-search-tool docs. `allowed_callers:
         // ["direct"]` prevents dynamic filtering through code execution.
-        body["tools"] = json!([
-            {
-                "type": WEB_SEARCH_TOOL_TYPE,
-                "name": "web_search",
-                "allowed_callers": ["direct"],
-                "max_uses": WEB_SEARCH_MAX_USES,
-            }
-        ]);
+        tools.push(json!({
+            "type": WEB_SEARCH_TOOL_TYPE,
+            "name": "web_search",
+            "allowed_callers": ["direct"],
+            "max_uses": WEB_SEARCH_MAX_USES,
+        }));
+    }
+    if request.research {
+        tools.push(research_tool());
+    }
+    if !tools.is_empty() {
+        body["tools"] = Value::Array(tools);
     }
 
     if let Some(effort) = anthropic_effort(request.thinking, off_effort, max_effort) {

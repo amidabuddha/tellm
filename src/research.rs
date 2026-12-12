@@ -224,7 +224,8 @@ fn without_research_calls(
 ) -> Vec<serde_json::Value> {
     match wire_format {
         WireFormat::Responses => tellm_openai::research_as_text(history),
-        WireFormat::Anthropic | WireFormat::Compat | WireFormat::Gemini => history,
+        WireFormat::Anthropic => tellm_anthropic::research_as_text(history),
+        WireFormat::Compat | WireFormat::Gemini => history,
     }
 }
 
@@ -378,12 +379,14 @@ pub(crate) fn research_request(config: &ModelConfig, brief: &str, today: &str) -
 }
 
 /// The sources a research model's reply cites, where its wire format reports
-/// them: `url_citation` annotations on Responses and Gemini.
+/// them: `url_citation` annotations on Responses and Gemini,
+/// `web_search_result_location` citations on Anthropic.
 fn cited_sources(response: &ChatResponse, wire_format: Option<WireFormat>) -> Vec<CitedSource> {
     match wire_format {
         Some(WireFormat::Responses) => tellm_openai::cited_sources(&response.turn_items),
         Some(WireFormat::Gemini) => tellm_gemini::cited_sources(&response.turn_items),
-        Some(WireFormat::Anthropic | WireFormat::Compat) | None => Vec::new(),
+        Some(WireFormat::Anthropic) => tellm_anthropic::cited_sources(&response.turn_items),
+        Some(WireFormat::Compat) | None => Vec::new(),
     }
 }
 
@@ -497,14 +500,14 @@ mod tests {
 
     fn astra() -> ModelConfig {
         let mut astra = model("gpt-6.2-astra", WireFormat::Responses, ThinkingLevel::High);
-        astra.researcher = Some("neon".to_string());
+        astra.researcher = Some("sol".to_string());
         astra
     }
 
-    fn neon() -> ResearchModel {
+    fn sol() -> ResearchModel {
         ResearchModel {
-            key: "neon".to_string(),
-            config: model("gemini-4-neon", WireFormat::Gemini, ThinkingLevel::Medium),
+            key: "sol".to_string(),
+            config: model("gpt-6.2-sol", WireFormat::Responses, ThinkingLevel::Medium),
         }
     }
 
@@ -582,7 +585,7 @@ mod tests {
                 .push((config.model_name.clone(), request.clone()));
             let replies = replies.clone();
             Box::pin(async move {
-                if config.wire_format == WireFormat::Gemini {
+                if config.model_name == "gpt-6.2-sol" {
                     let ContentPart::Text { text } = &request.input[0] else {
                         unreachable!()
                     };
@@ -636,7 +639,7 @@ mod tests {
         let mut on = off;
         on.research = true;
         let (sent, dispatch) = scripted(vec![answer(0, "Yes.")]);
-        complete_turn(&astra(), on, Some(&neon()), Limits::MESSAGE, dispatch, yes)
+        complete_turn(&astra(), on, Some(&sol()), Limits::MESSAGE, dispatch, yes)
             .await
             .unwrap();
         assert_eq!(sent.lock().unwrap()[0].1.history[1], call);
@@ -648,7 +651,7 @@ mod tests {
         let done = complete_turn(
             &astra(),
             request(),
-            Some(&neon()),
+            Some(&sol()),
             Limits::MESSAGE,
             dispatch,
             yes,
@@ -670,7 +673,7 @@ mod tests {
         let done = complete_turn(
             &astra(),
             request(),
-            Some(&neon()),
+            Some(&sol()),
             Limits::MESSAGE,
             dispatch,
             yes,
@@ -684,7 +687,7 @@ mod tests {
         // The research model gets its own prompt, the date and the brief:
         // nothing of the room's role, history or settings.
         let (name, research) = &sent[1];
-        assert_eq!(name, "gemini-4-neon");
+        assert_eq!(name, "gpt-6.2-sol");
         assert_eq!(research.system.as_deref(), Some(RESEARCH_SYSTEM));
         assert!(research.history.is_empty());
         let ContentPart::Text { text } = &research.input[0] else {
@@ -753,7 +756,7 @@ mod tests {
                 let barrier = barrier.clone();
                 let replies = replies.clone();
                 async move {
-                    if config.wire_format == WireFormat::Gemini {
+                    if config.model_name == "gpt-6.2-sol" {
                         // Both calls must be in flight for either to pass.
                         barrier.wait().await;
                         return Ok(ChatResponse {
@@ -771,7 +774,7 @@ mod tests {
             complete_turn(
                 &astra(),
                 request(),
-                Some(&neon()),
+                Some(&sol()),
                 Limits::MESSAGE,
                 dispatch,
                 yes,
@@ -793,7 +796,7 @@ mod tests {
         let done = complete_turn(
             &astra(),
             request(),
-            Some(&neon()),
+            Some(&sol()),
             Limits::MESSAGE,
             dispatch,
             yes,
@@ -804,7 +807,7 @@ mod tests {
         let sent = sent.lock().unwrap();
         let research_requests = sent
             .iter()
-            .filter(|(name, _)| name == "gemini-4-neon")
+            .filter(|(name, _)| name == "gpt-6.2-sol")
             .count();
         assert_eq!(research_requests, MAX_CALLS_PER_MESSAGE);
         let outputs: Vec<&str> = sent[sent.len() - 1]
@@ -835,7 +838,7 @@ mod tests {
         let error = complete_turn(
             &astra(),
             request(),
-            Some(&neon()),
+            Some(&sol()),
             Limits::MESSAGE,
             dispatch,
             yes,
@@ -856,7 +859,7 @@ mod tests {
         let dispatch = move |config: ModelConfig, _request: ChatRequest| {
             let replies = replies.clone();
             async move {
-                if config.wire_format == WireFormat::Gemini {
+                if config.model_name == "gpt-6.2-sol" {
                     return Err(TurnError::from("api error 402: out of credit".to_string()));
                 }
                 Ok(replies.lock().unwrap().next().unwrap())
@@ -865,7 +868,7 @@ mod tests {
         let done = complete_turn(
             &astra(),
             request(),
-            Some(&neon()),
+            Some(&sol()),
             Limits::MESSAGE,
             dispatch,
             yes,
@@ -910,7 +913,7 @@ mod tests {
         let done = complete_turn(
             &astra(),
             request(),
-            Some(&neon()),
+            Some(&sol()),
             Limits::MESSAGE,
             dispatch,
             || async { false },
@@ -930,7 +933,7 @@ mod tests {
         let done = complete_turn(
             &astra(),
             request(),
-            Some(&neon()),
+            Some(&sol()),
             Limits::MESSAGE,
             dispatch,
             yes,
@@ -983,7 +986,7 @@ mod tests {
             cited_sources(&responses, Some(WireFormat::Responses)),
             sources[..1]
         );
-        assert!(cited_sources(&responses, Some(WireFormat::Anthropic)).is_empty());
+        assert!(cited_sources(&responses, Some(WireFormat::Compat)).is_empty());
 
         let unsearched = ChatResponse {
             text: "From memory.".to_string(),

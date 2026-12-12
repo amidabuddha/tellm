@@ -104,9 +104,10 @@ pub struct ModelConfig {
     /// With it set, a room's web search gives this model tellm's research
     /// function instead of its provider's own search: the model calls it
     /// when it needs facts, and the research model answers each call with a
-    /// search of its own (DESIGN.md § Research). Only the `responses` wire
-    /// format takes it; the research model must be able to search, so it
-    /// can't be a `compat` model, and it can't name a researcher of its own.
+    /// search of its own (DESIGN.md § Research). Only the `responses` and
+    /// `anthropic` wire formats take it; the research model must be able to
+    /// search, so it can't be a `compat` model, and it can't name a
+    /// researcher of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub researcher: Option<String>,
 }
@@ -413,9 +414,12 @@ impl Config {
             }
 
             if let Some(researcher) = &model.researcher {
-                if model.wire_format != WireFormat::Responses {
+                if !matches!(
+                    model.wire_format,
+                    WireFormat::Responses | WireFormat::Anthropic
+                ) {
                     problems.push(format!(
-                        "model \"{key}\": researcher is only used by the responses wire format"
+                        "model \"{key}\": researcher is only used by the responses and anthropic wire formats"
                     ));
                 }
                 match self.models.get(researcher) {
@@ -2084,22 +2088,25 @@ telegram_chat_ids = [42]
     #[test]
     fn researcher_roundtrips_through_toml_and_is_optional() {
         let mut astra = model(WireFormat::Responses, None);
-        astra.researcher = Some("neon".to_string());
+        astra.researcher = Some("sol".to_string());
         let c = config(
-            &[("astra", astra), ("neon", model(WireFormat::Gemini, None))],
+            &[
+                ("astra", astra),
+                ("sol", model(WireFormat::Responses, None)),
+            ],
             "astra",
         );
 
         let text = toml::to_string_pretty(&c).unwrap();
-        assert!(text.contains("researcher = \"neon\""), "{text}");
+        assert!(text.contains("researcher = \"sol\""), "{text}");
         assert_eq!(
             text.matches("researcher").count(),
             1,
             "unset is not written: {text}"
         );
         let back: Config = toml::from_str(&text).unwrap();
-        assert_eq!(back.models["astra"].researcher.as_deref(), Some("neon"));
-        assert_eq!(back.models["neon"].researcher, None);
+        assert_eq!(back.models["astra"].researcher.as_deref(), Some("sol"));
+        assert_eq!(back.models["sol"].researcher, None);
         assert!(back.validate().is_ok(), "{:?}", back.validate());
     }
 
@@ -2141,8 +2148,8 @@ telegram_chat_ids = [42]
                 config(
                     &[
                         ("astra", with_researcher(WireFormat::Responses, "sol")),
-                        ("sol", with_researcher(WireFormat::Responses, "neon")),
-                        ("neon", model(WireFormat::Gemini, None)),
+                        ("sol", with_researcher(WireFormat::Responses, "nano")),
+                        ("nano", model(WireFormat::Responses, None)),
                     ],
                     "astra",
                 ),
@@ -2155,18 +2162,29 @@ telegram_chat_ids = [42]
             assert!(p[0].contains(expected), "{expected}: {p:?}");
         }
 
-        // Only Responses models can call the research function so far.
-        for wire_format in [WireFormat::Anthropic, WireFormat::Gemini] {
+        // Responses and Anthropic models can call the research function;
+        // Gemini and chat-completions models can't.
+        for (wire_format, allowed) in [
+            (WireFormat::Responses, true),
+            (WireFormat::Anthropic, true),
+            (WireFormat::Gemini, false),
+            (WireFormat::Compat, false),
+        ] {
+            let mut main = with_researcher(wire_format, "sol");
+            if wire_format == WireFormat::Compat {
+                main.base_url = Some("https://example.com/v1".to_string());
+            }
             let c = config(
-                &[
-                    ("main", with_researcher(wire_format, "neon")),
-                    ("neon", model(WireFormat::Gemini, None)),
-                ],
+                &[("main", main), ("sol", model(WireFormat::Responses, None))],
                 "main",
             );
             let p = problems(&c);
-            assert_eq!(p.len(), 1, "{wire_format:?}: {p:?}");
-            assert!(p[0].contains("responses wire format"), "{p:?}");
+            if allowed {
+                assert!(p.is_empty(), "{wire_format:?}: {p:?}");
+            } else {
+                assert_eq!(p.len(), 1, "{wire_format:?}: {p:?}");
+                assert!(p[0].contains("responses and anthropic"), "{p:?}");
+            }
         }
     }
 

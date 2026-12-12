@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
-use tellm_anthropic::without_thinking_blocks;
+use tellm_anthropic::{cited_sources, research_as_text, without_thinking_blocks};
+use tellm_core::research;
 
 fn user(text: &str) -> Value {
     json!({ "role": "user", "content": [{ "type": "text", "text": text }] })
@@ -111,4 +112,102 @@ fn items_of_unknown_shape_pass_through() {
     ];
 
     assert_eq!(without_thinking_blocks(turn.clone()), turn);
+}
+
+fn tool_use(id: &str, brief: &str) -> Value {
+    json!({ "type": "tool_use", "id": id, "name": "research", "input": { "brief": brief } })
+}
+
+fn tool_results(results: &[(&str, &str)]) -> Value {
+    let content: Vec<Value> = results
+        .iter()
+        .map(|(id, output)| json!({ "type": "tool_result", "tool_use_id": id, "content": output }))
+        .collect();
+    json!({ "role": "user", "content": content })
+}
+
+#[test]
+fn research_as_text_keeps_the_facts_and_the_alternation() {
+    let turn = vec![
+        user("rate?"),
+        assistant(json!([
+            thinking("plan"),
+            tool_use("toolu_1", "EUR to BGN"),
+            tool_use("toolu_2", "BGN history")
+        ])),
+        tool_results(&[("toolu_1", "1.95583."), ("toolu_2", "Pegged since 1999.")]),
+        assistant(json!([thinking("more"), tool_use("toolu_3", "ECB note")])),
+        tool_results(&[("toolu_3", "Unchanged.")]),
+        assistant(json!([thinking("done"), text("It's 1.95583.")])),
+    ];
+
+    let rewritten = research_as_text(turn);
+
+    assert_eq!(
+        rewritten,
+        vec![
+            user("rate?"),
+            assistant(json!([
+                text(&research::exchange_as_text("EUR to BGN", "1.95583.")),
+                text(&research::exchange_as_text(
+                    "BGN history",
+                    "Pegged since 1999."
+                )),
+                text(&research::exchange_as_text("ECB note", "Unchanged.")),
+                text("It's 1.95583.")
+            ])),
+        ]
+    );
+}
+
+#[test]
+fn research_as_text_leaves_turns_without_an_exchange_alone() {
+    let turn = vec![
+        user("hi"),
+        assistant(json!([thinking("short"), text("Hello.")])),
+    ];
+    assert_eq!(research_as_text(turn.clone()), turn);
+}
+
+#[test]
+fn cited_sources_come_from_web_search_citations_once_each() {
+    let citation = |url: &str, title: &str| {
+        json!({
+            "type": "web_search_result_location",
+            "url": url,
+            "title": title,
+            "encrypted_index": "opaque",
+            "cited_text": "..."
+        })
+    };
+    let turn = vec![
+        user("rate?"),
+        assistant(json!([
+            { "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": { "query": "EUR BGN" } },
+            {
+                "type": "text",
+                "text": "Fixed at 1.95583.",
+                "citations": [citation("https://bnb.bg/r", "BNB"), citation("https://bnb.bg/r", "BNB again")]
+            },
+            {
+                "type": "text",
+                "text": " Since 1999.",
+                "citations": [citation("https://ecb.europa.eu/r", "ECB"), citation("", "empty")]
+            }
+        ])),
+    ];
+
+    let sources = cited_sources(&turn);
+
+    let pairs: Vec<(&str, &str)> = sources
+        .iter()
+        .map(|source| (source.title.as_str(), source.url.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            ("BNB", "https://bnb.bg/r"),
+            ("ECB", "https://ecb.europa.eu/r")
+        ]
+    );
 }

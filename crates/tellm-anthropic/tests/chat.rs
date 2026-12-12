@@ -6,6 +6,7 @@ use tellm_anthropic::{
     DEFAULT_MAX_TOKENS, MAX_TOKENS_PER_REQUEST_TIMEOUT, OUTPUT_LIMIT_BEFORE_TEXT,
     WEB_SEARCH_MAX_USES, WEB_SEARCH_TOOL_TYPE, request_timeout_for,
 };
+use tellm_core::research::{self, ResearchCall, ResearchResult};
 use tellm_core::{ChatRequest, ContentPart, Provider, ProviderError, ThinkingLevel};
 use tellm_test_support::{MockHttpServer as MockAnthropic, MockResponse};
 use tokio::time::timeout;
@@ -734,15 +735,185 @@ async fn images_in_unsupported_formats_are_refused_before_sending() {
     assert!(mock.requests().is_empty());
 }
 
-#[tokio::test]
-async fn research_is_reported_unsupported_before_network() {
+/// A request whose room has a research model: web search on, so the
+/// research function is offered in place of Anthropic's search.
+fn research_request() -> ChatRequest {
     let mut req = request();
+    req.model = "claude-fable-5-2".to_string();
+    req.history = Vec::new();
+    req.input = vec![ContentPart::Text {
+        text: "What's the EUR to BGN rate?".to_string(),
+    }];
+    req.web_search = false;
     req.research = true;
+    req
+}
 
-    let error = Anthropic::new("test-key", Some("http://127.0.0.1:9".to_string()))
-        .chat(&req)
-        .await
-        .unwrap_err();
+fn tool_use(id: &str, input: Value) -> Value {
+    json!({ "type": "tool_use", "id": id, "name": "research", "input": input })
+}
 
-    assert!(matches!(error, ProviderError::Unsupported(message) if message.contains("research")));
+#[tokio::test]
+async fn research_is_offered_as_a_client_tool_and_its_calls_come_back_unanswered() {
+    let content = json!([
+        { "type": "thinking", "thinking": "", "signature": "sig-1" },
+        tool_use("toolu_1", json!({ "brief": "EUR to BGN rate today" })),
+        tool_use("toolu_2", json!({ "brief": " " })),
+        { "type": "tool_use", "id": "toolu_3", "name": "lookup", "input": { "brief": "x" } }
+    ]);
+    let mock = MockAnthropic::start(vec![MockResponse::json(
+        200,
+        json!({ "content": content, "stop_reason": "tool_use" }),
+    )]);
+
+    let response = client(&mock).chat(&research_request()).await.unwrap();
+
+    let body = mock.requests()[0].json_body();
+    assert_eq!(
+        body["tools"],
+        json!([{
+            "name": "research",
+            "description": research::TOOL_DESCRIPTION,
+            "input_schema": research::parameters_schema()
+        }])
+    );
+    assert_missing(&body, "tool_choice");
+    assert_eq!(response.text, "");
+    assert_eq!(
+        response.research_calls,
+        vec![
+            ResearchCall {
+                call_id: "toolu_1".to_string(),
+                brief: Some("EUR to BGN rate today".to_string()),
+            },
+            ResearchCall {
+                call_id: "toolu_2".to_string(),
+                brief: None,
+            },
+            ResearchCall {
+                call_id: "toolu_3".to_string(),
+                brief: None,
+            },
+        ]
+    );
+    assert_eq!(response.turn_items.len(), 2);
+    assert_eq!(response.turn_items[0]["role"], "user");
+    assert_eq!(
+        response.turn_items[1],
+        json!({ "role": "assistant", "content": content })
+    );
+}
+
+#[tokio::test]
+async fn a_continuation_puts_the_results_first_and_replays_the_thinking() {
+    let calling = json!([
+        { "type": "thinking", "thinking": "", "signature": "sig-1" },
+        tool_use("toolu_1", json!({ "brief": "EUR to BGN rate today" }))
+    ]);
+    let answer = json!([{ "type": "text", "text": "It's 1.95583." }]);
+    let mock = MockAnthropic::start(vec![
+        MockResponse::json(
+            200,
+            json!({ "content": calling, "stop_reason": "tool_use" }),
+        ),
+        MockResponse::json(200, json!({ "content": answer, "stop_reason": "end_turn" })),
+    ]);
+    let anthropic = client(&mock);
+
+    let first = anthropic.chat(&research_request()).await.unwrap();
+    let mut continuation = research_request();
+    continuation.history = first.turn_items.clone();
+    continuation.input = Vec::new();
+    continuation.research_results = vec![ResearchResult {
+        call_id: "toolu_1".to_string(),
+        output: "1.95583, fixed since 1999.".to_string(),
+    }];
+    let second = anthropic.chat(&continuation).await.unwrap();
+
+    let requests = mock.requests();
+    let (first_body, second_body) = (requests[0].json_body(), requests[1].json_body());
+    assert_eq!(
+        first_body["tools"].to_string(),
+        second_body["tools"].to_string(),
+        "the tool list is part of the cached prefix"
+    );
+    let messages = second_body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(
+        messages[1],
+        json!({ "role": "assistant", "content": calling }),
+        "the thinking block comes back unmodified"
+    );
+    let results = json!({
+        "role": "user",
+        "content": [{
+            "type": "tool_result",
+            "tool_use_id": "toolu_1",
+            "content": "1.95583, fixed since 1999."
+        }]
+    });
+    assert_eq!(messages[2], results);
+
+    assert_eq!(second.text, "It's 1.95583.");
+    assert!(second.research_calls.is_empty());
+    assert_eq!(
+        second.turn_items,
+        vec![results, json!({ "role": "assistant", "content": answer })]
+    );
+}
+
+#[tokio::test]
+async fn a_call_cut_off_by_the_output_limit_is_an_error() {
+    for (stop_reason, expected) in [
+        (
+            "max_tokens",
+            tellm_anthropic::RESEARCH_CALL_OVER_OUTPUT_LIMIT,
+        ),
+        (
+            "model_context_window_exceeded",
+            tellm_anthropic::RESEARCH_CALL_OVER_CONTEXT_WINDOW,
+        ),
+        ("end_turn", "stopped with \"end_turn\""),
+    ] {
+        let mock = MockAnthropic::start(vec![MockResponse::json(
+            200,
+            json!({
+                "content": [
+                    { "type": "text", "text": "Let me check." },
+                    tool_use("toolu_1", json!({}))
+                ],
+                "stop_reason": stop_reason
+            }),
+        )]);
+
+        let error = client(&mock).chat(&research_request()).await.unwrap_err();
+
+        let message = match &error {
+            ProviderError::Api { message, .. } => message,
+            ProviderError::ContextWindowExceeded { message, .. } => {
+                assert_eq!(stop_reason, "model_context_window_exceeded");
+                message
+            }
+            other => panic!("{stop_reason}: {other:?}"),
+        };
+        assert!(message.contains(expected), "{stop_reason}: {message}");
+    }
+}
+
+#[tokio::test]
+async fn a_tool_call_without_an_id_is_an_error() {
+    let mock = MockAnthropic::start(vec![MockResponse::json(
+        200,
+        json!({
+            "content": [{ "type": "tool_use", "name": "research", "input": { "brief": "x" } }],
+            "stop_reason": "tool_use"
+        }),
+    )]);
+
+    let error = client(&mock).chat(&research_request()).await.unwrap_err();
+
+    assert!(
+        matches!(&error, ProviderError::Api { message, .. } if message.contains("without an id")),
+        "{error:?}"
+    );
 }

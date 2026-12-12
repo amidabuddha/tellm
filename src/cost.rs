@@ -688,12 +688,12 @@ mod tests {
         );
     }
 
-    fn neon_price() -> ModelPrice {
+    fn sol_price() -> ModelPrice {
         ModelPrice {
-            input: 3.0,
-            cached_input: Some(0.15),
-            cache_write: None,
-            output: 15.0,
+            input: 2.0,
+            cached_input: Some(0.10),
+            cache_write: Some(2.5),
+            output: 10.0,
             web_search: None,
         }
     }
@@ -702,14 +702,14 @@ mod tests {
     fn research_adds_its_share_to_the_line_and_the_total() {
         let mut chat = ChatCost::default();
         // Astra: 1k in + 20k cached + 500 out = 0.008 + 0.008 + 0.02.
-        let research = ResearchCost::new(2, 0, Some(usage(1_000, 0, 200, 3)), Some(&neon_price()));
+        let research = ResearchCost::new(2, 0, Some(usage(1_000, 0, 200, 3)), Some(&sol_price()));
         let reply = ReplyCost::new(Some(usage(1_000, 20_000, 500, 0)), Some(&price()))
             .with_research(research);
         chat.record(&reply);
         // Research: 0.003 + 0.003.
         assert_eq!(
             cost_line(&reply, &chat, Some(21_500)),
-            "Cost ≈ $0.042 (3 searches, research ≈ $0.0060) · this chat ≈ $0.042 · 21.5k of 150k tokens"
+            "Cost ≈ $0.040 (3 searches, research ≈ $0.0040) · this chat ≈ $0.040 · 21.5k of 150k tokens"
         );
         assert_eq!(chat.costed_replies, 1);
         assert_eq!(chat.research_calls, 2);
@@ -723,13 +723,13 @@ mod tests {
             true,
             gpt(true),
             Some(PricedModel {
-                key: "neon",
+                key: "sol",
                 has_price: true,
             }),
             None,
         );
         assert!(
-            text.contains("Research by neon: 2 calls · 3 searches · 1k in · 200 out · ≈ $0.0060"),
+            text.contains("Research by sol: 2 calls · 3 searches · 1k in · 200 out · ≈ $0.0040"),
             "{text}"
         );
         assert!(
@@ -754,17 +754,17 @@ mod tests {
             true,
             gpt(true),
             Some(PricedModel {
-                key: "neon",
+                key: "sol",
                 has_price: false,
             }),
             None,
         );
         assert!(
-            text.contains("1 reply had no cost: add a [models.neon.price] table"),
+            text.contains("1 reply had no cost: add a [models.sol.price] table"),
             "{text}"
         );
 
-        let failed = ResearchCost::new(2, 2, None, Some(&neon_price()));
+        let failed = ResearchCost::new(2, 2, None, Some(&sol_price()));
         let reply =
             ReplyCost::new(Some(usage(1_000, 0, 100, 0)), Some(&price())).with_research(failed);
         let mut chat = ChatCost::default();
@@ -774,11 +774,11 @@ mod tests {
             "Cost ≈ $0.012 (research failed) · this chat ≈ $0.012"
         );
 
-        let partly = ResearchCost::new(3, 1, Some(usage(1_000, 0, 0, 1)), Some(&neon_price()));
+        let partly = ResearchCost::new(3, 1, Some(usage(1_000, 0, 0, 1)), Some(&sol_price()));
         let reply = ReplyCost::new(Some(usage(1_000, 0, 100, 0)), None).with_research(partly);
         assert_eq!(
             cost_line(&reply, &chat, None),
-            "Tokens 1k in · 100 out · no price set · 1 search, research ≈ $0.0030, 1 of 3 research calls failed"
+            "Tokens 1k in · 100 out · no price set · 1 search, research ≈ $0.0020, 1 of 3 research calls failed"
         );
     }
 
