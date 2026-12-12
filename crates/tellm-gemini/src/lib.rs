@@ -1,4 +1,12 @@
-//! Google Gemini Interactions API client (`POST /v1beta/interactions`).
+//! Google Gemini Interactions API client (`POST /v1/interactions`).
+//!
+//! Endpoint (checked 2026-12-12 against aistudio.google.com, Interactions
+//! API reference for v1 and v1beta, API versions, and the Interactions
+//! guide): the Interactions API is generally available, and the stable
+//! `v1` version takes every field and step tellm sends and returns the same
+//! steps and usage fields as `v1beta`. Google fully supports a stable
+//! version over its major version's lifetime, while `v1beta` "may be
+//! subject to changes". No `Api-Revision` header is needed.
 //!
 //! Mapping notes (checked 2026-07-26 against ai.google.dev Interactions API,
 //! Gemini 3.6 Flash migration, API key, thinking, Google Search, and image
@@ -259,7 +267,7 @@ impl Gemini {
     async fn send_request(&self, body: Value) -> Result<Value, ProviderError> {
         let response = self
             .http
-            .post(format!("{}/v1beta/interactions", self.base_url))
+            .post(format!("{}/v1/interactions", self.base_url))
             .header("x-goog-api-key", &self.api_key)
             .json(&body)
             .send()

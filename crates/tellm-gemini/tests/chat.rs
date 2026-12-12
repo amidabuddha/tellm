@@ -119,7 +119,7 @@ async fn chat_maps_request_and_preserves_steps_verbatim() {
     let requests = mock.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].method, "POST");
-    assert_eq!(requests[0].path, "/v1beta/interactions");
+    assert_eq!(requests[0].path, "/v1/interactions");
     assert_eq!(requests[0].header("x-goog-api-key"), Some("test-key"));
 
     let body = requests[0].json_body();
@@ -377,7 +377,7 @@ async fn stalled_provider_request_times_out_instead_of_hanging() {
     .unwrap_err();
 
     assert!(matches!(error, ProviderError::Http(_)), "{error}");
-    assert_eq!(mock.requests()[0].path, "/v1beta/interactions");
+    assert_eq!(mock.requests()[0].path, "/v1/interactions");
 }
 
 #[tokio::test]

@@ -391,11 +391,17 @@ Notes:
   URLs, while leaving output length to the endpoint's default rather than
   sending `max_tokens` (checked 2026-07-04). Web search, image generation, and
   documents are reported as unsupported before any provider call.
-- Gemini Interactions uses `POST /v1beta/interactions`, `x-goog-api-key`,
+- Gemini Interactions uses `POST /v1/interactions`, `x-goog-api-key`,
   `store:false`, `stream:false`, `system_instruction`, and stateless `input`
   as an array of Interactions `Step` objects (checked 2026-07-26 against
   ai.google.dev for Gemini 3.6 Flash; rechecked 2026-11-16 for Gemini 4
-  Argon). Gemini 4 Carbon is a drop-in model id on the same API (checked
+  Argon). The path is the stable `v1` version: the Interactions API is
+  generally available, `v1` takes the same request fields and returns the
+  same steps and usage as `v1beta`, and Google supports a stable version
+  for its major version's lifetime, while `v1beta` may change (checked
+  2026-12-12 against aistudio.google.com, Interactions API reference and
+  API versions).
+  Gemini 4 Carbon is a drop-in model id on the same API (checked
   2026-11-17 against Google's Gemini 4 Carbon developer guide), and so is
   Gemini 4 Neon, whose Interactions thinking levels are lowercase (checked
   2026-11-27 against Google Cloud's Gemini 4 Neon developer's guide).
