@@ -136,7 +136,8 @@ async fn chat_maps_request_and_preserves_output_items_verbatim() {
     assert_eq!(body["store"], false);
     assert_missing(&body, "max_output_tokens");
     assert_eq!(body["reasoning"], json!({ "effort": "high" }));
-    assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+    // OpenAI returns encrypted reasoning by default; the flag is legacy.
+    assert_missing(&body, "include");
     assert_eq!(
         body["tools"],
         json!([
@@ -340,11 +341,7 @@ async fn off_reasoning_sends_the_configured_off_effort() {
 
     let body = mock.requests()[0].json_body();
     assert_eq!(body["reasoning"], json!({ "effort": "minimal" }));
-    assert_eq!(
-        body["include"],
-        json!(["reasoning.encrypted_content"]),
-        "an explicit effort asks for replayable reasoning"
-    );
+    assert_missing(&body, "include");
 }
 
 #[tokio::test]

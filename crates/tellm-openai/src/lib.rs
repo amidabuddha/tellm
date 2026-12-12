@@ -7,11 +7,14 @@
 //! - Reasoning: `reasoning: {"effort": ...}`. The two ends come from the
 //!   model's config: `Off` sends its `off_effort` and omits the field when
 //!   that is unset, and `Max` sends its `max_effort`.
-//!   Include `reasoning.encrypted_content` when reasoning is requested so
-//!   stateless history can replay reasoning items later. xAI and Meta get
-//!   the flag at every level, `Off` included: their models reason anyway and
-//!   return encrypted reasoning only on request (checked 2026-11-16 against
-//!   docs.x.ai and dev.meta.ai).
+//!   OpenAI returns `encrypted_content` on reasoning items by default under
+//!   `store: false`, so stateless history can replay them without asking;
+//!   its docs call `include: ["reasoning.encrypted_content"]` a legacy value
+//!   that is accepted but not required (checked 2026-12-12 against
+//!   developers.openai.com, reasoning and conversation-state guides). xAI
+//!   and Meta still return it only on request, so they get the flag at every
+//!   level, `Off` included, since their models reason anyway (checked
+//!   2026-11-16 against docs.x.ai and dev.meta.ai).
 //! - State: `store: false`; history is carried by raw input/output items in
 //!   `ChatRequest::history` / `ChatResponse::turn_items`.
 //! - System prompts: the first item of `input` on every provider, never
@@ -422,14 +425,15 @@ fn request_body(
         // Checked 2026-07-09 against OpenAI/xAI/Meta Responses reasoning docs.
         body["reasoning"] = json!({ "effort": effort });
     }
-    if effort.is_some() || is_xai || is_meta {
+    if is_xai || is_meta {
         // Checked 2026-11-16 against docs.x.ai (reasoning, best practices)
         // and dev.meta.ai (Responses API). Grok and Muse models reason even
         // when no effort is sent, and both APIs return `encrypted_content`
         // only when asked (grok-4.7 always does). Under `store: false` Meta
         // answers a replayed reasoning item that lacks it with HTTP 400, so
-        // `Off` must still ask. OpenAI returns it by default and keeps
-        // accepting the flag.
+        // `Off` must still ask. OpenAI returns it by default under
+        // `store: false` and calls the flag legacy (checked 2026-12-12
+        // against developers.openai.com, reasoning guide), so it gets none.
         body["include"] = json!(["reasoning.encrypted_content"]);
     }
 

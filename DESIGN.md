@@ -318,14 +318,16 @@ Notes:
   dropped whole.
 - OpenAI/Meta/xAI Responses are used statelessly (`store: false`): prior
   provider-native input/output items are replayed in `input`, and every
-  response `output` item is returned in `turn_items` verbatim. When reasoning
-  is requested, `include: ["reasoning.encrypted_content"]` is set so encrypted
-  reasoning can be replayed on later stateless turns. xAI and Meta get the
-  flag at every level, `off` included: their models reason anyway, both return
-  encrypted reasoning only on request (grok-4.7 always does), and Meta answers
-  a replayed reasoning item without it with HTTP 400 (checked 2026-11-16
-  against docs.x.ai and dev.meta.ai). OpenAI returns it by default and still
-  accepts the flag.
+  response `output` item is returned in `turn_items` verbatim, so encrypted
+  reasoning can be replayed on later stateless turns. OpenAI returns
+  `encrypted_content` on reasoning items by default under `store: false` and
+  calls `include: ["reasoning.encrypted_content"]` a legacy value it accepts
+  but doesn't require, so OpenAI requests omit it (checked 2026-12-12
+  against developers.openai.com, reasoning and conversation-state guides).
+  xAI and Meta get the flag at every level, `off` included: their models
+  reason anyway, both return encrypted reasoning only on request (grok-4.7
+  always does), and Meta answers a replayed reasoning item without it with
+  HTTP 400 (checked 2026-11-16 against docs.x.ai and dev.meta.ai).
 - Every Responses provider gets the system prompt as the first item of
   `input`, never as top-level `instructions` (checked 2026-11-19). Models
   starting with GPT-6.2 append `instructions` after `input` and bill them at
