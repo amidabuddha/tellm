@@ -887,6 +887,144 @@ async fn a_continuation_puts_the_results_first_and_replays_the_thinking() {
     );
 }
 
+/// Whether a text block anywhere inside `value` carries citations.
+fn has_citations(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            map.get("citations")
+                .and_then(Value::as_array)
+                .is_some_and(|citations| !citations.is_empty())
+                || map.values().any(has_citations)
+        }
+        Value::Array(items) => items.iter().any(has_citations),
+        _ => false,
+    }
+}
+
+/// What API version 2026-10-21 rejects with HTTP 400 (checked 2026-12-12
+/// against platform.claude.com, the 2026-10-21 migration guide): a sampling
+/// parameter, a `document` block directly in an assistant message, and a
+/// text block with non-empty `citations` anywhere in a user message,
+/// `search_result` and `tool_result` content included.
+fn assert_accepted_by_2026_10_21(body: &Value) {
+    for key in ["temperature", "top_p", "top_k"] {
+        assert!(body.get(key).is_none(), "the request sends {key}");
+    }
+    for message in body["messages"].as_array().unwrap() {
+        if message["role"] == "assistant" {
+            let content = message["content"].as_array().unwrap();
+            assert!(
+                content.iter().all(|block| block["type"] != "document"),
+                "a document block in an assistant message: {message}"
+            );
+        } else {
+            assert!(
+                !has_citations(message),
+                "citations in a user message: {message}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_research_turn_after_a_cited_reply_meets_api_version_2026_10_21() {
+    let cited = json!([{
+        "type": "web_search_result_location",
+        "url": "https://bnb.bg/rate",
+        "title": "BNB",
+        "encrypted_index": "x",
+        "cited_text": "1.95583"
+    }]);
+    // An earlier reply from Claude's own search, which carries citations.
+    let earlier = vec![
+        json!({ "role": "user", "content": [{ "type": "text", "text": "Is the lev pegged?" }] }),
+        json!({ "role": "assistant", "content": [
+            { "type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search",
+              "input": { "query": "BGN peg" } },
+            { "type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [{
+                "type": "web_search_result", "title": "BNB", "url": "https://bnb.bg/rate",
+                "encrypted_content": "opaque-ciphertext"
+            }] },
+            { "type": "text", "text": "Yes, to the euro.", "citations": cited }
+        ] }),
+    ];
+    let mock = MockAnthropic::start(vec![
+        MockResponse::json(
+            200,
+            json!({
+                "content": [
+                    { "type": "thinking", "thinking": "", "signature": "sig-1" },
+                    tool_use("toolu_1", json!({ "brief": "EUR to BGN rate today" }))
+                ],
+                "stop_reason": "tool_use"
+            }),
+        ),
+        MockResponse::json(
+            200,
+            json!({
+                "content": [{ "type": "text", "text": "It's 1.95583.", "citations": cited }],
+                "stop_reason": "end_turn"
+            }),
+        ),
+        MockResponse::json(
+            200,
+            json!({
+                "content": [{ "type": "text", "text": "About 0.51 US dollars." }],
+                "stop_reason": "end_turn"
+            }),
+        ),
+    ]);
+    let anthropic = client(&mock);
+
+    // The user sends a document, and the reply calls the research function.
+    let mut ask = research_request();
+    ask.history = earlier.clone();
+    ask.input = vec![
+        ContentPart::Document {
+            media_type: "application/pdf".to_string(),
+            base64: "JVBERi0x".to_string(),
+            name: Some("rates.pdf".to_string()),
+        },
+        ContentPart::Text {
+            text: "What's the EUR to BGN rate?".to_string(),
+        },
+    ];
+    let first = anthropic.chat(&ask).await.unwrap();
+
+    // The findings, with the research model's sources, as research.rs
+    // writes them.
+    let mut answer = research_request();
+    answer.history = [earlier, first.turn_items].concat();
+    answer.input = Vec::new();
+    answer.research_results = vec![ResearchResult {
+        call_id: "toolu_1".to_string(),
+        output: "1.95583, fixed since 1999.\n\nSources:\n- [BNB](https://bnb.bg/rate)".to_string(),
+    }];
+    let second = anthropic.chat(&answer).await.unwrap();
+
+    // The next turn has research off, so the exchange is rewritten as text.
+    let mut next = research_request();
+    next.history =
+        tellm_anthropic::research_as_text([answer.history.clone(), second.turn_items].concat());
+    next.input = vec![ContentPart::Text {
+        text: "And in US dollars?".to_string(),
+    }];
+    next.research = false;
+    anthropic.chat(&next).await.unwrap();
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 3);
+    for request in &requests {
+        assert_eq!(request.header("anthropic-version"), Some("2026-10-21"));
+        let body = request.json_body();
+        assert!(
+            has_citations(&body),
+            "each request replays a cited reply, so the check covers citations"
+        );
+        assert_accepted_by_2026_10_21(&body);
+    }
+}
+
 #[tokio::test]
 async fn a_call_cut_off_by_the_output_limit_is_an_error() {
     for (stop_reason, expected) in [
