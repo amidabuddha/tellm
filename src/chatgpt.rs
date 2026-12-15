@@ -160,8 +160,11 @@ fn signed_in_record() -> CliResult<LoginRecord> {
         .and_then(|record| record.registration.as_ref())
     {
         Some(registration) if registration.session.is_some() => Ok(record.expect("checked above")),
-        Some(_) => Err("signed out of ChatGPT; run `tellm chatgpt login`".into()),
-        None => Err("not signed in to ChatGPT; run `tellm chatgpt login`".into()),
+        // A registration without a subject never finished its first sign-in.
+        Some(registration) if registration.subject.is_some() => {
+            Err("signed out of ChatGPT; run `tellm chatgpt login`".into())
+        }
+        _ => Err("not signed in to ChatGPT; run `tellm chatgpt login`".into()),
     }
 }
 
