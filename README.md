@@ -185,6 +185,9 @@ Settings survive restarts.
 you can sign in with another account). Chats don't use the plan yet: every
 model still needs its API key.
 
+Plan use needs a paid ChatGPT plan. On a Free account, OpenAI's consent page
+says a required permission is unavailable and offers only Upgrade or Cancel.
+
 ### config.toml
 
 `/model add KEY` writes a ready-made entry for each built-in provider
