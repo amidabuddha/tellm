@@ -50,8 +50,10 @@ struct LoginRecord {
 struct Registration {
     /// The issued client id (`oaiapp_…`), never `dynamic_agent_client`.
     client_id: String,
-    /// The validated ID token's `sub`.
-    subject: String,
+    /// The validated ID token's `sub`; `None` while the registration is
+    /// pending, saved from the callback before its first code exchange.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subject: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     email: Option<String>,
     /// Whether the last sign-in granted plan use, kept after sign-out so the
@@ -181,6 +183,107 @@ async fn login() -> CliResult {
     // The docs ask for the host id to be persisted before the first sign-in.
     save_record(&record)?;
 
+    let auth = ChatGptAuth::default();
+    let mut refused_once = false;
+    let signed_in = loop {
+        match authorize(&auth, &mut record).await? {
+            Attempt::SignedIn(signed_in) => break signed_in,
+            // A code can be refused after its registration succeeded; the docs
+            // and OpenAI's reference client start one fresh authorization with
+            // the issued client id, which registers no second app.
+            Attempt::CodeRefused(error) if !refused_once && record.registration.is_some() => {
+                refused_once = true;
+                println!(
+                    "OpenAI refused the sign-in code ({error}). Signing in once more with \
+                     the registration it just created; this time there is no consent screen."
+                );
+            }
+            Attempt::CodeRefused(error) => {
+                return Err(format!(
+                    "OpenAI refused the sign-in code ({error}); run `tellm chatgpt login` again"
+                )
+                .into());
+            }
+        }
+    };
+    let SignedIn {
+        client_id,
+        tokens,
+        nonce,
+    } = signed_in;
+
+    let id_token = tokens
+        .id_token
+        .as_deref()
+        .ok_or("OpenAI returned no ID token")?;
+    let jwks = auth.jwks().await?;
+    let claims = chatgpt::validate_id_token(id_token, &jwks, &client_id, &nonce, now_secs())?;
+    let registration = record.registration.as_ref();
+    if let Some(subject) = registration.and_then(|r| r.subject.as_deref())
+        && subject != claims.subject
+    {
+        return Err(format!(
+            "you signed in as a different ChatGPT account than the one this tellm is \
+             registered to ({}). Sign in with that account, or run \
+             `tellm chatgpt logout --forget` to register another one",
+            registration
+                .and_then(|r| r.email.as_deref())
+                .unwrap_or("unknown email")
+        )
+        .into());
+    }
+
+    let session = Session::from_tokens(&tokens, now_secs());
+    let plan_granted = session.has_plan_scope();
+    let email = claims.email.clone();
+    record.registration = Some(Registration {
+        client_id,
+        subject: Some(claims.subject),
+        email: email.clone(),
+        plan_granted,
+        session: Some(session),
+    });
+    let destination = {
+        // A refresh running elsewhere must not write its older session over
+        // this one.
+        let _lock = RefreshLock::acquire(&tellm_config::config_dir()?).await?;
+        save_record(&record)?
+    };
+
+    println!(
+        "Signed in to ChatGPT as {}. Login stored in {}.",
+        email.as_deref().unwrap_or("an account without an email"),
+        destination.location_label()
+    );
+    if plan_granted {
+        println!("ChatGPT plan use is allowed. `tellm chatgpt models` lists your models.");
+    } else {
+        println!(
+            "ChatGPT plan use was not allowed, so tellm can't use your plan. \
+             Run `tellm chatgpt login` again to allow it."
+        );
+    }
+    Ok(())
+}
+
+/// One browser authorization and its code exchange.
+enum Attempt {
+    SignedIn(SignedIn),
+    /// The token endpoint answered `invalid_grant` for the code.
+    CodeRefused(ChatGptError),
+}
+
+struct SignedIn {
+    client_id: String,
+    tokens: TokenResponse,
+    /// The nonce this attempt sent, for the ID-token check.
+    nonce: String,
+}
+
+/// Runs one authorization in the browser and exchanges its code. A new
+/// registration's issued client id is saved before the exchange, so a
+/// refused code is retried with it instead of registering again.
+async fn authorize(auth: &ChatGptAuth, record: &mut LoginRecord) -> CliResult<Attempt> {
     let listener = TcpListener::bind(("127.0.0.1", PREFERRED_PORT))
         .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))?;
     let redirect_uri = format!(
@@ -191,7 +294,6 @@ async fn login() -> CliResult {
     let nonce = chatgpt::random_token();
     let pkce = Pkce::generate();
     let registration = record.registration.as_ref();
-    let auth = ChatGptAuth::default();
     let url = chatgpt::authorize_url(
         auth.auth_base(),
         &AuthorizeParams {
@@ -203,7 +305,8 @@ async fn login() -> CliResult {
             state: &state,
             nonce: &nonce,
             code_challenge: &pkce.challenge,
-            consent: registration.is_some_and(|r| !r.plan_granted),
+            // Only a completed sign-in that didn't grant plan use asks again.
+            consent: registration.is_some_and(|r| r.subject.is_some() && !r.plan_granted),
         },
     );
 
@@ -224,62 +327,33 @@ async fn login() -> CliResult {
         registration.map(|r| r.client_id.as_str()),
         callback.client_id.as_deref(),
     )?;
+    if record.registration.is_none() {
+        record.registration = Some(Registration {
+            client_id: client_id.clone(),
+            subject: None,
+            email: None,
+            plan_granted: false,
+            session: None,
+        });
+        save_record(record)?;
+    }
 
-    let tokens = auth
+    match auth
         .exchange_code(&client_id, &callback.code, &pkce.verifier, &redirect_uri)
         .await
-        .map_err(|error| match error {
-            ChatGptError::Http {
-                code: Some(code), ..
-            } if code == "invalid_grant" => {
-                "the sign-in code was refused; run `tellm chatgpt login` again".into()
-            }
-            other => Box::<dyn Error>::from(other),
-        })?;
-    let id_token = tokens
-        .id_token
-        .as_deref()
-        .ok_or("OpenAI returned no ID token")?;
-    let jwks = auth.jwks().await?;
-    let claims = chatgpt::validate_id_token(id_token, &jwks, &client_id, &nonce, now_secs())?;
-    if let Some(registration) = registration
-        && registration.subject != claims.subject
     {
-        return Err(format!(
-            "you signed in as a different ChatGPT account than the one this tellm is \
-             registered to ({}). Sign in with that account, or run \
-             `tellm chatgpt logout --forget` to register another one",
-            registration.email.as_deref().unwrap_or("unknown email")
-        )
-        .into());
+        Ok(tokens) => Ok(Attempt::SignedIn(SignedIn {
+            client_id,
+            tokens,
+            nonce,
+        })),
+        Err(error) if is_invalid_grant(&error) => Ok(Attempt::CodeRefused(error)),
+        Err(error) => Err(error.into()),
     }
+}
 
-    let session = Session::from_tokens(&tokens, now_secs());
-    let plan_granted = session.has_plan_scope();
-    let email = claims.email.clone();
-    record.registration = Some(Registration {
-        client_id,
-        subject: claims.subject,
-        email: email.clone(),
-        plan_granted,
-        session: Some(session),
-    });
-    let destination = save_record(&record)?;
-
-    println!(
-        "Signed in to ChatGPT as {}. Login stored in {}.",
-        email.as_deref().unwrap_or("an account without an email"),
-        destination.location_label()
-    );
-    if plan_granted {
-        println!("ChatGPT plan use is allowed. `tellm chatgpt models` lists your models.");
-    } else {
-        println!(
-            "ChatGPT plan use was not allowed, so tellm can't use your plan. \
-             Run `tellm chatgpt login` again to allow it."
-        );
-    }
-    Ok(())
+fn is_invalid_grant(error: &ChatGptError) -> bool {
+    matches!(error, ChatGptError::Http { code: Some(code), .. } if code == "invalid_grant")
 }
 
 /// The client id this sign-in exchanges its code with: the one issued at
@@ -679,7 +753,7 @@ mod tests {
             ext_agent_host_id: "urn:uuid:host".into(),
             registration: Some(Registration {
                 client_id: "oaiapp_1".into(),
-                subject: "sub".into(),
+                subject: Some("sub".into()),
                 email: Some("me@example.com".into()),
                 plan_granted: true,
                 session: Some(session(10, None)),

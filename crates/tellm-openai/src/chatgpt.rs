@@ -671,12 +671,17 @@ async fn read_body(response: reqwest::Response) -> Result<Vec<u8>, ChatGptError>
 fn http_error(status: u16, body: &[u8]) -> ChatGptError {
     let value: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let (code, message) = match value.get("error") {
+        // OAuth's shape; OpenAI adds an `error_reason` beside the code.
         Some(Value::String(code)) => (
             Some(code.clone()),
-            value
-                .get("error_description")
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            match (
+                value.get("error_description").and_then(Value::as_str),
+                value.get("error_reason").and_then(Value::as_str),
+            ) {
+                (Some(description), Some(reason)) => Some(format!("{description} ({reason})")),
+                (Some(text), None) | (None, Some(text)) => Some(text.to_string()),
+                (None, None) => None,
+            },
         ),
         Some(error @ Value::Object(_)) => (
             error
@@ -852,6 +857,14 @@ mod tests {
             br#"{"error":"invalid_grant","error_description":"used"}"#,
         );
         assert!(oauth.is_unusable_refresh_token());
+        let with_reason = http_error(
+            400,
+            br#"{"error":"invalid_grant","error_reason":"refresh_token_invalidated","error_description":"A fresh sign-in is required."}"#,
+        );
+        assert_eq!(
+            with_reason.to_string(),
+            "OpenAI returned HTTP 400 invalid_grant: A fresh sign-in is required. (refresh_token_invalidated)"
+        );
         assert_eq!(
             oauth.to_string(),
             "OpenAI returned HTTP 400 invalid_grant: used"

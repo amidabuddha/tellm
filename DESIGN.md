@@ -1191,22 +1191,31 @@ chat yet, so every chat request is still billed to an API key.
   sign-in registers a client with `dynamic_agent_client`,
   `agent_name_hint=tellm` and this host's `ext_agent_host_id`, a random
   `urn:uuid:` saved before the first attempt. The callback's issued client
-  id is used for the code exchange, refreshes and revocation, and is reused
-  by every later sign-in, which omits the name hint, sends the saved email
-  as `login_hint`, and rejects a callback that names another client id.
+  id is saved at once, as a pending registration, and is used for the code
+  exchange, refreshes and revocation; every later sign-in reuses it, omits
+  the name hint, sends the saved email as `login_hint`, and rejects a
+  callback that names another client id. When the token endpoint refuses a
+  code with `invalid_grant`, tellm runs one more authorization with the
+  saved client id, as the docs and OpenAI's reference client
+  (github.com/openai/sign-in-with-chatgpt-devkit) do, so no second app is
+  registered; a second refusal ends the login. Errors show OpenAI's
+  `error_description` and `error_reason`.
   tellm keeps no ID token, so it never sends `id_token_hint`. A sign-in
   after one that did not grant plan use adds `prompt=consent`.
 - The ID token is checked before anything is stored: its RS256 signature
   against OpenAI's published keys, using the aws-lc-rs library reqwest's
   TLS already builds, then issuer, audience (the issued client id), expiry
   with a minute of clock leeway, and nonce. A returning sign-in must have
-  the registered account's `sub`; another account is refused, and
+  the registered account's `sub` once one is known; another account is
+  refused, and
   `logout --forget` frees the host for it. Plan use counts as allowed only
   when the granted scopes include `chatgpt.tokens.use.direct`; without it
-  the sign-in is kept, and `models` says plan use was not allowed.
+  the sign-in is kept, and `models` says plan use was not allowed. The
+  final save takes the refresh lock, so a refresh in another process can't
+  write an older session over it.
 - The login record is one secret, `chatgpt_login`, in the secret facade
   (§ Configuration): JSON with the host id, the issued client id, the
-  validated `sub` and email, whether plan use was granted, and the session
+  validated `sub` and email (absent while the registration is pending), whether plan use was granted, and the session
   (access token, refresh token, scopes, expiry). It is written whole, so
   the rotating refresh token never gets out of step with the rest. A record
   that does not parse is replaced by the next login.
