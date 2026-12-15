@@ -46,14 +46,14 @@ equivalent, no router layer. Dispatch is a plain enum match in the binary.
 | `tellm-telegram` | Bot API client: long polling, rich→HTML→plain delivery chain, chunking, markdown→HTML |
 | `tellm-config` | TOML config (non-secrets), keychain/0600 secret store, explicit capability routing |
 | `tellm-anthropic` | Anthropic Messages API |
-| `tellm-openai` | OpenAI Responses API (OpenAI, xAI, Meta via base_url) |
+| `tellm-openai` | OpenAI Responses API (OpenAI, xAI, Meta via base_url); the Sign in with ChatGPT OAuth client |
 | `tellm-compat` | OpenAI chat-completions dialect (Ollama, DeepSeek, OpenRouter, any compatible) |
 | `tellm-gemini` | Google Interactions API (Gemini) |
 | `tellm-test-support` | Dev-only shared mock HTTP support for provider and Telegram integration tests |
 | root binary | Runtime loop, command router, sessions, pairing, wizard, local Ollama lifecycle |
 
 Inside the root binary, runtime-owned concerns are split into
-`src/{runtime,model_turn,persistence,wizard,rooms,access,commands,ollama,cost,memory,summary,research}.rs`.
+`src/{runtime,model_turn,persistence,wizard,rooms,access,commands,ollama,cost,memory,summary,research,chatgpt}.rs`.
 The private `model_turn` module owns Telegram input/attachment normalization,
 provider-neutral request construction, provider dispatch and secret lookup,
 and model-response delivery. `runtime` retains access checks, cancellation,
@@ -68,6 +68,9 @@ and the memory block it adds to the system prompt (see § Memory). The private
 `summary` module owns the summary request and the summary block a new
 conversation carries (see § Summaries). The private `research` module runs a
 turn whose model delegates web search to a research model (see § Research).
+The private `chatgpt` module runs the terminal side of Sign in with ChatGPT:
+the browser flow, the login record and serialized token refreshes (see
+§ ChatGPT sign-in).
 
 ## Unified parameter set
 
@@ -1168,6 +1171,70 @@ itself.
   is marked private and that `/group shared` limits the bot to mentions and
   replies. Nothing changes on its own.
 
+## ChatGPT sign-in
+
+OpenAI's Sign in with ChatGPT lets an open-source, locally hosted app use
+the signer's ChatGPT plan instead of an API key. It is a preview (checked
+2026-12-15 against developers.openai.com/siwc/token-sharing-open-source);
+the module comments in `tellm-openai::chatgpt` hold the endpoint details.
+tellm signs in and lists the account's models. No model uses the plan for
+chat yet, so every chat request is still billed to an API key.
+
+- Commands, in the terminal only, like `tellm secret set`:
+  `tellm chatgpt login`, `tellm chatgpt models`, and `tellm chatgpt logout`,
+  which takes `--forget` to drop the account's registration as well.
+- Login is OAuth with PKCE (`S256`) and a fresh `state` and `nonce` per
+  attempt. tellm listens on `127.0.0.1:1455`, or on any free loopback port
+  when that one is taken, at `/auth/callback`; it opens the system browser
+  and prints the link in case that fails, and waits up to five minutes.
+  Other paths on the listener get a 404 and the wait goes on. The first
+  sign-in registers a client with `dynamic_agent_client`,
+  `agent_name_hint=tellm` and this host's `ext_agent_host_id`, a random
+  `urn:uuid:` saved before the first attempt. The callback's issued client
+  id is used for the code exchange, refreshes and revocation, and is reused
+  by every later sign-in, which omits the name hint, sends the saved email
+  as `login_hint`, and rejects a callback that names another client id.
+  tellm keeps no ID token, so it never sends `id_token_hint`. A sign-in
+  after one that did not grant plan use adds `prompt=consent`.
+- The ID token is checked before anything is stored: its RS256 signature
+  against OpenAI's published keys, using the aws-lc-rs library reqwest's
+  TLS already builds, then issuer, audience (the issued client id), expiry
+  with a minute of clock leeway, and nonce. A returning sign-in must have
+  the registered account's `sub`; another account is refused, and
+  `logout --forget` frees the host for it. Plan use counts as allowed only
+  when the granted scopes include `chatgpt.tokens.use.direct`; without it
+  the sign-in is kept, and `models` says plan use was not allowed.
+- The login record is one secret, `chatgpt_login`, in the secret facade
+  (§ Configuration): JSON with the host id, the issued client id, the
+  validated `sub` and email, whether plan use was granted, and the session
+  (access token, refresh token, scopes, expiry). It is written whole, so
+  the rotating refresh token never gets out of step with the rest. A record
+  that does not parse is replaced by the next login.
+- Refresh: an access token within five minutes of expiry is refreshed before
+  use, unless the token response's `earliest_refresh_at` (Unix seconds) has
+  not passed and the token is still valid. Each refresh replaces the refresh
+  token, and a second use of the old one fails, so refreshes are serialized
+  across processes by a lock file, `chatgpt-refresh.lock` beside the
+  config, created exclusively and removed when done. A lock older than two
+  minutes is taken over; a waiter gives up after a minute. After taking the
+  lock, tellm reads the record again in case another process refreshed. A
+  refresh error that marks the refresh token dead (`invalid_grant`,
+  `invalid_refresh_token`, `token_expired`, `refresh_token_expired`,
+  `refresh_token_invalidated`, `refresh_token_reused`) clears the session and
+  asks for a new login; any other failure keeps the credentials.
+- `models` lists the entries of `GET /v1/models` whose `visibility` is
+  `list`, in the server's order. It spells out the plan errors the docs give
+  a recovery for: not eligible, usage limit reached (with the link to
+  ChatGPT's usage settings), and an invalid user.
+- Sign-out takes the refresh lock, revokes the refresh token (an empty 200
+  means revoked), retrying a transport error or 5xx twice with backoff, then
+  clears the session. It keeps the registration and host id, as the docs
+  ask, unless `--forget` is given; the host id is kept either way. When
+  revocation is not confirmed, tellm says so and points to disconnecting the
+  app in ChatGPT's settings.
+- Nothing from the flow is logged except a failed revocation's error, which
+  carries no token. The printed sign-in link holds the saved email at most.
+
 ## Configuration
 
 - **API keys never travel through Telegram chat** (they would transit
@@ -1287,7 +1354,7 @@ itself.
   model that can
   search the web (not chat-completions) and has no researcher of its own.
   All problems are reported at once; the bot refuses invalid config.
-- Secrets (bot token, API keys): OS keychain via `keyring-core` plus direct
+- Secrets (bot token, API keys, the ChatGPT login record): OS keychain via `keyring-core` plus direct
   platform-store registration (Apple native keychain, Windows native, zbus
   Secret Service; checked 2026-07-05 after keyring 4.1.3's `v1` wrapper failed
   to register a default store), fallback `0600` file for headless hosts,

@@ -69,6 +69,8 @@
 //!   results, or information from them, show inline citations as prominent,
 //!   clickable links.
 
+pub mod chatgpt;
+
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Duration;

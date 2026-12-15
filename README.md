@@ -167,7 +167,7 @@ tellm keeps its files in a `tellm` folder:
 | `config.toml` | Models, owners, approved chats | Any time; restart tellm to apply |
 | `rooms.toml` | Each chat's settings | Only while tellm is stopped: it rewrites the file |
 | `memory.md` | Saved facts | Any time; applies to new conversations |
-| `credentials.toml` | API keys, only where no keychain is available | Use `tellm secret set NAME` |
+| `credentials.toml` | API keys and the ChatGPT login, only where no keychain is available | Use `tellm secret set NAME` |
 
 **API keys** never go in `config.toml`: `api_key_secret` only names the key.
 Store or replace a key with `tellm secret set NAME`, or let `/model add` ask
@@ -176,6 +176,14 @@ upper case (for example `TELLM_OPENAI_API_KEY`) overrides the stored key.
 
 Conversations are kept in memory only: restarting tellm starts each chat over.
 Settings survive restarts.
+
+### Sign in with ChatGPT (preview)
+
+`tellm chatgpt login` signs in with your ChatGPT account in the browser,
+`tellm chatgpt models` lists the models your plan offers, and
+`tellm chatgpt logout` signs out (`--forget` also drops the registration, so
+you can sign in with another account). Chats don't use the plan yet: every
+model still needs its API key.
 
 ### config.toml
 

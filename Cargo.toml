@@ -38,6 +38,12 @@ getrandom = "0.4"
 rpassword = "7.5.5"
 base64 = "0.23"
 log = "0.4.35"
+# The crypto library reqwest's rustls already builds, with rustls's features,
+# so ChatGPT sign-in's SHA-256 and RS256 checks add no second native build.
+aws-lc-rs = { version = "1.19", default-features = false, features = [
+    "aws-lc-sys",
+    "prebuilt-nasm",
+] }
 
 tellm-core = { path = "crates/tellm-core" }
 tellm-telegram = { path = "crates/tellm-telegram" }

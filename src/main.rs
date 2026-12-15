@@ -2,6 +2,7 @@ use std::process::ExitCode;
 
 mod access;
 mod buttons;
+mod chatgpt;
 mod commands;
 mod console;
 mod cost;
@@ -32,6 +33,11 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some((command, rest)) = args.split_first()
+        && command == "chatgpt"
+    {
+        return chatgpt::run(rest).await;
+    }
     if !args.is_empty() {
         return run_subcommand(&args);
     }
@@ -48,7 +54,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     runtime::Runtime::new(config)?.run().await
 }
 
-const USAGE: &str = "Usage: tellm [--version | -v | secret set NAME]";
+const USAGE: &str =
+    "Usage: tellm [--version | -v | secret set NAME | chatgpt login | models | logout [--forget]]";
 
 /// `tellm --version` (or `-v`) prints the version and exits.
 ///
