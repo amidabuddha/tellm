@@ -216,10 +216,16 @@ unavailable and offers only Upgrade or Cancel.
    `/model astra-plan` (or make it `default_model`).
 
 `/websearch` uses OpenAI's own search. `/imagegen` isn't available on the
-plan; use a model with an API key for images. When the plan's usage limit is
-reached, the bot says at what time and links ChatGPT's usage page; OpenAI
-gives no reset time, so `/model` to another model meanwhile. Without a price
-the cost line shows token counts.
+plan; use a model with an API key for images. Without a price the cost line
+shows token counts.
+
+When the plan's usage limit is reached, the bot says at what time and links
+ChatGPT's usage page; OpenAI gives no reset time. The chat pauses: tellm
+tries the stopped message again every 15 minutes for up to six hours, and
+messages you send meanwhile wait and are answered in order once it gets
+through. Commands still work. `/model` to another model answers the stopped
+message right away and drops the ones that waited; `/new` drops them all. A
+restart of tellm drops a pause.
 
 `tellm chatgpt logout` signs out (`--forget` also drops the registration, so
 you can sign in with another account). The login is kept in the keychain or

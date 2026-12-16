@@ -53,7 +53,7 @@ equivalent, no router layer. Dispatch is a plain enum match in the binary.
 | root binary | Runtime loop, command router, sessions, pairing, wizard, local Ollama lifecycle |
 
 Inside the root binary, runtime-owned concerns are split into
-`src/{runtime,model_turn,persistence,wizard,rooms,access,commands,ollama,cost,memory,summary,research,chatgpt}.rs`.
+`src/{runtime,model_turn,persistence,wizard,rooms,access,commands,ollama,cost,memory,summary,research,chatgpt,usage_pause}.rs`.
 The private `model_turn` module owns Telegram input/attachment normalization,
 provider-neutral request construction, provider dispatch and secret lookup,
 and model-response delivery. `runtime` retains access checks, cancellation,
@@ -69,8 +69,10 @@ and the memory block it adds to the system prompt (see § Memory). The private
 conversation carries (see § Summaries). The private `research` module runs a
 turn whose model delegates web search to a research model (see § Research).
 The private `chatgpt` module runs the terminal side of Sign in with ChatGPT:
-the browser flow, the login record and serialized token refreshes (see
-§ ChatGPT sign-in).
+the browser flow, the login record and serialized token refreshes, and
+hands a plan model's request its access token (see § ChatGPT sign-in). The
+private `usage_pause` module holds a chat paused by a plan usage limit and
+its notices; the chat's worker runs the pause (see § Usage-limit pause).
 
 ## Unified parameter set
 
@@ -1278,14 +1280,43 @@ because tellm is an agent OpenAI hasn't verified.
   both before sending anything.
 - `subscription_sharing_usage_limit_exceeded`, at admission or mid-stream,
   becomes `ProviderError::UsageLimit`. OpenAI gives no reset time with it
-  and asks apps not to guess one, so the chat says when the limit was
-  reached (local `HH:MM`), links ChatGPT's usage page, and suggests
-  `/model` meanwhile. Other plan codes keep their code and `param` in the
+  and asks apps not to guess one, so a conversation turn that hits it
+  pauses the chat instead of guessing (below); a shared group's standalone
+  turn just replies with the time it happened (local `HH:MM`) and ChatGPT's
+  usage page. Other plan codes keep their code and `param` in the
   message, and the chat adds the documented advice: not eligible means
   another model, an invalid user means signing in again, and an
   unavailable usage check or cut-off stream means trying again shortly.
 - Without a price the cost line shows token counts. `/model add` on a plan
   model says it needs no key and points to `tellm chatgpt login`.
+
+### Usage-limit pause
+
+The chat's worker (§ Runtime model) pauses a conversation whose turn
+stopped at the plan's usage limit; `usage_pause` holds the state, in memory
+only, so a restart drops a pause and what it held.
+
+- The failed turn is rolled back like any other and records the limit on
+  the room instead of replying. The worker takes it and tells the chat once:
+  the local time, ChatGPT's usage page, the retry schedule, and what
+  commands do meanwhile.
+- The stopped message is sent again every 15 minutes; the worker waits for
+  the next try instead of idling out. A failed try stays quiet. After 24
+  tries (six hours) the chat gives up, says so, and drops what it held.
+- Messages sent meanwhile wait behind the stopped one, in order, after the
+  album and split-text gathering every message gets; the first gets one
+  notice with the next try's time. At most 32 wait; more are dropped with
+  one notice. Commands, button presses and answers to tellm's prompts run
+  at once.
+- When a try gets past the limit, its reply (or other error) goes out, the
+  chat is told usage is back, and the held messages follow in order. A
+  later message that hits the limit again starts a new pause holding the
+  rest.
+- A command that changes the room's model (`/model`, a pin) ends the pause:
+  the new model answers the stopped message, and the held ones are dropped
+  with a notice. A command that starts a new conversation (`/new`, `/role`,
+  `/mode message`, a terminal `reset`) drops them all. Both are read from
+  the room after each command, and before each try.
 
 ## Configuration
 

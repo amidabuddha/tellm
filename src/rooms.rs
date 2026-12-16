@@ -107,6 +107,10 @@ pub struct RoomState {
     /// longer summarized on its own, since each attempt sends all of it
     /// again; `/summary` still works.
     pub failed_summaries: u8,
+    /// Set when a conversation turn stopped at a ChatGPT plan usage limit,
+    /// holding the error, for the chat's worker to take and pause on
+    /// (`usage_pause`). In memory only.
+    pub usage_limited: Option<String>,
     history_turns: VecDeque<HistoryTurn>,
     generation: u64,
 }
@@ -149,6 +153,7 @@ impl RoomState {
             context_tokens: None,
             context_at_least: false,
             failed_summaries: 0,
+            usage_limited: None,
             history_turns: VecDeque::new(),
             generation: 0,
         }
