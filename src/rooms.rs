@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tellm_core::{ThinkingLevel, Usage};
 
-use tellm_config::{ConfigError, WireFormat};
+use tellm_config::{ConfigError, ModelAuth, WireFormat};
 
 use crate::cost::{ChatCost, ChatSize};
 use crate::summary;
@@ -14,9 +14,10 @@ use crate::summary;
 const ROOMS_FILE: &str = "rooms.toml";
 /// A memory safety net for the opaque history, not its usual bound. History
 /// is append-only within a conversation, and a chat is summarized into a new
-/// one when its context reaches [`summary::CONTEXT_SUMMARY_TOKENS`] or its
-/// history passes this size. Only when summarizing fails does
-/// [`RoomState::prune_to_byte_cap`] drop the oldest whole turns.
+/// one when its history passes this size or, outside the ChatGPT plan,
+/// its context reaches [`summary::CONTEXT_SUMMARY_TOKENS`]. Only when
+/// summarizing fails does [`RoomState::prune_to_byte_cap`] drop the
+/// oldest whole turns.
 pub const MAX_HISTORY_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -252,16 +253,19 @@ impl RoomState {
     /// one, and why: its context reached the token budget, or its history
     /// passed the byte cap. Only a chat-mode conversation is summarized, and
     /// only until its automatic summaries have failed too often.
-    pub fn summary_due(&self) -> Option<summary::Trigger> {
+    pub fn summary_due(&self, auth: ModelAuth) -> Option<summary::Trigger> {
         if self.settings.mode != ChatMode::Chat
             || self.history.is_empty()
             || self.failed_summaries >= summary::MAX_AUTOMATIC_SUMMARY_FAILURES
         {
             return None;
         }
-        if self
-            .context_tokens
-            .is_some_and(|tokens| tokens >= summary::CONTEXT_SUMMARY_TOKENS)
+        // The token budget protects against rising API bills. Plan usage
+        // is illustrative, but the memory cap applies to every route.
+        if auth != ModelAuth::ChatGpt
+            && self
+                .context_tokens
+                .is_some_and(|tokens| tokens >= summary::CONTEXT_SUMMARY_TOKENS)
         {
             Some(summary::Trigger::TokenBudget)
         } else if self.history_bytes() > MAX_HISTORY_BYTES {
@@ -992,7 +996,7 @@ mod tests {
         };
         room.record_context(WireFormat::Anthropic, Some(&searched));
         assert_eq!(
-            room.summary_due(),
+            room.summary_due(ModelAuth::ApiKey),
             None,
             "an inflated search reply doesn't trigger it"
         );
@@ -1003,32 +1007,54 @@ mod tests {
         };
         room.record_context(WireFormat::Anthropic, Some(&at_budget));
         room.record_context(WireFormat::Anthropic, Some(&searched));
-        assert_eq!(room.summary_due(), Some(summary::Trigger::TokenBudget));
+        assert_eq!(
+            room.summary_due(ModelAuth::ApiKey),
+            Some(summary::Trigger::TokenBudget)
+        );
     }
 
     #[test]
     fn a_chat_is_due_for_a_summary_at_the_token_budget_or_the_byte_cap() {
         let mut room = RoomState::new(RoomSettings::default());
         room.context_tokens = Some(summary::CONTEXT_SUMMARY_TOKENS);
-        assert_eq!(room.summary_due(), None, "nothing to summarize yet");
+        assert_eq!(
+            room.summary_due(ModelAuth::ApiKey),
+            None,
+            "nothing to summarize yet"
+        );
 
         room.append_turn(WireFormat::Responses, vec![serde_json::json!({"turn": 1})]);
         room.context_tokens = Some(summary::CONTEXT_SUMMARY_TOKENS - 1);
-        assert_eq!(room.summary_due(), None);
+        assert_eq!(room.summary_due(ModelAuth::ApiKey), None);
         room.context_tokens = None;
-        assert_eq!(room.summary_due(), None);
+        assert_eq!(room.summary_due(ModelAuth::ApiKey), None);
         room.context_tokens = Some(summary::CONTEXT_SUMMARY_TOKENS);
-        assert_eq!(room.summary_due(), Some(summary::Trigger::TokenBudget));
+        assert_eq!(
+            room.summary_due(ModelAuth::ApiKey),
+            Some(summary::Trigger::TokenBudget)
+        );
 
-        room.context_tokens = None;
+        assert_eq!(room.summary_due(ModelAuth::ChatGpt), None);
         room.append_turn(
             WireFormat::Responses,
             vec![serde_json::json!({ "content": "x".repeat(MAX_HISTORY_BYTES) })],
         );
-        assert_eq!(room.summary_due(), Some(summary::Trigger::HistoryBytes));
+        assert_eq!(
+            room.summary_due(ModelAuth::ChatGpt),
+            Some(summary::Trigger::HistoryBytes)
+        );
+        room.context_tokens = None;
+        assert_eq!(
+            room.summary_due(ModelAuth::ApiKey),
+            Some(summary::Trigger::HistoryBytes)
+        );
 
         room.settings.mode = ChatMode::Message;
-        assert_eq!(room.summary_due(), None, "message mode is never summarized");
+        assert_eq!(
+            room.summary_due(ModelAuth::ApiKey),
+            None,
+            "message mode is never summarized"
+        );
     }
 
     #[test]

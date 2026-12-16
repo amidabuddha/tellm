@@ -11,15 +11,17 @@
 use crate::cost::format_tokens;
 use crate::rooms::MAX_HISTORY_BYTES;
 
-/// A conversation's token budget, the same for every provider: once a reply
-/// shows the chat's context at this size, tellm summarizes the chat into a
-/// new one right after delivering that reply, while the provider's cache
+/// Outside ChatGPT plan mode, once a reply shows the chat's context at
+/// this size, tellm summarizes the chat into a new one right after
+/// delivering that reply, while the provider's cache
 /// still holds it. Chosen from what the providers document (checked
 /// 2026-11-19):
 /// - Anthropic's server-side compaction starts at 150,000 input tokens by
 ///   default (platform.claude.com, compaction at a token threshold).
-/// - OpenAI's compaction examples use `compact_threshold: 200000`
-///   (developers.openai.com, compaction).
+/// - OpenAI's compaction examples use `compact_threshold: 200000`.
+///   There is no prescribed threshold for the plan route (checked
+///   2026-12-16 against developers.openai.com, compaction, GPT-6.3 Astra
+///   and Sign in with ChatGPT preview limitations).
 /// - The lowest long-context price step among the presets is Grok 4.7's:
 ///   a prompt of 200K tokens or more bills the whole request at the higher
 ///   rate (docs.x.ai, Grok 4.7). GPT-6.3 Astra's starts above 272K input

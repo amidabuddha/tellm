@@ -218,7 +218,9 @@ unavailable and offers only Upgrade or Cancel.
 
 `/websearch` uses OpenAI's own search. `/imagegen` isn't available on the
 plan. Use a model with an API key for images. Each reply shows its token
-usage and the totals for this chat.
+usage and the totals for this chat. The plan has no 150k summary trigger.
+Use `/summary` to carry a long conversation into a fresh chat. The 4 MiB
+history cap and OpenAI's context and usage limits still apply.
 
 When the plan's usage limit is reached, the bot says at what time and links
 ChatGPT's usage page; OpenAI gives no reset time. The chat pauses: tellm
@@ -486,8 +488,9 @@ final word.
   - On `localhost:11434`, tellm starts `ollama serve` when needed. On exit it
     unloads the models it used and stops the server it started.
   - Images go only to models that `ollama show` lists with `vision`.
-- **Conversation size:** a chat is summarized into a fresh one at 150k tokens
-  or 4 MiB of history. `/summary` does it at any time.
+- **Conversation size:** tellm summarizes a chat into a fresh one at 4 MiB
+  of history. Outside the ChatGPT plan it also does this at 150k context
+  tokens. `/summary` does it at any time.
 - **Attachments:** up to 20 MiB.
 - **Edited messages:** ignored, so an edit never costs a second request.
 

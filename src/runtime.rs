@@ -2587,7 +2587,13 @@ async fn run_model_turn(
                     }
                     // Even an undelivered reply was committed, so the bound
                     // applies either way.
-                    let bounded = keep_chat_within_budget(chat_id, handles, cancelled).await;
+                    let bounded = keep_chat_within_budget(
+                        chat_id,
+                        handles,
+                        cancelled,
+                        prepared.model_config.auth,
+                    )
+                    .await;
                     delivered.and(bounded)
                 }
                 _ => Ok(()),
@@ -2677,10 +2683,11 @@ async fn keep_chat_within_budget(
     chat_id: i64,
     handles: &RuntimeHandles,
     cancelled: &AtomicBool,
+    auth: tellm_config::ModelAuth,
 ) -> Result<(), String> {
     let due = {
         let rooms = handles.rooms.lock().await;
-        rooms.get(chat_id).and_then(RoomState::summary_due)
+        rooms.get(chat_id).and_then(|room| room.summary_due(auth))
     };
     // Telegram failures here are reported, never allowed to skip a step:
     // the prune below is what keeps the next request under the cap.
@@ -6938,7 +6945,11 @@ mod tests {
         let room = rooms.get(42).unwrap();
         assert_eq!(room.failed_summaries, 2);
         assert_eq!(room.context_tokens, Some(154_000));
-        assert_eq!(room.summary_due(), None, "no third attempt on its own");
+        assert_eq!(
+            room.summary_due(tellm_config::ModelAuth::ApiKey),
+            None,
+            "no third attempt on its own"
+        );
         drop(rooms);
         let sent = sent_texts(&telegram);
         assert!(sent.last().unwrap().contains("won't try again"), "{sent:?}");
@@ -6979,7 +6990,10 @@ mod tests {
         assert_eq!(room.history.len(), 2);
         assert_eq!(room.summary, None);
         assert_eq!(room.context_tokens, Some(151_000));
-        assert_eq!(room.summary_due(), Some(summary::Trigger::TokenBudget));
+        assert_eq!(
+            room.summary_due(tellm_config::ModelAuth::ApiKey),
+            Some(summary::Trigger::TokenBudget)
+        );
         drop(rooms);
 
         let sent = sent_texts(&telegram);
@@ -7073,7 +7087,6 @@ mod tests {
         config.telegram.chats.keys().copied().collect()
     }
 
-    /// These chats approved with their default access, and these owners.
     /// Handles on a plan model, "plan", whose replies stop at the usage
     /// limit while `limited` is set, and a second model, "neon".
     async fn plan_handles(
@@ -7145,6 +7158,63 @@ mod tests {
                 (model.clone(), text)
             })
             .collect()
+    }
+
+    #[tokio::test]
+    async fn a_plan_chat_keeps_history_above_the_api_budget_until_a_manual_summary() {
+        let telegram = telegram_mock();
+        let provider = MockHttpServer::start(Vec::new());
+        let (mut handles, _, sent) = plan_handles(&telegram, &provider).await;
+        let log = Arc::clone(&sent);
+        handles.dispatch = Arc::new(move |model, request| {
+            log.lock().unwrap().push((model.model_name, request));
+            Box::pin(async {
+                Ok(main_reply(
+                    "Answer",
+                    serde_json::json!({"turn": 1}),
+                    160_000,
+                    500,
+                    &[],
+                ))
+            })
+        });
+        let cancelled = AtomicBool::new(false);
+        for text in ["first", "second", "/cost", "/summary"] {
+            handle_allowed_message(42, text_message(text), &handles, &cancelled)
+                .await
+                .unwrap();
+        }
+        let calls = sent.lock().unwrap().clone();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[1].1.history, vec![serde_json::json!({"turn": 1})]);
+        assert_eq!(calls[2].1.history.len(), 2);
+        let texts = sent_texts(&telegram);
+        assert_eq!(texts.len(), 3, "{texts:?}");
+        let summaries = request_bodies(&telegram, "sendMessage");
+        let detail = summaries[0]["text"].as_str().unwrap();
+        assert!(
+            texts[1].contains("This chat · 320k in · 1k out"),
+            "{texts:?}"
+        );
+        assert!(
+            detail.contains("Last context estimate ≈ 160.5k tokens"),
+            "{detail}"
+        );
+        assert!(detail.contains("[models.plan.price]"), "{detail}");
+        assert!(
+            texts[2].contains("This chat · 480k in · 1.5k out"),
+            "{texts:?}"
+        );
+        for text in texts.iter().map(String::as_str).chain([detail]) {
+            assert!(
+                !text.contains("150k") && !text.contains("no price set") && !text.contains('$'),
+                "{text}"
+            );
+        }
+        let rooms = handles.rooms.lock().await;
+        let room = rooms.get(42).unwrap();
+        assert_eq!(room.summary.as_deref(), Some("Answer"));
+        assert_eq!(room.cost, cost::ChatCost::default());
     }
 
     #[tokio::test]

@@ -688,9 +688,10 @@ calls a billing API and never fetches prices.
   as a lower bound, shown as `≥`, until a later reply measures it again; a
   lower bound at the budget still triggers the summary. Gemini's grounding
   bills none of the retrieved results, so its replies measure as usual, and
-  a research turn's model never searches itself. When the size reaches `CONTEXT_SUMMARY_TOKENS` (150,000), or the
-  history passes the 4 MiB cap, tellm sends a short notice and runs the
-  summary right after delivering that reply, while the provider's cache
+  a research turn's model never searches itself. When the size reaches
+  `CONTEXT_SUMMARY_TOKENS` (150,000) outside the ChatGPT plan, or the
+  history passes the 4 MiB cap on any route, tellm sends a short notice
+  and runs the summary right after delivering that reply, while the provider's cache
   still holds the conversation. It runs in the chat's worker, so the next
   message waits for it. If it fails, the history stays, and the check runs
   again after the next reply. Each attempt resends the whole conversation,
@@ -698,8 +699,12 @@ calls a billing API and never fetches prices.
   conversation tellm stops summarizing it on its own and says so; `/new
   summary` still tries on request, and a new conversation starts the count
   again. A history over the byte cap is still pruned.
-- The budget is one constant for every provider, with no per-model or
-  config setting (checked 2026-11-19). Anthropic's server-side compaction
+- The ChatGPT plan has no token-triggered summary. OpenAI's compaction
+  example gives a sample setting for server-side compaction, and the plan
+  preview specifies no recommended threshold. A plan chat can still use
+  `/summary` and the history byte cap. Its provider's context and usage
+  limits still apply.
+- Other routes share one token budget. Anthropic's server-side compaction
   starts at 150,000 input tokens by default, and OpenAI's compaction
   examples use `compact_threshold: 200000`. The lowest long-context price
   step among the presets is Grok 4.7's: a prompt of 200K tokens or more
