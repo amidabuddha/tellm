@@ -178,6 +178,9 @@ pub(crate) struct TurnError {
     pub(crate) message: String,
     pub(crate) context_window: bool,
     pub(crate) usage_limit: bool,
+    /// A transport or temporary service failure can keep an existing
+    /// pause waiting. It never starts one.
+    pub(crate) temporary: bool,
 }
 
 impl From<String> for TurnError {
@@ -186,6 +189,7 @@ impl From<String> for TurnError {
             message,
             context_window: false,
             usage_limit: false,
+            temporary: false,
         }
     }
 }
@@ -195,9 +199,29 @@ impl From<ProviderError> for TurnError {
         Self {
             context_window: matches!(error, ProviderError::ContextWindowExceeded { .. }),
             usage_limit: matches!(error, ProviderError::UsageLimit { .. }),
+            temporary: match &error {
+                ProviderError::Http(_)
+                | ProviderError::Api {
+                    status: 500..=599, ..
+                } => true,
+                // A failed stream can carry a service error inside HTTP 200.
+                ProviderError::Api {
+                    status: 200,
+                    message,
+                } => temporary_plan_error(message),
+                _ => false,
+            },
             message: error.to_string(),
         }
     }
+}
+
+// Checked 2026-12-16 against developers.openai.com, Sign in with
+// ChatGPT, Errors and recovery. An interrupted stream is local to tellm.
+fn temporary_plan_error(message: &str) -> bool {
+    message.contains("subscription_sharing_usage_unavailable")
+        || message.contains("subscription_sharing_user_unavailable")
+        || message.contains("stream ended before the reply finished")
 }
 
 /// The room's model can change after a toggle was accepted, so a capability
@@ -237,10 +261,7 @@ pub(crate) fn provider_error_reply(error: &TurnError) -> String {
     } else if message.contains("subscription_sharing_invalid_user") {
         reply
             .push_str("\nTip: run tellm chatgpt login in a terminal on the computer running tellm");
-    } else if message.contains("subscription_sharing_usage_unavailable")
-        || message.contains("subscription_sharing_user_unavailable")
-        || message.contains("stream ended before the reply finished")
-    {
+    } else if temporary_plan_error(message) {
         reply.push_str("\nTip: send the message again in a minute");
     } else if message.contains("image media type") {
         reply.push_str(

@@ -1326,22 +1326,26 @@ The chat's worker (§ Runtime model) pauses a conversation whose turn
 stopped at the plan's usage limit; `usage_pause` holds the state, in memory
 only, so a restart drops a pause and what it held.
 
-- The failed turn is rolled back like any other and records the limit on
-  the room instead of replying. The worker takes it and tells the chat once:
+- The failed turn is rolled back like any other and returns the limit and
+  the room's generation directly to the worker. It tells the chat once:
   the local time, ChatGPT's usage page, the retry schedule, and what
   commands do meanwhile.
 - The stopped message is sent again every 15 minutes; the worker waits for
-  the next try instead of idling out. A failed try stays quiet. After 24
-  tries (six hours) the chat gives up, says so, and drops what it held.
+  the next try instead of idling out. A repeated limit, transport failure
+  or temporary service error keeps the queue and quietly counts as one
+  try. After 24 tries (six hours) the chat gives up, says so, and drops
+  what it held.
 - Messages sent meanwhile wait behind the stopped one, in order, after the
   album and split-text gathering every message gets; the first gets one
   notice with the next try's time. At most 32 wait; more are dropped with
   one notice. Commands, button presses and answers to tellm's prompts run
   at once.
-- When a try gets past the limit, its reply (or other error) goes out, the
-  chat is told usage is back, and the held messages follow in order. A
-  later message that hits the limit again starts a new pause holding the
-  rest.
+- Only a delivered model reply earns the recovery notice. A permanent
+  provider error or a delivery failure is reported and ends the pause
+  without claiming recovery or retrying a committed turn. In either case
+  the held messages follow in order. A later message that hits the limit
+  again starts a new pause holding the rest. A reset during a retry
+  invalidates the reply and drops the queue with the old conversation.
 - A command that changes the room's model (`/model`, a pin) ends the pause:
   the new model answers the stopped message, and the held ones are dropped
   with a notice. A command that starts a new conversation (`/new`, `/role`,

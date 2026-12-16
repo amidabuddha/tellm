@@ -226,7 +226,9 @@ When the plan's usage limit is reached, the bot says at what time and links
 ChatGPT's usage page; OpenAI gives no reset time. The chat pauses: tellm
 tries the stopped message again every 15 minutes for up to six hours, and
 messages you send meanwhile wait and are answered in order once it gets
-through. Commands still work. `/model` to another model answers the stopped
+through. Temporary connection and service failures keep the queue on that
+same timer. Only a delivered reply triggers the recovery notice. Commands
+still work. `/model` to another model answers the stopped
 message right away and drops the ones that waited; `/new` drops them all. A
 restart of tellm drops a pause.
 

@@ -86,8 +86,8 @@ impl Pause {
         ))
     }
 
-    /// Counts a try that hit the limit again and schedules the next one, or
-    /// says to give up after [`MAX_TRIES`].
+    /// Counts a limited or temporarily unavailable try and schedules the
+    /// next one, or says to give up after [`MAX_TRIES`].
     pub(crate) fn tried(&mut self) -> AfterTry {
         self.tries += 1;
         if self.tries >= MAX_TRIES {
@@ -158,7 +158,7 @@ pub(crate) fn resumed_notice(waiting: usize) -> String {
 
 pub(crate) fn gave_up_notice(waiting: usize) -> String {
     format!(
-        "Gave up at {}: the ChatGPT plan limit still applied after {} hours, so {}. \
+        "Gave up at {}: ChatGPT couldn't answer after {} hours of retries, so {}. \
          Send again later, or /model to another model.",
         local_clock(SystemTime::now()),
         RETRY_EVERY.as_secs() * u64::from(MAX_TRIES) / 3600,

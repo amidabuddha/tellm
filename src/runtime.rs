@@ -1209,17 +1209,8 @@ fn spawn_chat_worker(
             // before it can swallow a fresh message or act on a new command.
             if let Some(paused) = pause.take() {
                 let origin = handles.for_message(&paused.stopped);
-                let (model, generation) = room_conversation(chat_id, &handles).await;
-                pause = reconcile_pause(
-                    chat_id,
-                    paused,
-                    &origin,
-                    &worker_cancelled,
-                    &mut ready,
-                    model,
-                    generation,
-                )
-                .await;
+                pause =
+                    reconcile_pause(chat_id, paused, &origin, &worker_cancelled, &mut ready).await;
             }
             let handles = handles.for_message(&message);
             if let Some(paused) = pause.as_mut()
@@ -1230,11 +1221,9 @@ fn spawn_chat_worker(
                 }
                 continue;
             }
-            let handled = message.clone();
-            handle_worker_message(chat_id, message, &handles, &worker_cancelled).await;
-            pause = after_message(
+            pause = process_message(
                 chat_id,
-                handled,
+                message,
                 pause,
                 &handles,
                 &worker_cancelled,
@@ -1268,6 +1257,20 @@ fn spawn_chat_worker(
     }
 }
 
+/// Only a delivered model reply demonstrates that a paused chat recovered.
+/// A failed conversation carries the generation left by its rollback so a
+/// later terminal reset cannot be mistaken for part of that turn.
+#[derive(Debug)]
+enum MessageOutcome {
+    Handled,
+    Answered,
+    Superseded,
+    Failed {
+        error: model_turn::TurnError,
+        generation: u64,
+    },
+}
+
 /// Handles one message in its chat's worker; a failure that escaped the
 /// handler is logged and told to the chat.
 async fn handle_worker_message(
@@ -1275,19 +1278,23 @@ async fn handle_worker_message(
     message: IncomingMessage,
     handles: &RuntimeHandles,
     cancelled: &AtomicBool,
-) {
-    if let Err(error) = handle_allowed_message(chat_id, message, handles, cancelled).await {
-        log::warn!(
-            target: "tellm::dispatcher",
-            "chat dispatch failed chat_id={chat_id} error={error:?}"
-        );
-        notify(
-            chat_id,
-            handles,
-            cancelled,
-            &format!("tellm error: {error}"),
-        )
-        .await;
+) -> MessageOutcome {
+    match handle_allowed_message(chat_id, message, handles, cancelled).await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            log::warn!(
+                target: "tellm::dispatcher",
+                "chat dispatch failed chat_id={chat_id} error={error:?}"
+            );
+            notify(
+                chat_id,
+                handles,
+                cancelled,
+                &format!("tellm error: {error}"),
+            )
+            .await;
+            MessageOutcome::Handled
+        }
     }
 }
 
@@ -1295,16 +1302,6 @@ async fn notify(chat_id: i64, handles: &RuntimeHandles, cancelled: &AtomicBool, 
     if worker_can_reply(chat_id, handles, cancelled).await {
         let _ = handles.telegram.send_message(chat_id, text).await;
     }
-}
-
-/// The usage limit the last conversation turn stopped at, if it did.
-async fn take_usage_limit(chat_id: i64, handles: &RuntimeHandles) -> Option<String> {
-    handles
-        .rooms
-        .lock()
-        .await
-        .get_mut(chat_id)
-        .and_then(|room| room.usage_limited.take())
 }
 
 /// The room's model and conversation, which a pause compares with the ones
@@ -1319,11 +1316,8 @@ async fn room_conversation(chat_id: i64, handles: &RuntimeHandles) -> (String, u
     )
 }
 
-/// What the chat's pause becomes after a handled message: a turn that hit
-/// the usage limit starts one, holding what was ready behind it; while one
-/// runs, a `/model` switch hands the stopped message to the new model and
-/// drops the rest, and a new conversation drops them all.
-async fn after_message(
+/// Handle a new message or command. Only a usage limit starts a pause.
+async fn process_message(
     chat_id: i64,
     message: IncomingMessage,
     pause: Option<usage_pause::Pause>,
@@ -1331,11 +1325,22 @@ async fn after_message(
     cancelled: &AtomicBool,
     ready: &mut VecDeque<IncomingMessage>,
 ) -> Option<usage_pause::Pause> {
-    let limited = take_usage_limit(chat_id, handles).await;
-    let (model_key, generation) = room_conversation(chat_id, handles).await;
-    match (pause, limited) {
-        (None, None) => None,
-        (None, Some(error)) => {
+    let outcome = handle_worker_message(chat_id, message.clone(), handles, cancelled).await;
+    if let MessageOutcome::Failed { error, generation } = outcome {
+        if error.usage_limit {
+            let (model_key, current) = room_conversation(chat_id, handles).await;
+            if generation != current {
+                return None;
+            }
+            // Text that looked like a command reached the model and stopped
+            // at the limit too. It waits with the rest.
+            if let Some(mut paused) = pause {
+                paused.generation = generation;
+                if let Some(notice) = paused.hold(message) {
+                    notify(chat_id, handles, cancelled, &notice).await;
+                }
+                return Some(paused);
+            }
             log::info!(
                 target: "tellm::model",
                 "usage limit; chat paused chat_id={chat_id} model={model_key}"
@@ -1344,32 +1349,25 @@ async fn after_message(
                 chat_id,
                 handles,
                 cancelled,
-                &usage_pause::paused_notice(&error),
+                &usage_pause::paused_notice(&error.message),
             )
             .await;
-            Some(usage_pause::Pause::new(
+            return Some(usage_pause::Pause::new(
                 message,
                 std::mem::take(ready),
                 model_key,
                 generation,
-            ))
+            ));
         }
-        // Text that looked like a command reached the model and stopped at
-        // the limit too; it waits with the rest.
-        (Some(mut paused), Some(_)) => {
-            paused.generation = generation;
-            if let Some(notice) = paused.hold(message) {
-                notify(chat_id, handles, cancelled, &notice).await;
-            }
-            Some(paused)
-        }
-        (Some(paused), None) => {
-            reconcile_pause(
-                chat_id, paused, handles, cancelled, ready, model_key, generation,
-            )
-            .await
-        }
+        notify(
+            chat_id,
+            handles,
+            cancelled,
+            &model_turn::provider_error_reply(&error),
+        )
+        .await;
     }
+    reconcile_pause(chat_id, pause?, handles, cancelled, ready).await
 }
 
 /// Ends a pause whose room changed under it: another model answers the
@@ -1381,9 +1379,8 @@ async fn reconcile_pause(
     handles: &RuntimeHandles,
     cancelled: &AtomicBool,
     ready: &mut VecDeque<IncomingMessage>,
-    model_key: String,
-    generation: u64,
 ) -> Option<usage_pause::Pause> {
+    let (model_key, generation) = room_conversation(chat_id, handles).await;
     if model_key != paused.model_key {
         let notice = usage_pause::switched_notice(&model_key, paused.held_count());
         notify(chat_id, handles, cancelled, &notice).await;
@@ -1398,9 +1395,8 @@ async fn reconcile_pause(
     Some(paused)
 }
 
-/// Sends the stopped message again. Past the limit, the pause ends and the
-/// messages that waited follow; at it, the chat waits for the next try, or
-/// gives up after the last.
+/// A temporary failure keeps the stopped message and its queue on the
+/// same bounded timer. Never send an already committed turn a second time.
 async fn try_paused_message(
     chat_id: i64,
     paused: usage_pause::Pause,
@@ -1411,31 +1407,41 @@ async fn try_paused_message(
     // Notices go where the stopped message was asked, such as its topic.
     let handles = &handles.for_message(&paused.stopped);
     // A terminal `reset` reaches the room without a message in this chat.
-    let (model_key, generation) = room_conversation(chat_id, handles).await;
-    let mut paused = reconcile_pause(
-        chat_id, paused, handles, cancelled, ready, model_key, generation,
-    )
-    .await?;
-    handle_worker_message(chat_id, paused.stopped.clone(), handles, cancelled).await;
-    if take_usage_limit(chat_id, handles).await.is_none() {
-        log::info!(target: "tellm::model", "usage limit passed; chat resumed chat_id={chat_id}");
-        let notice = usage_pause::resumed_notice(paused.held_count());
-        notify(chat_id, handles, cancelled, &notice).await;
-        ready.extend(paused.into_held());
-        return None;
-    }
-    // A failed turn that changed the room's wire format restores it with a
-    // new generation.
-    paused.generation = room_conversation(chat_id, handles).await.1;
-    match paused.tried() {
-        usage_pause::AfterTry::Wait => Some(paused),
-        usage_pause::AfterTry::GiveUp => {
-            log::info!(target: "tellm::model", "usage limit; chat gave up chat_id={chat_id}");
+    let mut paused = reconcile_pause(chat_id, paused, handles, cancelled, ready).await?;
+    match handle_worker_message(chat_id, paused.stopped.clone(), handles, cancelled).await {
+        MessageOutcome::Answered => {
+            log::info!(target: "tellm::model", "usage limit passed; chat resumed chat_id={chat_id}");
+            let notice = usage_pause::resumed_notice(paused.held_count());
+            notify(chat_id, handles, cancelled, &notice).await;
+        }
+        MessageOutcome::Failed { error, generation } if error.usage_limit || error.temporary => {
+            paused.generation = generation;
+            if paused.tried() == usage_pause::AfterTry::Wait {
+                return Some(paused);
+            }
+            log::info!(target: "tellm::model", "plan retry limit reached chat_id={chat_id}");
             let notice = usage_pause::gave_up_notice(paused.held_count());
             notify(chat_id, handles, cancelled, &notice).await;
-            None
+            return None;
         }
+        MessageOutcome::Superseded => {
+            let notice = usage_pause::reset_notice(paused.held_count());
+            notify(chat_id, handles, cancelled, &notice).await;
+            return None;
+        }
+        MessageOutcome::Failed { error, .. } => {
+            notify(
+                chat_id,
+                handles,
+                cancelled,
+                &model_turn::provider_error_reply(&error),
+            )
+            .await;
+        }
+        MessageOutcome::Handled => {}
     }
+    ready.extend(paused.into_held());
+    None
 }
 
 /// Lowers the counter by `n`, stopping at zero.
@@ -1535,9 +1541,11 @@ async fn handle_allowed_message(
     message: IncomingMessage,
     handles: &RuntimeHandles,
     cancelled: &AtomicBool,
-) -> Result<(), String> {
+) -> Result<MessageOutcome, String> {
     if let Some(query_id) = message.button_press.clone() {
-        return handle_button(chat_id, message, &query_id, handles, cancelled).await;
+        return handle_button(chat_id, message, &query_id, handles, cancelled)
+            .await
+            .map(|()| MessageOutcome::Handled);
     }
     let message = match prompts::answered_command(&message, handles.bot_user_id) {
         Some(command) => IncomingMessage {
@@ -1563,11 +1571,11 @@ async fn handle_allowed_message(
                 if worker_can_reply(chat_id, handles, cancelled).await {
                     sync_menus(chat_id, handles).await;
                 }
-                return handled;
+                return handled.map(|()| MessageOutcome::Handled);
             }
             Route::Ignore => {
                 log_update_route(&message, UpdateKind::Message, UpdateRoute::Ignored);
-                return Ok(());
+                return Ok(MessageOutcome::Handled);
             }
             Route::UserMessage => {}
         }
@@ -1582,12 +1590,12 @@ async fn handle_allowed_message(
         if kind == ChatKind::PrivateGroup {
             announce_newcomers(chat_id, &message, handles, cancelled).await;
         }
-        return Ok(());
+        return Ok(MessageOutcome::Handled);
     }
     if kind == ChatKind::SharedGroup {
         if !groups::is_addressed(&message, handles.bot()) {
             log_update_route(&message, UpdateKind::Message, UpdateRoute::Ignored);
-            return Ok(());
+            return Ok(MessageOutcome::Handled);
         }
         log_update_route(&message, UpdateKind::Message, UpdateRoute::Model);
         let message = groups::standalone(message, handles.bot());
@@ -2473,7 +2481,7 @@ async fn handle_model_message(
     message: IncomingMessage,
     handles: &RuntimeHandles,
     cancelled: &AtomicBool,
-) -> Result<(), String> {
+) -> Result<MessageOutcome, String> {
     run_model_turn(chat_id, message, handles, cancelled, TurnKind::Conversation).await
 }
 
@@ -2483,14 +2491,14 @@ async fn run_model_turn(
     handles: &RuntimeHandles,
     cancelled: &AtomicBool,
     kind: TurnKind,
-) -> Result<(), String> {
+) -> Result<MessageOutcome, String> {
     let message_id = message.message_id;
     let input = model_turn::content_parts_from_message(&handles.telegram, &message).await?;
     if input.is_empty() {
-        return Ok(());
+        return Ok(MessageOutcome::Handled);
     }
     if !worker_can_reply(chat_id, handles, cancelled).await {
-        return Ok(());
+        return Ok(MessageOutcome::Superseded);
     }
 
     let prepared = match kind {
@@ -2526,14 +2534,14 @@ async fn run_model_turn(
             done.research,
         ),
         // The chat was reset, revoked or shut down during research.
-        Ok(None) => return Ok(()),
+        Ok(None) => return Ok(MessageOutcome::Superseded),
         Err(error) => (Err(error), None),
     };
 
     match response {
         Ok(mut response) => {
             if !worker_can_reply(chat_id, handles, cancelled).await {
-                return Ok(());
+                return Ok(MessageOutcome::Superseded);
             }
             let turn_items = std::mem::take(&mut response.turn_items);
             let mut reply_cost = cost::ReplyCost::for_model(response.usage, &prepared.model_config);
@@ -2599,7 +2607,7 @@ async fn run_model_turn(
                         model_turn::send_response(&handles.telegram, target, response, cost_line)
                             .await;
                     if kind == TurnKind::Standalone {
-                        return delivered;
+                        return delivered.map(|()| MessageOutcome::Answered);
                     }
                     // Even an undelivered reply was committed, so the bound
                     // applies either way.
@@ -2610,43 +2618,41 @@ async fn run_model_turn(
                         prepared.model_config.auth,
                     )
                     .await;
-                    delivered.and(bounded)
+                    delivered.and(bounded).map(|()| MessageOutcome::Answered)
                 }
-                _ => Ok(()),
+                _ => Ok(MessageOutcome::Superseded),
             }
         }
         Err(error) => {
-            // A conversation stopped by a usage limit is paused by its
-            // worker, which tells the chat; a standalone turn just replies.
-            let pauses = error.usage_limit && kind == TurnKind::Conversation;
             let restored = {
                 let mut rooms = handles.rooms.lock().await;
-                if let Some(room) = rooms.get_mut(chat_id) {
-                    let restored = room.restore_failed_turn(prepared.generation, prepared.rollback);
-                    if restored && pauses {
-                        room.usage_limited = Some(error.message.clone());
-                    }
-                    restored
-                } else {
-                    false
-                }
+                rooms.get_mut(chat_id).and_then(|room| {
+                    room.restore_failed_turn(prepared.generation, prepared.rollback)
+                        .then(|| room.generation())
+                })
             };
-            // This reply IS the error handling — returning Err here would
-            // make the chat worker send a second "tellm error" message for
-            // the same failure.
             log::warn!(
                 target: "tellm::model",
                 "call failed chat_id={chat_id} context_window={} error={:?}",
                 error.context_window,
                 error.message
             );
-            if restored && !pauses && worker_can_reply(chat_id, handles, cancelled).await {
-                let _ = handles
-                    .telegram
-                    .send_message(chat_id, &model_turn::provider_error_reply(&error))
+            match (kind, restored) {
+                (_, None) => Ok(MessageOutcome::Superseded),
+                (TurnKind::Conversation, Some(generation)) => {
+                    Ok(MessageOutcome::Failed { error, generation })
+                }
+                (TurnKind::Standalone, Some(_)) => {
+                    notify(
+                        chat_id,
+                        handles,
+                        cancelled,
+                        &model_turn::provider_error_reply(&error),
+                    )
                     .await;
+                    Ok(MessageOutcome::Handled)
+                }
             }
-            Ok(())
         }
     }
 }
@@ -6815,6 +6821,7 @@ mod tests {
             message: "too long".to_string(),
             context_window: true,
             usage_limit: false,
+            temporary: false,
         }
     }
 
@@ -7246,8 +7253,7 @@ mod tests {
         let mut ready = VecDeque::new();
 
         let first = text_message("first");
-        handle_worker_message(42, first.clone(), &handles, &cancelled).await;
-        let mut pause = after_message(42, first, None, &handles, &cancelled, &mut ready)
+        let mut pause = process_message(42, first, None, &handles, &cancelled, &mut ready)
             .await
             .expect("the limit pauses the chat");
         let texts = sent_texts(&telegram);
@@ -7293,6 +7299,129 @@ mod tests {
         );
     }
 
+    async fn pause_with_waiting_message(handles: &RuntimeHandles) -> usage_pause::Pause {
+        let first = text_message("first");
+        let cancelled = AtomicBool::new(false);
+        let mut pause = process_message(42, first, None, handles, &cancelled, &mut VecDeque::new())
+            .await
+            .expect("the limit pauses the chat");
+        pause.hold(text_message("waiting"));
+        pause
+    }
+
+    #[tokio::test]
+    async fn temporary_failures_during_a_plan_retry_keep_the_queue_until_a_real_answer() {
+        let telegram = telegram_mock();
+        let provider = MockHttpServer::start_stalled();
+        let (mut handles, limited, _) = plan_handles(&telegram, &provider).await;
+        let cancelled = AtomicBool::new(false);
+        let mut ready = VecDeque::new();
+        let pause = pause_with_waiting_message(&handles).await;
+
+        let working = handles.dispatch.clone();
+        let url = provider.base_url().to_string();
+        handles.dispatch = Arc::new(move |_, _| {
+            let request = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .get(&url)
+                .timeout(Duration::from_millis(50));
+            Box::pin(async move {
+                let error = request.send().await.unwrap_err();
+                assert!(error.is_timeout());
+                Err(tellm_core::ProviderError::Http(error).into())
+            })
+        });
+        let pause = try_paused_message(42, pause, &handles, &cancelled, &mut ready)
+            .await
+            .expect("a transport failure cannot establish that the plan is back");
+        handles.dispatch = Arc::new(|_, _| {
+            Box::pin(async {
+                Err(tellm_core::ProviderError::Api {
+                    status: 503,
+                    message: "service unavailable".into(),
+                }
+                .into())
+            })
+        });
+        let pause = try_paused_message(42, pause, &handles, &cancelled, &mut ready)
+            .await
+            .expect("a temporary service failure also waits");
+        assert_eq!(sent_texts(&telegram).len(), 1);
+        assert!(ready.is_empty());
+        assert_eq!(pause.held_count(), 1);
+
+        limited.store(false, Ordering::Release);
+        handles.dispatch = working;
+        assert!(
+            try_paused_message(42, pause, &handles, &cancelled, &mut ready)
+                .await
+                .is_none()
+        );
+        let texts = sent_texts(&telegram);
+        assert!(texts[1].contains("answers: first"), "{texts:?}");
+        assert!(texts[2].contains("usage is back"), "{texts:?}");
+        assert_eq!(ready.pop_front().unwrap().text.as_deref(), Some("waiting"));
+    }
+
+    #[tokio::test]
+    async fn a_permanent_retry_error_is_reported_without_claiming_recovery() {
+        let telegram = telegram_mock();
+        let provider = MockHttpServer::start(Vec::new());
+        let (mut handles, _, _) = plan_handles(&telegram, &provider).await;
+        let cancelled = AtomicBool::new(false);
+        let mut ready = VecDeque::new();
+        let pause = pause_with_waiting_message(&handles).await;
+        handles.dispatch = Arc::new(|_, _| {
+            Box::pin(async {
+                Err(tellm_core::ProviderError::Refusal("can't answer".into()).into())
+            })
+        });
+        assert!(
+            try_paused_message(42, pause, &handles, &cancelled, &mut ready)
+                .await
+                .is_none()
+        );
+        let texts = sent_texts(&telegram);
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(texts[1].contains("can't answer"), "{texts:?}");
+        assert_eq!(ready.pop_front().unwrap().text.as_deref(), Some("waiting"));
+    }
+
+    #[tokio::test]
+    async fn a_reset_during_a_retry_discards_the_reply_and_the_old_queue() {
+        let telegram = telegram_mock();
+        let provider = MockHttpServer::start(Vec::new());
+        let (mut handles, _, _) = plan_handles(&telegram, &provider).await;
+        let cancelled = AtomicBool::new(false);
+        let mut ready = VecDeque::new();
+        let pause = pause_with_waiting_message(&handles).await;
+        let rooms = handles.rooms.clone();
+        handles.dispatch = Arc::new(move |_, _| {
+            let rooms = rooms.clone();
+            Box::pin(async move {
+                rooms.lock().await.reset_all_history();
+                Ok(ChatResponse {
+                    text: "obsolete".to_string(),
+                    ..ChatResponse::default()
+                })
+            })
+        });
+        assert!(
+            try_paused_message(42, pause, &handles, &cancelled, &mut ready)
+                .await
+                .is_none()
+        );
+        let texts = sent_texts(&telegram);
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(
+            texts[1].contains("and 1 later message were dropped"),
+            "{texts:?}"
+        );
+        assert!(ready.is_empty());
+    }
+
     #[tokio::test]
     async fn switching_models_while_paused_answers_the_stopped_message_and_drops_the_rest() {
         let telegram = MockHttpServer::start(
@@ -7306,16 +7435,15 @@ mod tests {
         let mut ready = VecDeque::new();
 
         let first = text_message("first");
-        handle_worker_message(42, first.clone(), &handles, &cancelled).await;
-        let mut pause = after_message(42, first, None, &handles, &cancelled, &mut ready)
+        let mut pause = process_message(42, first, None, &handles, &cancelled, &mut ready)
             .await
             .unwrap();
         pause.hold(text_message("second"));
 
         let switch = text_message("/model neon");
         assert!(usage_pause::runs_while_paused(&switch, None));
-        handle_worker_message(42, switch.clone(), &handles, &cancelled).await;
-        let after = after_message(42, switch, Some(pause), &handles, &cancelled, &mut ready).await;
+        let after =
+            process_message(42, switch, Some(pause), &handles, &cancelled, &mut ready).await;
 
         assert!(after.is_none(), "the switch ends the pause");
         let waiting: Vec<_> = ready.iter().map(|m| m.text.clone().unwrap()).collect();
@@ -7380,15 +7508,13 @@ mod tests {
         let mut ready = VecDeque::new();
 
         let first = text_message("first");
-        handle_worker_message(42, first.clone(), &handles, &cancelled).await;
-        let mut pause = after_message(42, first, None, &handles, &cancelled, &mut ready)
+        let mut pause = process_message(42, first, None, &handles, &cancelled, &mut ready)
             .await
             .unwrap();
         pause.hold(text_message("second"));
 
         let new = text_message("/new");
-        handle_worker_message(42, new.clone(), &handles, &cancelled).await;
-        let after = after_message(42, new, Some(pause), &handles, &cancelled, &mut ready).await;
+        let after = process_message(42, new, Some(pause), &handles, &cancelled, &mut ready).await;
 
         assert!(after.is_none());
         assert!(ready.is_empty());
