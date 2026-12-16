@@ -3070,6 +3070,11 @@ fn model_capabilities(config: &Config, model_key: String) -> commands::RoomCapab
 
     let (web_search, image_generation, endpoint) = match model.wire_format {
         WireFormat::Anthropic => (true, false, "Anthropic Messages"),
+        // The plan route runs web search but not image generation
+        // (DESIGN.md § ChatGPT sign-in).
+        WireFormat::Responses if model.auth == tellm_config::ModelAuth::ChatGpt => {
+            (true, false, "ChatGPT plan")
+        }
         WireFormat::Responses => {
             if tellm_openai::is_xai_endpoint(model.base_url.as_deref(), &model.model_name) {
                 (true, false, "xAI Responses")
@@ -3217,10 +3222,18 @@ async fn handle_configured_model_secret(
 ) -> Result<(), String> {
     let configured_model_secret = {
         let config = handles.config.lock().await;
-        config
-            .models
-            .get(&model_key)
-            .map(|model| model.api_key_secret.clone())
+        config.models.get(&model_key).map(|model| match model.auth {
+            tellm_config::ModelAuth::ApiKey => Ok(model.api_key_secret.clone()),
+            tellm_config::ModelAuth::ChatGpt => Err(()),
+        })
+    };
+    let configured_model_secret = match configured_model_secret {
+        Some(Err(())) => {
+            let reply = configured_plan_model_reply(&model_key);
+            return send_command_reply(handles, chat_id, &reply).await;
+        }
+        Some(Ok(secret)) => Some(secret),
+        None => None,
     };
 
     match configured_model_secret {
@@ -3317,6 +3330,12 @@ fn model_add_base_reply(already: bool, preset: &crate::wizard::ProviderPreset) -
 
 fn configured_model_base_reply(model_key: &str) -> String {
     format!("{model_key} is already configured.")
+}
+
+fn configured_plan_model_reply(model_key: &str) -> String {
+    format!(
+        "{model_key} runs on your ChatGPT plan and needs no API key. If you haven't signed in, run tellm chatgpt login in a terminal on the computer running tellm. Select it here with /model {model_key}."
+    )
 }
 
 fn configured_model_has_no_secret_reply(model_key: &str) -> String {
@@ -4528,6 +4547,12 @@ mod tests {
         let prompt = model_key_prompt_reply(&base, "mistral_api_key");
         let skipped = model_key_skipped_reply("mistral");
         let stored = model_key_stored_reply("mistral", secrets::SecretDestination::CredentialsFile);
+        let plan = configured_plan_model_reply("astra");
+        assert!(
+            plan.contains("tellm chatgpt login") && plan.contains("/model astra"),
+            "{plan}"
+        );
+        assert!(!plan.contains("api_key_secret"), "{plan}");
         let no_secret = configured_model_has_no_secret_reply("ollama");
 
         assert!(base.contains("mistral is already configured"), "{base}");
@@ -6111,6 +6136,20 @@ mod tests {
         assert_eq!(note, None, "a model that supports both keeps both");
         assert!(room.settings.web_search && room.settings.image_generation);
 
+        let mut plan = test_model(WireFormat::Responses);
+        plan.api_key_secret = None;
+        plan.auth = tellm_config::ModelAuth::ChatGpt;
+        config.models.insert("plan".to_string(), plan);
+        let mut room = both_on();
+        let plan_note =
+            drop_unsupported_settings(&mut room, &model_capabilities(&config, "plan".to_string()));
+        assert_eq!(
+            plan_note.as_deref(),
+            Some("Image generation is now off: plan doesn't support it."),
+            "a ChatGPT plan searches but can't generate images"
+        );
+        assert!(room.settings.web_search && !room.settings.image_generation);
+
         assert_eq!(
             with_settings_note("Model set.".to_string(), note),
             "Model set."
@@ -6545,6 +6584,7 @@ mod tests {
         model_turn::TurnError {
             message: "too long".to_string(),
             context_window: true,
+            usage_limit: false,
         }
     }
 
@@ -7083,6 +7123,7 @@ mod tests {
             base_url: None,
             allow_insecure_http: false,
             api_key_secret: Some("secret".to_string()),
+            auth: tellm_config::ModelAuth::ApiKey,
             thinking: tellm_core::ThinkingLevel::default(),
             max_effort: None,
             off_effort: None,

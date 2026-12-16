@@ -529,6 +529,7 @@ mod tests {
             base_url: None,
             allow_insecure_http: false,
             api_key_secret: Some("k".to_string()),
+            auth: tellm_config::ModelAuth::ApiKey,
             thinking,
             max_effort: None,
             off_effort: None,

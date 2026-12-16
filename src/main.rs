@@ -36,7 +36,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some((command, rest)) = args.split_first()
         && command == "chatgpt"
     {
-        return chatgpt::run(rest).await;
+        return chatgpt::run(rest)
+            .await
+            .map_err(|error| -> Box<dyn std::error::Error> { error });
     }
     if !args.is_empty() {
         return run_subcommand(&args);

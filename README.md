@@ -179,14 +179,53 @@ Settings survive restarts.
 
 ### Sign in with ChatGPT (preview)
 
-`tellm chatgpt login` signs in with your ChatGPT account in the browser,
-`tellm chatgpt models` lists the models your plan offers, and
-`tellm chatgpt logout` signs out (`--forget` also drops the registration, so
-you can sign in with another account). Chats don't use the plan yet: every
-model still needs its API key.
+A model can run on your ChatGPT plan instead of an API key: its replies use
+the plan's limits, not API credit. Plan use needs a paid ChatGPT plan. On a
+Free account, OpenAI's consent page says a required permission is
+unavailable and offers only Upgrade or Cancel.
 
-Plan use needs a paid ChatGPT plan. On a Free account, OpenAI's consent page
-says a required permission is unavailable and offers only Upgrade or Cancel.
+1. Sign in, in a terminal on the computer that runs tellm (not the one
+   running the bot, if it's in the foreground):
+
+   ```sh
+   tellm chatgpt login
+   ```
+
+   It opens the browser; allow both the identity and the ChatGPT plan
+   permission. The terminal says whether plan use was allowed.
+2. List the models your plan offers:
+
+   ```sh
+   tellm chatgpt models
+   ```
+
+   Each line shows a name and, in brackets, the id to use as `model_name`.
+3. Add a model to `config.toml` with `auth = "chatgpt"` and no
+   `api_key_secret`:
+
+   ```toml
+   [models.astra-plan]
+   wire_format = "responses"
+   model_name = "gpt-6.3-astra"      # an id from `tellm chatgpt models`
+   auth = "chatgpt"
+   ```
+
+   `thinking`, `max_effort` and `off_effort` work as for any OpenAI model.
+   `base_url`, `researcher` and `price` aren't allowed.
+4. Restart tellm, then in Telegram switch a chat to it with
+   `/model astra-plan` (or make it `default_model`).
+
+`/websearch` uses OpenAI's own search. `/imagegen` isn't available on the
+plan; use a model with an API key for images. When the plan's usage limit is
+reached, the bot says at what time and links ChatGPT's usage page; OpenAI
+gives no reset time, so `/model` to another model meanwhile. Without a price
+the cost line shows token counts.
+
+`tellm chatgpt logout` signs out (`--forget` also drops the registration, so
+you can sign in with another account). The login is kept in the keychain or
+credentials.toml like an API key and renews itself; if it ends, the bot says
+to run `tellm chatgpt login` again, and the next message uses the new
+sign-in without a restart.
 
 ### config.toml
 

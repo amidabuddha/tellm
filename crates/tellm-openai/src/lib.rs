@@ -61,6 +61,25 @@
 //!   requests. The docs say nothing on replaying calls once the function is
 //!   no longer declared, so tellm sends a request without the function
 //!   through [`research_as_text`], which rewrites them as text.
+//! - ChatGPT plan (checked 2026-12-15 against developers.openai.com,
+//!   Sign in with ChatGPT: models and inference, preview limitations, errors
+//!   and recovery; Responses streaming events reference): a request on the
+//!   user's plan carries the sign-in's access token as its bearer, always
+//!   goes to `https://api.openai.com/v1/responses`, and sets `store: false`
+//!   and `stream: true`. The body tellm builds already leaves out every field
+//!   the route refuses (`max_output_tokens`, `temperature`, `metadata`,
+//!   `previous_response_id`, `prompt_cache_retention`, `user` and the rest)
+//!   and sends the system prompt as a `developer` message, which the route
+//!   takes; `system` items are refused. Web search is allowed; image
+//!   generation is refused, and function tools would need a namespace, so
+//!   the research function isn't offered. The reply is read from the event
+//!   stream: only `response.completed` (or `response.incomplete`) finishes
+//!   it, with the whole response; `response.failed` carries
+//!   `response.error {code, message}`, an `error` event carries `code`,
+//!   `message` and `param`, and a stream that ends before either is an
+//!   interrupted reply. A usage limit reached mid-stream arrives as
+//!   `response.failed`. `subscription_sharing_usage_limit_exceeded` becomes
+//!   [`ProviderError::UsageLimit`]; OpenAI gives no reset time with it.
 //! - Sources (checked 2026-12-12 against developers.openai.com, web search
 //!   guide): a reply that searched cites its sources as `url_citation`
 //!   annotations (`url`, `title`, `start_index`, `end_index`) on the
@@ -105,6 +124,8 @@ pub struct Responses {
     api_key: String,
     max_effort: Option<String>,
     off_effort: Option<String>,
+    /// The request runs on a ChatGPT plan (see the module notes).
+    chatgpt_plan: bool,
 }
 
 impl Responses {
@@ -117,6 +138,7 @@ impl Responses {
             api_key: api_key.into(),
             max_effort: None,
             off_effort: None,
+            chatgpt_plan: false,
         }
     }
 
@@ -135,6 +157,14 @@ impl Responses {
         self
     }
 
+    /// Runs requests on the user's ChatGPT plan: the key is the sign-in's
+    /// access token, the reply is streamed, and image generation and the
+    /// research function are refused (see the module notes).
+    pub fn with_chatgpt_plan(mut self) -> Self {
+        self.chatgpt_plan = true;
+        self
+    }
+
     pub fn with_base_url_and_timeout(
         api_key: impl Into<String>,
         base_url: Option<String>,
@@ -150,6 +180,7 @@ impl Responses {
             api_key: api_key.into(),
             max_effort: None,
             off_effort: None,
+            chatgpt_plan: false,
         }
     }
 }
@@ -182,6 +213,16 @@ impl Provider for Responses {
                     .to_string(),
             ));
         }
+        if self.chatgpt_plan && request.image_generation {
+            return Err(ProviderError::Unsupported(
+                "a ChatGPT plan can't run image generation".to_string(),
+            ));
+        }
+        if self.chatgpt_plan && (request.research || !request.research_results.is_empty()) {
+            return Err(ProviderError::Unsupported(
+                "a ChatGPT plan can't run tellm's research function".to_string(),
+            ));
+        }
 
         // xAI and Meta publish their own image limits; they answer for them.
         if !is_xai && !is_meta {
@@ -209,7 +250,11 @@ impl Provider for Responses {
             self.off_effort.as_deref(),
             self.max_effort.as_deref(),
         );
-        let response_body = self.send_request(body, !is_xai && !is_meta).await?;
+        let response_body = if self.chatgpt_plan {
+            self.send_plan_request(body).await?
+        } else {
+            self.send_request(body, !is_xai && !is_meta).await?
+        };
         let output = response_body
             .get("output")
             .and_then(Value::as_array)
@@ -365,6 +410,33 @@ impl Responses {
             ProviderReply::Success(body) => Ok(body),
             ProviderReply::Error { status, body } => Err(api_error(status, &body, is_openai)),
         }
+    }
+
+    /// Sends a request on a ChatGPT plan and reads its event stream into the
+    /// finished response object, the same shape a non-streamed request
+    /// returns.
+    async fn send_plan_request(&self, mut body: Value) -> Result<Value, ProviderError> {
+        body["stream"] = json!(true);
+        let mut response = self
+            .http
+            .post(format!("{}/responses", self.base_url))
+            .bearer_auth(&self.api_key)
+            .json(&body)
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return match read_provider_response(response).await? {
+                ProviderReply::Error { status, body } => Err(plan_http_error(status, &body)),
+                ProviderReply::Success(_) => unreachable!("the status is not a success"),
+            };
+        }
+        let mut stream = PlanStream::default();
+        while let Some(chunk) = response.chunk().await? {
+            if let Some(outcome) = stream.push(&chunk) {
+                return outcome;
+            }
+        }
+        stream.finish()
     }
 
     fn is_xai_request(&self, request: &ChatRequest) -> bool {
@@ -753,6 +825,160 @@ fn api_error_message(value: &Value) -> String {
         .to_string()
 }
 
+/// The code OpenAI returns when a request would go over the user's ChatGPT
+/// plan limits (see the module notes).
+pub const PLAN_USAGE_LIMIT_CODE: &str = "subscription_sharing_usage_limit_exceeded";
+
+/// Reads a ChatGPT plan reply's server-sent events. Events are split at
+/// blank lines and each one's `data:` lines joined; the event name is also
+/// the payload's `type`, so `event:` lines are not needed.
+#[derive(Default)]
+struct PlanStream {
+    buffer: Vec<u8>,
+    /// How much of `buffer` is known to hold no event end, so a long event
+    /// arriving in many chunks isn't searched from its start each time.
+    searched: usize,
+    /// Items from `response.output_item.done`, in case the finished
+    /// response comes without its `output`.
+    items: Vec<Value>,
+}
+
+impl PlanStream {
+    /// Takes the next bytes of the stream. Returns the reply once an event
+    /// finishes it, or the error that ended it.
+    fn push(&mut self, bytes: &[u8]) -> Option<Result<Value, ProviderError>> {
+        self.buffer.extend_from_slice(bytes);
+        // A separator can straddle two chunks: search again from just before
+        // the end of what was searched.
+        while let Some((end, separator)) = event_end(&self.buffer, self.searched.saturating_sub(3))
+        {
+            let event: Vec<u8> = self.buffer.drain(..end + separator).take(end).collect();
+            self.searched = 0;
+            if let Some(outcome) = self.event(&event) {
+                return Some(outcome);
+            }
+        }
+        self.searched = self.buffer.len();
+        None
+    }
+
+    /// The stream closed: a last event without its blank line still counts,
+    /// and a stream that never finished the reply is an error.
+    fn finish(mut self) -> Result<Value, ProviderError> {
+        let rest = std::mem::take(&mut self.buffer);
+        if let Some(outcome) = self.event(&rest) {
+            return outcome;
+        }
+        Err(ProviderError::Api {
+            status: 200,
+            message: "the ChatGPT reply stream ended before the reply finished".to_string(),
+        })
+    }
+
+    fn event(&mut self, event: &[u8]) -> Option<Result<Value, ProviderError>> {
+        let text = String::from_utf8_lossy(event);
+        let data = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(|data| data.strip_prefix(' ').unwrap_or(data))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if data.is_empty() || data == "[DONE]" {
+            return None;
+        }
+        let Ok(payload) = serde_json::from_str::<Value>(&data) else {
+            return Some(Err(ProviderError::Api {
+                status: 200,
+                message: "the ChatGPT reply stream sent an event that is not JSON".to_string(),
+            }));
+        };
+        match payload.get("type").and_then(Value::as_str) {
+            Some("response.output_item.done") => {
+                if let Some(item) = payload.get("item") {
+                    self.items.push(item.clone());
+                }
+                None
+            }
+            Some("response.completed" | "response.incomplete") => {
+                let mut response = payload.get("response").cloned().unwrap_or(Value::Null);
+                if !response.is_object() {
+                    return Some(Err(ProviderError::Api {
+                        status: 200,
+                        message: "the ChatGPT reply finished without a response".to_string(),
+                    }));
+                }
+                let has_output = response
+                    .get("output")
+                    .and_then(Value::as_array)
+                    .is_some_and(|output| !output.is_empty());
+                if !has_output {
+                    response["output"] = Value::Array(std::mem::take(&mut self.items));
+                }
+                Some(Ok(response))
+            }
+            Some("response.failed") => {
+                let error = payload.pointer("/response/error").unwrap_or(&Value::Null);
+                Some(Err(plan_error(200, error)))
+            }
+            Some("error") => Some(Err(plan_error(200, &payload))),
+            _ => None,
+        }
+    }
+}
+
+/// Where the first event in `buffer` ends, searching from `from`: its length
+/// and the length of the blank line after it, for either line ending.
+fn event_end(buffer: &[u8], from: usize) -> Option<(usize, usize)> {
+    (from..buffer.len()).find_map(|at| {
+        let rest = &buffer[at..];
+        if rest.starts_with(b"\r\n\r\n") {
+            Some((at, 4))
+        } else if rest.starts_with(b"\n\n") || rest.starts_with(b"\r\r") {
+            Some((at, 2))
+        } else {
+            None
+        }
+    })
+}
+
+/// A ChatGPT plan error from an HTTP error body. Admission can answer with
+/// `{"detail": "..."}` before the Responses layer runs; the docs call that
+/// text diagnostic, not a code.
+fn plan_http_error(status: u16, body: &Value) -> ProviderError {
+    match body.get("error") {
+        Some(error) if error.is_object() => plan_error(status, error),
+        _ => ProviderError::Api {
+            status,
+            message: body
+                .get("detail")
+                .and_then(Value::as_str)
+                .map_or_else(|| api_error_message(body), str::to_string),
+        },
+    }
+}
+
+/// A ChatGPT plan error object (`code`, `message`, `param`). The message
+/// keeps the code and parameter, which say what to remove from a refused
+/// request.
+fn plan_error(status: u16, error: &Value) -> ProviderError {
+    let code = error.get("code").and_then(Value::as_str);
+    let param = error.get("param").and_then(Value::as_str);
+    let text = error
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("the ChatGPT plan request failed");
+    let message = match (code, param) {
+        (Some(code), Some(param)) => format!("{text} ({code}, param {param})"),
+        (Some(code), None) => format!("{text} ({code})"),
+        (None, _) => text.to_string(),
+    };
+    match code {
+        Some(PLAN_USAGE_LIMIT_CODE) => ProviderError::UsageLimit { status, message },
+        Some(CONTEXT_LENGTH_EXCEEDED) => ProviderError::ContextWindowExceeded { status, message },
+        _ => ProviderError::Api { status, message },
+    }
+}
+
 fn data_url(media_type: &str, base64: &str) -> String {
     format!("data:{media_type};base64,{base64}")
 }
@@ -760,6 +986,74 @@ fn data_url(media_type: &str, base64: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plan_stream_events(text: &str, chunk: usize) -> Option<Result<Value, ProviderError>> {
+        let mut stream = PlanStream::default();
+        for piece in text.as_bytes().chunks(chunk) {
+            if let Some(outcome) = stream.push(piece) {
+                return Some(outcome);
+            }
+        }
+        Some(stream.finish())
+    }
+
+    #[test]
+    fn plan_stream_reads_events_split_anywhere_and_either_line_ending() {
+        let completed = r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Ünïcode ✓"}]}]}}"#;
+        for separator in ["\n", "\r\n"] {
+            let text = [
+                ": keep-alive".to_string(),
+                String::new(),
+                r#"event: response.created"#.to_string(),
+                r#"data: {"type":"response.created"}"#.to_string(),
+                String::new(),
+                "event: response.completed".to_string(),
+                format!("data: {completed}"),
+                String::new(),
+                String::new(),
+            ]
+            .join(separator);
+            for chunk in [1, 2, 3, 7, 64, text.len()] {
+                let response = plan_stream_events(&text, chunk)
+                    .unwrap()
+                    .unwrap_or_else(|error| panic!("chunk {chunk}: {error}"));
+                assert_eq!(
+                    extract_text(response["output"].as_array().unwrap()),
+                    "Ünïcode ✓",
+                    "chunk {chunk}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plan_stream_takes_a_last_event_without_its_blank_line() {
+        let text =
+            r#"data: {"type":"response.completed","response":{"status":"completed","output":[]}}"#;
+        assert!(plan_stream_events(text, 5).unwrap().is_ok());
+    }
+
+    #[test]
+    fn plan_errors_sort_usage_limits_and_context_overflow() {
+        let limit = plan_error(
+            200,
+            &json!({ "code": PLAN_USAGE_LIMIT_CODE, "message": "m" }),
+        );
+        assert!(matches!(
+            limit,
+            ProviderError::UsageLimit { status: 200, .. }
+        ));
+        let context = plan_error(
+            400,
+            &json!({ "code": CONTEXT_LENGTH_EXCEEDED, "message": "m" }),
+        );
+        assert!(matches!(
+            context,
+            ProviderError::ContextWindowExceeded { .. }
+        ));
+        let other = plan_error(500, &json!({ "message": "boom" }));
+        assert_eq!(other.to_string(), "api error 500: boom");
+    }
 
     #[test]
     fn off_sends_the_configured_tier_or_omits_the_field() {

@@ -441,9 +441,12 @@ Notes:
   BMP and TIFF; xAI and Meta check their own. An image of another type is
   refused before the request is sent, and the reply suggests sending it as
   a photo.
-- **No streaming anywhere.** Telegram delivers complete messages; providers
-  are called non-streaming. This deletes the largest complexity class of the
-  parent app.
+- **No streaming, with one exception.** Telegram delivers complete
+  messages; providers are called non-streaming. This deletes the largest
+  complexity class of the parent app. The exception is a model on a ChatGPT
+  plan, whose route accepts only streamed requests: its client reads the
+  stream to the end and hands back one finished reply (§ ChatGPT sign-in),
+  so nothing past the client sees a stream.
 - HTTP clients use explicit timeouts. Provider calls have a 10s connect timeout
   and long total timeout for multi-minute turns; production instances of each
   wire-format client share a process-wide `reqwest` connection pool. Telegram
@@ -1177,8 +1180,10 @@ OpenAI's Sign in with ChatGPT lets an open-source, locally hosted app use
 the signer's ChatGPT plan instead of an API key. It is a preview (checked
 2026-12-15 against developers.openai.com/siwc/token-sharing-open-source);
 the module comments in `tellm-openai::chatgpt` hold the endpoint details.
-tellm signs in and lists the account's models. No model uses the plan for
-chat yet, so every chat request is still billed to an API key.
+tellm signs in, lists the account's models, and runs any `responses` model
+configured with `auth = "chatgpt"` on the plan. Using the plan needs a paid
+ChatGPT plan: on Free, OpenAI's consent page offers only Upgrade or Cancel,
+because tellm is an agent OpenAI hasn't verified.
 
 - Commands, in the terminal only, like `tellm secret set`:
   `tellm chatgpt login`, `tellm chatgpt models`, and `tellm chatgpt logout`,
@@ -1244,6 +1249,44 @@ chat yet, so every chat request is still billed to an API key.
 - Nothing from the flow is logged except a failed revocation's error, which
   carries no token. The printed sign-in link holds the saved email at most.
 
+### Chat on the plan
+
+- A model with `auth = "chatgpt"` (wire format `responses`, and no
+  `api_key_secret`, `base_url`, `researcher` or `price`; config validation
+  refuses them) sends each request with the sign-in's access token as its
+  bearer to `https://api.openai.com/v1/responses`. The token is read from
+  the login record for every request and refreshed as above, under the same
+  lock as the terminal commands, with keychain access off the async
+  workers. Nothing is cached in the bot, so a new `tellm chatgpt login`
+  applies from the next message without a restart. The startup secret check
+  lists `chatgpt_login` when such a model is configured.
+- The route takes `store: false` and `stream: true` and refuses several
+  request fields (checked 2026-12-15, preview limitations). tellm's
+  Responses body sends none of them, and its `developer` system message is
+  allowed, so a plan request is an ordinary Responses request with
+  `stream: true`. This is the one streamed call in tellm (§ Runtime model): the
+  client reads the server-sent events to the end and returns the finished
+  response, so the room still gets one complete reply. `response.completed`
+  or `response.incomplete` finishes it, taking the items from
+  `response.output_item.done` events when the finished response lists no
+  output; `response.failed` and `error` events end it with their error, and
+  a stream that closes before any of them is an error that suggests sending
+  the message again.
+- The plan runs web search but not image generation, and function tools
+  would need a namespace, so a plan model gets no research function and
+  can't name a researcher. `/imagegen` is off for it, and the client refuses
+  both before sending anything.
+- `subscription_sharing_usage_limit_exceeded`, at admission or mid-stream,
+  becomes `ProviderError::UsageLimit`. OpenAI gives no reset time with it
+  and asks apps not to guess one, so the chat says when the limit was
+  reached (local `HH:MM`), links ChatGPT's usage page, and suggests
+  `/model` meanwhile. Other plan codes keep their code and `param` in the
+  message, and the chat adds the documented advice: not eligible means
+  another model, an invalid user means signing in again, and an
+  unavailable usage check or cut-off stream means trying again shortly.
+- Without a price the cost line shows token counts. `/model add` on a plan
+  model says it needs no key and points to `tellm chatgpt login`.
+
 ## Configuration
 
 - **API keys never travel through Telegram chat** (they would transit
@@ -1294,7 +1337,8 @@ chat yet, so every chat request is still billed to an API key.
   `thinking = "max"` and `thinking = "off"` instead of tellm inferring them
   from `model_name`.
   Provider credentials are referenced by secret name (`api_key_secret`),
-  never stored inline. Keyless endpoints, especially local Ollama, omit
+  never stored inline. A model with `auth = "chatgpt"` has no key: it runs
+  on the ChatGPT sign-in (§ ChatGPT sign-in). Keyless endpoints, especially local Ollama, omit
   `api_key_secret`; `/model add KEY` must not open a key prompt for those
   configured models, and their compat requests omit `Authorization` entirely.
   Custom URLs are parsed as absolute URLs and reject embedded credentials.
@@ -1440,7 +1484,8 @@ are written. Network fallback chains get a small mocked-Telegram harness.
 - No MCP, no tools beyond provider-native web search / image generation and
   tellm's one research function, whose only effect is a native web search by
   another configured model (§ Research).
-- No streaming. No conversation persistence (the curated memory in § Memory
+- No streaming, except the ChatGPT plan route, which requires it and is
+  read to the end inside its client. No conversation persistence (the curated memory in § Memory
   holds facts, not conversations, and a carried summary lives in memory
   only, like the conversation). No multi-messenger.
 - No OpenAI Assistants, no AI-managed model routing: a research model's

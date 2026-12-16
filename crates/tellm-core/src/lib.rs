@@ -379,6 +379,12 @@ pub enum ProviderError {
     /// provider documents for that; anything else stays [`Self::Api`].
     #[error("the request exceeds the model's context window (api error {status}: {message})")]
     ContextWindowExceeded { status: u16, message: String },
+    /// The account's usage allowance is used up, so the same request won't
+    /// succeed until the provider resets it. Returned only where a provider
+    /// documents a code for that (a ChatGPT plan's usage limit); anything
+    /// else stays [`Self::Api`].
+    #[error("usage limit reached (api error {status}: {message})")]
+    UsageLimit { status: u16, message: String },
     #[error("model refused the request: {0}")]
     Refusal(String),
     #[error("not supported by this provider: {0}")]

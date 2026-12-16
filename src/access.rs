@@ -399,6 +399,7 @@ mod tests {
             base_url: base_url.map(Into::into),
             allow_insecure_http: false,
             api_key_secret: None,
+            auth: tellm_config::ModelAuth::ApiKey,
             thinking: ThinkingLevel::default(),
             max_effort: None,
             off_effort: None,

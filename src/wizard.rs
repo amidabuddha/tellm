@@ -49,6 +49,7 @@ pub(crate) fn model_config_from_preset(preset: &ProviderPreset) -> ModelConfig {
         base_url: preset.base_url.map(str::to_string),
         allow_insecure_http: false,
         api_key_secret: Some(preset.api_key_secret.to_string()),
+        auth: tellm_config::ModelAuth::ApiKey,
         thinking: ThinkingLevel::default(),
         max_effort: preset.max_effort.map(str::to_string),
         off_effort: preset.off_effort.map(str::to_string),

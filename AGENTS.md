@@ -122,7 +122,9 @@ platform-gated, so only CI compiles all three.
 
 ## Hard boundaries (do not cross without a DESIGN.md change)
 
-- No streaming. No MCP. No agent tooling beyond provider-native web search /
+- No streaming, except the ChatGPT plan route, which requires it and is read
+  to the end inside its client (DESIGN.md § ChatGPT sign-in). No MCP. No
+  agent tooling beyond provider-native web search /
   image generation and the one built-in research function, which only runs
   a native web search on another configured model (DESIGN.md § Research).
   No SDK crates for providers — raw `reqwest` + `serde`.

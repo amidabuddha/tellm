@@ -55,6 +55,25 @@ pub enum WireFormat {
     Gemini,
 }
 
+/// How tellm pays for a model's requests.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModelAuth {
+    /// The provider API key named by `api_key_secret`.
+    #[default]
+    #[serde(rename = "api_key")]
+    ApiKey,
+    /// The user's ChatGPT plan, through the `tellm chatgpt login` sign-in
+    /// (DESIGN.md § ChatGPT sign-in). Only `responses` models take it.
+    #[serde(rename = "chatgpt")]
+    ChatGpt,
+}
+
+impl ModelAuth {
+    fn is_api_key(&self) -> bool {
+        *self == Self::ApiKey
+    }
+}
+
 /// One configured model. Capability routing is EXPLICIT — never inferred
 /// from the spelling of a user-chosen key (a lesson from console-chat-gpt).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +91,11 @@ pub struct ModelConfig {
     /// value itself never enters `config.toml`.
     #[serde(default)]
     pub api_key_secret: Option<String>,
+    /// `"chatgpt"` runs the model on the signed-in ChatGPT plan instead of
+    /// an API key; it then takes no `api_key_secret`, `base_url`,
+    /// `researcher` or `price`.
+    #[serde(default, skip_serializing_if = "ModelAuth::is_api_key")]
+    pub auth: ModelAuth,
     #[serde(default)]
     pub thinking: ThinkingLevel,
     /// Provider value sent when the thinking level is `max`, such as `"max"`
@@ -441,6 +465,29 @@ impl Config {
                     }
                     Some(_) => {}
                 }
+            }
+
+            if model.auth == ModelAuth::ChatGpt {
+                if model.wire_format != WireFormat::Responses {
+                    problems.push(format!(
+                        "model \"{key}\": auth \"chatgpt\" needs wire_format \"responses\""
+                    ));
+                }
+                for (setting, set) in [
+                    ("api_key_secret", model.api_key_secret.is_some()),
+                    ("base_url", model.base_url.is_some()),
+                    ("researcher", model.researcher.is_some()),
+                    ("price", model.price.is_some()),
+                ] {
+                    if set {
+                        problems.push(format!(
+                            "model \"{key}\": auth \"chatgpt\" takes no {setting}; the plan sets it"
+                        ));
+                    }
+                }
+                // The plan's own checks cover the rest; the key checks
+                // below are for API keys.
+                continue;
             }
 
             if model.wire_format == WireFormat::Compat && model.base_url.is_none() {
@@ -1470,6 +1517,7 @@ mod tests {
             base_url: base_url.map(Into::into),
             allow_insecure_http: false,
             api_key_secret: (wire_format != WireFormat::Compat).then(|| "test_api_key".to_string()),
+            auth: ModelAuth::ApiKey,
             thinking: ThinkingLevel::default(),
             max_effort: None,
             off_effort: None,
@@ -1496,6 +1544,58 @@ mod tests {
             Err(ConfigError::Invalid(problems)) => problems,
             Err(other) => panic!("unexpected error: {other}"),
         }
+    }
+
+    #[test]
+    fn a_chatgpt_plan_model_needs_no_key_and_takes_no_key_settings() {
+        let mut plan = model(WireFormat::Responses, None);
+        plan.api_key_secret = None;
+        plan.auth = ModelAuth::ChatGpt;
+        config(&[("astra", plan.clone())], "astra")
+            .validate()
+            .unwrap();
+
+        let text = toml::to_string(&config(&[("astra", plan.clone())], "astra")).unwrap();
+        assert!(text.contains("auth = \"chatgpt\""), "{text}");
+        let keyed =
+            toml::to_string(&config(&[("m", model(WireFormat::Responses, None))], "m")).unwrap();
+        assert!(
+            !keyed.contains("auth"),
+            "the default isn't written: {keyed}"
+        );
+
+        let mut wrong = plan.clone();
+        wrong.wire_format = WireFormat::Anthropic;
+        wrong.api_key_secret = Some("openai_api_key".into());
+        wrong.base_url = Some("https://api.openai.com/v1".into());
+        wrong.price = Some(ModelPrice {
+            input: 1.0,
+            cached_input: None,
+            cache_write: None,
+            output: 1.0,
+            web_search: None,
+        });
+        let Err(ConfigError::Invalid(problems)) = config(&[("astra", wrong)], "astra").validate()
+        else {
+            panic!("a plan model with key settings must be refused");
+        };
+        for expected in [
+            "needs wire_format \"responses\"",
+            "takes no api_key_secret",
+            "takes no base_url",
+            "takes no price",
+        ] {
+            assert!(
+                problems.iter().any(|problem| problem.contains(expected)),
+                "{expected}: {problems:?}"
+            );
+        }
+        assert!(
+            !problems
+                .iter()
+                .any(|problem| problem.contains("requires api_key_secret")),
+            "{problems:?}"
+        );
     }
 
     #[test]

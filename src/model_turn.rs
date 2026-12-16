@@ -4,10 +4,11 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use tellm_anthropic::Anthropic;
 use tellm_compat::Compat;
-use tellm_config::{Config, ModelConfig, WireFormat, secrets};
+use tellm_config::{Config, ModelAuth, ModelConfig, WireFormat, secrets};
 use tellm_core::{ChatRequest, ChatResponse, ContentPart, GeneratedImage, Provider, ProviderError};
 use tellm_gemini::Gemini;
 use tellm_openai::Responses;
+use tellm_openai::chatgpt::USAGE_SETTINGS_URL;
 use tellm_telegram::{Document, IncomingMessage, PhotoSize, Target, Telegram, TelegramError};
 use tokio::task::spawn_blocking;
 
@@ -170,11 +171,13 @@ fn reset_notice(reset: HistoryReset) -> Option<String> {
 
 /// Why a model turn failed. A request the provider said is over the model's
 /// context window is told apart, so the chat can suggest `/summary` and
-/// a summary request can be retried with fewer turns.
+/// a summary request can be retried with fewer turns. So is a used-up
+/// usage limit, which no retry fixes until the provider resets it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TurnError {
     pub(crate) message: String,
     pub(crate) context_window: bool,
+    pub(crate) usage_limit: bool,
 }
 
 impl From<String> for TurnError {
@@ -182,6 +185,7 @@ impl From<String> for TurnError {
         Self {
             message,
             context_window: false,
+            usage_limit: false,
         }
     }
 }
@@ -190,6 +194,7 @@ impl From<ProviderError> for TurnError {
     fn from(error: ProviderError) -> Self {
         Self {
             context_window: matches!(error, ProviderError::ContextWindowExceeded { .. }),
+            usage_limit: matches!(error, ProviderError::UsageLimit { .. }),
             message: error.to_string(),
         }
     }
@@ -202,6 +207,17 @@ impl From<ProviderError> for TurnError {
 /// gets `/summary`, which can leave the oldest turns out.
 pub(crate) fn provider_error_reply(error: &TurnError) -> String {
     let message = error.message.as_str();
+    if error.usage_limit {
+        // Only a ChatGPT plan reports one (DESIGN.md § ChatGPT sign-in).
+        // OpenAI gives no reset time, so the chat gets the time it happened
+        // and the page that shows the limits.
+        return format!(
+            "ChatGPT plan usage limit reached at {}. OpenAI gives no reset time; \
+             {USAGE_SETTINGS_URL} shows your limits. /model switches to another \
+             model meanwhile.\n({message})",
+            crate::console::local_clock(std::time::SystemTime::now())
+        );
+    }
     // Provider error texts use both spellings ("image generation" from
     // Anthropic/compat, "image_generation" from the xAI backstop) — match
     // both.
@@ -210,6 +226,22 @@ pub(crate) fn provider_error_reply(error: &TurnError) -> String {
         reply.push_str(
             "\nTip: this chat no longer fits the model's context window; /summary carries a summary of it into a new chat",
         );
+    } else if message.contains("tellm chatgpt login") {
+        reply.push_str(
+            "\nTip: run it in a terminal on the computer running tellm; the next message uses the new sign-in",
+        );
+    } else if message.contains("subscription_sharing_user_not_eligible") {
+        reply.push_str(
+            "\nTip: this ChatGPT account or plan can't be used from other apps; /model switches to a model with an API key",
+        );
+    } else if message.contains("subscription_sharing_invalid_user") {
+        reply
+            .push_str("\nTip: run tellm chatgpt login in a terminal on the computer running tellm");
+    } else if message.contains("subscription_sharing_usage_unavailable")
+        || message.contains("subscription_sharing_user_unavailable")
+        || message.contains("stream ended before the reply finished")
+    {
+        reply.push_str("\nTip: send the message again in a minute");
     } else if message.contains("image media type") {
         reply.push_str(
             "\nTip: send the picture as a photo rather than a file; Telegram delivers photos as JPEG",
@@ -271,8 +303,17 @@ pub(crate) async fn dispatch_provider(
                 .map_err(TurnError::from)
         }
         WireFormat::Responses => {
-            let api_key = required_api_key(model).await?;
-            Responses::new(api_key, model.base_url.clone())
+            let client = match model.auth {
+                ModelAuth::ApiKey => {
+                    Responses::new(required_api_key(model).await?, model.base_url.clone())
+                }
+                // Validation keeps base_url unset: the plan has one endpoint.
+                ModelAuth::ChatGpt => {
+                    Responses::new(crate::chatgpt::plan_access_token().await?, None)
+                        .with_chatgpt_plan()
+                }
+            };
+            client
                 .with_max_effort(model.max_effort.clone())
                 .with_off_effort(model.off_effort.clone())
                 .chat(request)
@@ -541,11 +582,16 @@ pub(crate) fn warm_configured_provider_secrets(config: &Config) {
     }
 }
 
+/// Every secret a configured model reads: its API key, or the ChatGPT login
+/// for a model on the plan.
 fn configured_provider_secret_names(config: &Config) -> Vec<String> {
     config
         .models
         .values()
-        .filter_map(|model| model.api_key_secret.clone())
+        .filter_map(|model| match model.auth {
+            ModelAuth::ApiKey => model.api_key_secret.clone(),
+            ModelAuth::ChatGpt => Some(crate::chatgpt::SECRET_NAME.to_string()),
+        })
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
@@ -1198,6 +1244,11 @@ mod tests {
         ollama.api_key_secret = None;
         models.insert("ollama".to_string(), ollama);
 
+        let mut plan = model(WireFormat::Responses);
+        plan.api_key_secret = None;
+        plan.auth = ModelAuth::ChatGpt;
+        models.insert("plan".to_string(), plan);
+
         let config = Config {
             default_model: "claude".to_string(),
             models,
@@ -1206,8 +1257,63 @@ mod tests {
 
         assert_eq!(
             configured_provider_secret_names(&config),
-            vec!["gemini_api_key".to_string(), "shared_api_key".to_string()]
+            vec![
+                "chatgpt_login".to_string(),
+                "gemini_api_key".to_string(),
+                "shared_api_key".to_string()
+            ]
         );
+    }
+
+    #[test]
+    fn a_usage_limit_reply_gives_the_time_and_the_usage_page() {
+        let error = TurnError::from(ProviderError::UsageLimit {
+            status: 429,
+            message: "Limit (subscription_sharing_usage_limit_exceeded)".to_string(),
+        });
+        assert!(error.usage_limit && !error.context_window);
+
+        let reply = provider_error_reply(&error);
+
+        assert!(
+            reply.starts_with("ChatGPT plan usage limit reached at "),
+            "{reply}"
+        );
+        let time = &reply["ChatGPT plan usage limit reached at ".len()..][..5];
+        assert!(
+            time.as_bytes()[2] == b':' && time.replace(':', "").chars().all(|c| c.is_ascii_digit()),
+            "{reply}"
+        );
+        assert!(reply.contains(USAGE_SETTINGS_URL), "{reply}");
+        assert!(
+            reply.contains("subscription_sharing_usage_limit_exceeded"),
+            "{reply}"
+        );
+    }
+
+    #[test]
+    fn plan_errors_get_their_documented_advice() {
+        for (message, advice) in [
+            (
+                "not signed in to ChatGPT; run `tellm chatgpt login`",
+                "computer running tellm",
+            ),
+            (
+                "api error 403: Not eligible (subscription_sharing_user_not_eligible)",
+                "can't be used from other apps",
+            ),
+            (
+                "api error 401: Invalid (subscription_sharing_invalid_user)",
+                "tellm chatgpt login",
+            ),
+            (
+                "api error 200: the ChatGPT reply stream ended before the reply finished",
+                "send the message again",
+            ),
+        ] {
+            let reply = provider_error_reply(&TurnError::from(message.to_string()));
+            assert!(reply.contains(advice), "{reply}");
+        }
     }
 
     fn photo_message(file_id: &str) -> IncomingMessage {
@@ -1300,6 +1406,7 @@ mod tests {
             base_url: None,
             allow_insecure_http: false,
             api_key_secret: Some("secret".to_string()),
+            auth: tellm_config::ModelAuth::ApiKey,
             thinking: tellm_core::ThinkingLevel::High,
             max_effort: None,
             off_effort: None,

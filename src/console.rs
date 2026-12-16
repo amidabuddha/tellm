@@ -71,6 +71,22 @@ pub(crate) fn local_date(now: SystemTime) -> String {
         .unwrap_or_else(|| format!("unix day {}", elapsed.as_secs() / 86_400))
 }
 
+/// The local time of day as `HH:MM`, or `HH:MM UTC` when the platform can't
+/// give the local time.
+pub(crate) fn local_clock(now: SystemTime) -> String {
+    let elapsed = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let Ok(seconds) = libc::time_t::try_from(elapsed.as_secs()) else {
+        return "an unknown time".to_string();
+    };
+    if let Some((parts, _)) = local_time_parts(seconds) {
+        return format!("{:02}:{:02}", parts.hour, parts.minute);
+    }
+    utc_time_parts(seconds).map_or_else(
+        || "an unknown time".to_string(),
+        |(parts, _)| format!("{:02}:{:02} UTC", parts.hour, parts.minute),
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TimeParts {
     year: i32,
@@ -200,6 +216,14 @@ fn utc_time_parts(_seconds: libc::time_t) -> Option<(TimeParts, i64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_clock_is_the_timestamps_hour_and_minute() {
+        let now = UNIX_EPOCH + std::time::Duration::from_secs(1_765_540_800);
+        let clock = local_clock(now);
+        let stamp = local_timestamp(now);
+        assert_eq!(&stamp[11..16], clock, "{stamp} vs {clock}");
+    }
 
     #[test]
     fn local_date_is_the_timestamps_date() {

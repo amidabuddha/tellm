@@ -16,7 +16,8 @@ use tellm_openai::chatgpt::{
     Pkce, TokenResponse, USAGE_SETTINGS_URL,
 };
 
-type CliResult<T = ()> = Result<T, Box<dyn Error>>;
+/// `Send`, so the bot can await a token refresh inside its turn tasks.
+type CliResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
 /// The secret holding the login record. The record is JSON, kept whole so
 /// the client id, identity and rotating tokens always change together.
@@ -149,6 +150,39 @@ fn load_record() -> CliResult<Option<LoginRecord>> {
 fn save_record(record: &LoginRecord) -> CliResult<tellm_config::secrets::SecretDestination> {
     let text = serde_json::to_string(record)?;
     Ok(tellm_config::secrets::set(SECRET_NAME, &text)?)
+}
+
+/// [`signed_in_record`] off the async workers: keychain access blocks, and
+/// on macOS can wait for a prompt.
+async fn read_signed_in_record() -> CliResult<LoginRecord> {
+    tokio::task::spawn_blocking(signed_in_record).await?
+}
+
+/// [`save_record`] off the async workers.
+async fn write_record(record: LoginRecord) -> CliResult {
+    tokio::task::spawn_blocking(move || save_record(&record).map(drop)).await?
+}
+
+/// The access token a chat on the ChatGPT plan sends, refreshed first when
+/// it is expired or about to be. The error says what to do in a sentence
+/// the chat can show.
+pub async fn plan_access_token() -> Result<String, String> {
+    let record = read_signed_in_record()
+        .await
+        .map_err(|error| error.to_string())?;
+    if !record
+        .registration
+        .as_ref()
+        .is_some_and(|registration| registration.plan_granted)
+    {
+        return Err(
+            "the ChatGPT sign-in didn't allow plan use; run `tellm chatgpt login` to allow it"
+                .to_string(),
+        );
+    }
+    fresh_access_token(&ChatGptAuth::default())
+        .await
+        .map_err(|error| error.to_string())
 }
 
 /// The record and registration of a signed-in account, or the error that
@@ -324,7 +358,7 @@ async fn authorize(auth: &ChatGptAuth, record: &mut LoginRecord) -> CliResult<At
         ChatGptError::Authorization { error, .. } if error == "access_denied" => {
             "sign-in was declined in the browser".into()
         }
-        other => Box::<dyn Error>::from(other),
+        other => Box::<dyn Error + Send + Sync>::from(other),
     })?;
     let client_id = issued_client_id(
         registration.map(|r| r.client_id.as_str()),
@@ -502,7 +536,7 @@ async fn models() -> CliResult {
 }
 
 /// Spells out the plan errors the docs give a recovery for.
-fn plan_error_message(error: ChatGptError) -> Box<dyn Error> {
+fn plan_error_message(error: ChatGptError) -> Box<dyn Error + Send + Sync> {
     let ChatGptError::Http {
         code: Some(code), ..
     } = &error
@@ -529,12 +563,13 @@ fn plan_error_message(error: ChatGptError) -> Box<dyn Error> {
 /// Refreshes are serialized across tellm processes, because each one
 /// replaces the refresh token and a second use of the old one fails.
 async fn fresh_access_token(auth: &ChatGptAuth) -> CliResult<String> {
-    if let Some(token) = usable_token(&signed_in_record()?) {
+    if let Some(token) = usable_token(&read_signed_in_record().await?) {
         return Ok(token);
     }
     let _lock = RefreshLock::acquire(&tellm_config::config_dir()?).await?;
-    // Another process may have refreshed while this one waited.
-    let mut record = signed_in_record()?;
+    // Another process, or another chat of this one, may have refreshed while
+    // this one waited.
+    let mut record = read_signed_in_record().await?;
     if let Some(token) = usable_token(&record) {
         return Ok(token);
     }
@@ -558,12 +593,12 @@ async fn fresh_access_token(auth: &ChatGptAuth) -> CliResult<String> {
             }
             let token = session.access_token.clone();
             registration.session = Some(session);
-            save_record(&record)?;
+            write_record(record).await?;
             Ok(token)
         }
         Err(error) if error.is_unusable_refresh_token() => {
             registration.session = None;
-            save_record(&record)?;
+            write_record(record).await?;
             Err(format!("the ChatGPT sign-in ended ({error}); run `tellm chatgpt login`").into())
         }
         Err(error) => Err(error.into()),
