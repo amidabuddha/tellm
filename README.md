@@ -211,13 +211,14 @@ unavailable and offers only Upgrade or Cancel.
    ```
 
    `thinking`, `max_effort` and `off_effort` work as for any OpenAI model.
-   `base_url`, `researcher` and `price` aren't allowed.
+   Leave out `base_url` and `researcher`. An optional [price table](#reply-costs)
+   lets you compare what the same usage would cost at API rates.
 4. Restart tellm, then in Telegram switch a chat to it with
    `/model astra-plan` (or make it `default_model`).
 
 `/websearch` uses OpenAI's own search. `/imagegen` isn't available on the
-plan; use a model with an API key for images. Without a price the cost line
-shows token counts.
+plan. Use a model with an API key for images. Each reply shows its token
+usage and the totals for this chat.
 
 When the plan's usage limit is reached, the bot says at what time and links
 ChatGPT's usage page; OpenAI gives no reset time. The chat pauses: tellm
@@ -392,7 +393,43 @@ memory = true                # /memory on|off; missing = on in your direct chat 
 
 ### Reply costs
 
-Each reply ends with a line such as
+On a ChatGPT plan, a reply can end like this
+
+```text
+ChatGPT plan · 6k in (5k cached) · 1k out · 1 search
+This chat · 18k in · 3k out
+API equivalent ≈ $0.060 this reply · ≈ $0.236 this chat
+```
+
+The API equivalent is an illustration using the usage OpenAI reported.
+The last line appears only with a price table. `/cost` shows cache reads as
+a share of all input tokens and counts how many replies had any cache reads.
+Searches can process much more input than stays in the conversation, so
+the latest context estimate appears separately in `/cost`.
+
+For comparison with [GPT-6.3 Astra's standard API rates](https://developers.openai.com/api/docs/models/gpt-6.3-astra),
+use your own model key in both table names
+
+```toml
+[models.astra-plan.price]
+input = 8.0
+cached_input = 0.40
+cache_write = 10.0
+output = 40.0
+web_search = 10.0
+
+[models.astra-plan.price.long_context]
+above_input_tokens = 272000
+input_multiplier = 2.0
+output_multiplier = 1.5
+```
+
+The optional long-context tier applies to each reply separately, based
+on all its input tokens. It scales the input and cache rates together
+and leaves the search price unchanged. Actual API caching and billable
+search counts can differ. The comparison never spends API credit.
+
+On other routes a reply ends with a line such as
 `Cost ≈ $0.031 (2 searches) · this chat ≈ $0.42 · 48k of 150k tokens`:
 - **Cost:** what this reply cost. xAI and OpenRouter report it.
   For other providers tellm multiplies the token counts by the model's price

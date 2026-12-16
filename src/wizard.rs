@@ -148,6 +148,7 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
             cache_write: Some(10.0),
             output: 40.0,
             web_search: Some(10.0),
+            long_context: None,
         }),
     },
     ProviderPreset {
@@ -166,6 +167,7 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
             cache_write: Some(10.0),
             output: 40.0,
             web_search: Some(10.0),
+            long_context: None,
         }),
     },
     ProviderPreset {
@@ -196,6 +198,7 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
             cache_write: None,
             output: 20.0,
             web_search: Some(2.50),
+            long_context: None,
         }),
     },
     ProviderPreset {
@@ -214,6 +217,7 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
             cache_write: None,
             output: 20.0,
             web_search: None,
+            long_context: None,
         }),
     },
 ];
@@ -482,6 +486,7 @@ mod tests {
                 cache_write: Some(10.0),
                 output: 40.0,
                 web_search: Some(10.0),
+                long_context: None,
             })
         );
         let openai = model_config_from_preset(preset_by_key("openai").unwrap());
@@ -493,6 +498,7 @@ mod tests {
                 cache_write: Some(10.0),
                 output: 40.0,
                 web_search: Some(10.0),
+                long_context: None,
             })
         );
 
@@ -505,6 +511,7 @@ mod tests {
                 cache_write: None,
                 output: 20.0,
                 web_search: Some(2.50),
+                long_context: None,
             })
         );
         // Google's first 5,000 searches a month are free, so the Gemini
@@ -518,6 +525,7 @@ mod tests {
                 cache_write: None,
                 output: 20.0,
                 web_search: None,
+                long_context: None,
             })
         );
 

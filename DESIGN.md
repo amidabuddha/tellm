@@ -462,7 +462,8 @@ Notes:
 
 ## Usage and cost
 
-Every reply ends with what it cost, so a user can decide whether to continue.
+The reply footer shows the turn's cost or, on a ChatGPT plan, its usage
+and an optional comparison at API rates.
 tellm reads only what the provider already returns with the reply; it never
 calls a billing API and never fetches prices.
 
@@ -529,17 +530,30 @@ calls a billing API and never fetches prices.
   billed. Otherwise the model's optional `price` table in `config.toml` gives
   an estimate: each bucket times its per-million-token price, plus searches
   times the per-1,000 search price. Only `input` and `output` are required; a
-  missing cache price falls back to `input`, which can overstate a cached
-  reply but never understates it, and a missing search price counts searches
-  as free. Prices are the user's to keep current. Without a reported cost or a
+  missing cache price falls back to `input`. A missing search price counts
+  searches as free. Prices are the user's to keep current. Without a reported cost or a
   price, the reply shows its token counts instead.
+- A price table can include `[models.KEY.price.long_context]`. When one
+  reply's total input exceeds `above_input_tokens`, `input_multiplier`
+  scales all input charges including cache reads and writes, and
+  `output_multiplier` scales the output charge. The search fee stays flat.
+  The tier uses the reply's input across its requests. The running chat
+  total never selects a tier.
+- A ChatGPT plan reply uses its optional model price only for an
+  illustrative API equivalent. The room records this separately from
+  spending, adding each reply's estimate before display rounding. The
+  footer shows this reply's input, cache reads, output, searches and
+  other web actions, running input and output, and, when priced, the
+  reply and chat API equivalents. Missing usage leaves the totals
+  explicitly partial. A plan model used as a researcher contributes no
+  API charge to the room model's bill.
 - Delivery: the cost line follows the reply text after a blank line, or comes
   as its own message after an image-only reply. Only the delivered copy
   carries it; the stored turn keeps the model's own content, so the model
   never sees its bill. An estimate is marked `≈`; a chat total that includes
   replies with no known cost is marked `≥`.
-- The line ends with the conversation's size against its token budget, in
-  the same token format, for example `· 48k of 150k tokens` (§ Summaries).
+- Outside the ChatGPT plan, the line ends with the conversation's size
+  against its token budget, for example `· 48k of 150k tokens` (§ Summaries).
   It is left out when the size is unknown: the provider reported no usage,
   or the room is in message mode. After a reply that couldn't measure it
   (a native web search on Responses or Anthropic, § Summaries) it reads
@@ -548,6 +562,9 @@ calls a billing API and never fetches prices.
 - `/cost` also shows the conversation's cache hit rate: cache reads as a
   share of all input tokens (ordinary, cache reads and cache writes), summed
   over its replies. It appears once a reply has reported nonzero input.
+  On the plan, `/cost` also counts replies with a reported cache read,
+  links to ChatGPT usage settings, and shows the latest available context
+  estimate, marking a measurement taken before web use.
 - Each room keeps the running total of its current conversation in memory,
   like the conversation itself. A reply's cost joins the total only when its
   turn is committed, so a reply dropped by a reset never counts toward the
@@ -1260,7 +1277,7 @@ because tellm is an agent OpenAI hasn't verified.
 ### Chat on the plan
 
 - A model with `auth = "chatgpt"` (wire format `responses`, and no
-  `api_key_secret`, `base_url`, `researcher` or `price`; config validation
+  `api_key_secret`, `base_url` or `researcher`; config validation
   refuses them) sends each request with the sign-in's access token as its
   bearer to `https://api.openai.com/v1/responses`. The token is read from
   the login record for every request and refreshed as above, under the same
@@ -1293,8 +1310,10 @@ because tellm is an agent OpenAI hasn't verified.
   message, and the chat adds the documented advice: not eligible means
   another model, an invalid user means signing in again, and an
   unavailable usage check or cut-off stream means trying again shortly.
-- Without a price the cost line shows token counts. `/model add` on a plan
-  model says it needs no key and points to `tellm chatgpt login`.
+- Usage comes from the terminal response, through the same parser as for
+  API keys. The optional `price` table enables a comparison only (§ Usage
+  and cost). No API key, pricing lookup or extra request is involved.
+  `/model add` says a plan model needs no key and points to `tellm chatgpt login`.
 
 ### Usage-limit pause
 
@@ -1433,8 +1452,9 @@ only, so a restart drops a pause and what it held.
   nonempty and secret names cannot use tellm's internal marker prefix;
   `max_effort` and `off_effort`, when present, are each one whitespace-free
   token; `max_output_tokens`, when present, is positive and belongs to an
-  Anthropic model; every `price` value, when present, is a finite,
-  non-negative number of US dollars, and unknown `price` fields are a parse
+  Anthropic model; `price` rates and multipliers must be finite and
+  non-negative, the long-context input threshold must be positive,
+  and unknown `price` fields are a parse
   error rather than silently ignored;
   non-compat models name a secret; compat models have a valid absolute URL;
   credential-bearing endpoints use HTTPS; non-loopback keyless compat HTTP has

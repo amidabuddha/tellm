@@ -2174,17 +2174,8 @@ async fn handle_command(
                 let summary = cost::summary(
                     &room.cost,
                     shown,
-                    cost::PricedModel {
-                        key: &model_key,
-                        has_price: model.is_some_and(|model| model.price.is_some()),
-                    },
-                    researcher_key.map(|key| cost::PricedModel {
-                        key,
-                        has_price: config
-                            .models
-                            .get(key)
-                            .is_some_and(|model| model.price.is_some()),
-                    }),
+                    cost::PricedModel::new(&model_key, model),
+                    researcher_key.map(|key| cost::PricedModel::new(key, config.models.get(key))),
                     room.context_size(),
                 );
                 (summary, shown)
@@ -2529,14 +2520,13 @@ async fn run_model_turn(
                 return Ok(());
             }
             let turn_items = std::mem::take(&mut response.turn_items);
-            let mut reply_cost =
-                cost::ReplyCost::new(response.usage, prepared.model_config.price.as_ref());
+            let mut reply_cost = cost::ReplyCost::for_model(response.usage, &prepared.model_config);
             if let (Some(spend), Some(researcher)) = (research_spend, &prepared.researcher) {
-                reply_cost = reply_cost.with_research(cost::ResearchCost::new(
+                reply_cost = reply_cost.with_research(cost::ResearchCost::for_model(
                     spend.calls,
                     spend.failed,
                     spend.usage,
-                    researcher.config.price.as_ref(),
+                    &researcher.config,
                 ));
             }
             // The cost joins the room's total only with the turn it paid for,
@@ -2551,23 +2541,27 @@ async fn run_model_turn(
                             turn_items,
                         )
                         .then(|| {
-                            room.cost.record(&reply_cost);
                             room.record_context(
                                 prepared.model_config.wire_format,
                                 reply_cost.usage.as_ref(),
                             );
                             room.memory = prepared.memory.clone();
-                            room.settings.shows_cost(false).then(|| {
-                                cost::cost_line(&reply_cost, &room.cost, room.context_size())
-                            })
+                            room.cost.record_reply(
+                                &reply_cost,
+                                &prepared.model_config,
+                                room.settings.shows_cost(false),
+                                room.context_size(),
+                            )
                         }),
                     // No conversation grows, so the cost line has no chat size;
                     // a standalone turn runs only in a shared group.
                     TurnKind::Standalone => (room.generation() == prepared.generation).then(|| {
-                        room.cost.record(&reply_cost);
-                        room.settings
-                            .shows_cost(true)
-                            .then(|| cost::cost_line(&reply_cost, &room.cost, None))
+                        room.cost.record_reply(
+                            &reply_cost,
+                            &prepared.model_config,
+                            room.settings.shows_cost(true),
+                            None,
+                        )
                     }),
                 })
             };
@@ -2842,17 +2836,18 @@ async fn summarize_into_new_chat(
     }
 
     let summary = response.text.trim().to_string();
-    let reply_cost = cost::ReplyCost::new(response.usage, prepared.model_config.price.as_ref());
+    let reply_cost = cost::ReplyCost::for_model(response.usage, &prepared.model_config);
     let committed = {
         let mut rooms = handles.rooms.lock().await;
         rooms.get_mut(chat_id).and_then(|room| {
             (room.generation() == prepared.generation).then(|| {
-                room.cost.record(&reply_cost);
                 room.record_context(prepared.model_config.wire_format, reply_cost.usage.as_ref());
-                let cost_line = room
-                    .settings
-                    .shows_cost(false)
-                    .then(|| cost::cost_line(&reply_cost, &room.cost, room.context_size()));
+                let cost_line = room.cost.record_reply(
+                    &reply_cost,
+                    &prepared.model_config,
+                    room.settings.shows_cost(false),
+                    room.context_size(),
+                );
                 room.continue_from_summary(summary.clone());
                 cost_line
             })
@@ -7317,6 +7312,7 @@ mod tests {
             cache_write: None,
             output: 40.0,
             web_search: Some(10.0),
+            long_context: None,
         });
         let mut sol = test_model(WireFormat::Responses);
         sol.model_name = "gpt-6.2-sol".to_string();
@@ -7327,6 +7323,7 @@ mod tests {
             cache_write: Some(2.5),
             output: 10.0,
             web_search: Some(10.0),
+            long_context: None,
         });
         {
             let mut config = handles.config.lock().await;

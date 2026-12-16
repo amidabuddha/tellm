@@ -6,13 +6,16 @@
 //! Otherwise the model's `price` table from config.toml gives an estimate,
 //! marked with "≈". Without either, the line shows token counts. Both end
 //! with the chat's size against its token budget, when the size is known.
+//! ChatGPT plan replies show usage and a separate API price comparison.
 //!
 //! A reply that used research (DESIGN.md § Research) also paid the research
 //! model, priced with that model's own table. Its share is shown beside the
 //! reply's searches and counts toward the totals, while the token totals,
 //! the cache share and the chat's size stay the conversation model's own.
 
-use tellm_config::ModelPrice;
+mod plan;
+
+use tellm_config::{ModelAuth, ModelConfig, ModelPrice};
 use tellm_core::Usage;
 
 use crate::summary::CONTEXT_SUMMARY_TOKENS;
@@ -31,14 +34,24 @@ pub(crate) enum CostSource {
 pub(crate) struct ReplyCost {
     /// The conversation model's usage, summed over the requests of the turn.
     pub(crate) usage: Option<Usage>,
-    /// US dollars and where the figure came from; `None` when the provider
-    /// reported no cost and the model has no price.
+    /// API spend and its source. Unavailable for plan replies.
     pub(crate) cost: Option<(f64, CostSource)>,
     /// What the turn's research calls used, when it made any.
     pub(crate) research: Option<ResearchCost>,
 }
 
 impl ReplyCost {
+    pub(crate) fn for_model(usage: Option<Usage>, model: &ModelConfig) -> Self {
+        match model.auth {
+            ModelAuth::ApiKey => Self::new(usage, model.price.as_ref()),
+            ModelAuth::ChatGpt => Self {
+                usage,
+                cost: None,
+                research: None,
+            },
+        }
+    }
+
     pub(crate) fn new(usage: Option<Usage>, price: Option<&ModelPrice>) -> Self {
         Self {
             usage,
@@ -95,6 +108,8 @@ pub(crate) struct ResearchCost {
     pub(crate) calls: u64,
     /// Calls that failed.
     pub(crate) failed: u64,
+    /// A plan researcher has no API charge to add to the main model.
+    on_plan: bool,
     /// The successful calls' usage, summed; `None` when one of them
     /// reported none, or when none succeeded.
     pub(crate) usage: Option<Usage>,
@@ -103,6 +118,25 @@ pub(crate) struct ResearchCost {
 }
 
 impl ResearchCost {
+    pub(crate) fn for_model(
+        calls: u64,
+        failed: u64,
+        usage: Option<Usage>,
+        model: &ModelConfig,
+    ) -> Self {
+        if model.auth == ModelAuth::ChatGpt {
+            Self {
+                calls,
+                failed,
+                usage,
+                on_plan: true,
+                cost: Some((0.0, CostSource::Reported)),
+            }
+        } else {
+            Self::new(calls, failed, usage, model.price.as_ref())
+        }
+    }
+
     pub(crate) fn new(
         calls: u64,
         failed: u64,
@@ -117,6 +151,7 @@ impl ResearchCost {
         Self {
             calls,
             failed,
+            on_plan: false,
             usage,
             cost,
         }
@@ -170,11 +205,30 @@ pub(crate) struct ChatCost {
     pub(crate) research_output_tokens: u64,
     /// The research share of `nano_usd`.
     research_nano_usd: u64,
+    /// Illustrative API charges never enter the room's spending totals.
+    plan: plan::Comparison,
 }
 
 const NANO_USD_PER_DOLLAR: f64 = 1_000_000_000.0;
 
 impl ChatCost {
+    /// Record every committed turn, including those with the footer hidden.
+    pub(crate) fn record_reply(
+        &mut self,
+        reply: &ReplyCost,
+        model: &ModelConfig,
+        shown: bool,
+        context: Option<ChatSize>,
+    ) -> Option<String> {
+        self.record(reply);
+        if model.auth == ModelAuth::ChatGpt {
+            let estimate = self.plan.record(model.price.as_ref(), reply.usage);
+            shown.then(|| plan::footer(self, reply.usage, estimate))
+        } else {
+            shown.then(|| cost_line(reply, self, context))
+        }
+    }
+
     pub(crate) fn record(&mut self, reply: &ReplyCost) {
         self.replies = self.replies.saturating_add(1);
         if let Some(usage) = &reply.usage {
@@ -301,6 +355,7 @@ fn reply_notes(reply: &ReplyCost) -> Vec<String> {
             notes.push("research failed".to_string());
         } else {
             notes.push(match research.cost {
+                _ if research.on_plan => "research on ChatGPT plan".to_string(),
                 Some((usd, source)) => format!("research {}{}", marker(source), format_usd(usd)),
                 None => "research cost unknown".to_string(),
             });
@@ -343,12 +398,22 @@ fn chat_size(size: ChatSize) -> String {
     )
 }
 
-/// A model named in the `/cost` reply: its key and whether it has a price
-/// table, which decides the hint for replies whose cost is unknown.
+/// The model details used in the `/cost` reply and its configuration hints.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PricedModel<'a> {
-    pub(crate) key: &'a str,
-    pub(crate) has_price: bool,
+    key: &'a str,
+    has_price: bool,
+    plan: bool,
+}
+
+impl<'a> PricedModel<'a> {
+    pub(crate) fn new(key: &'a str, model: Option<&ModelConfig>) -> Self {
+        Self {
+            key,
+            has_price: model.is_some_and(|model| model.price.is_some()),
+            plan: model.is_some_and(|model| model.auth == ModelAuth::ChatGpt),
+        }
+    }
 }
 
 /// The `/cost` reply. `model` is the room's model and `researcher` its
@@ -361,7 +426,9 @@ pub(crate) fn summary(
     context: Option<ChatSize>,
 ) -> String {
     let mut lines = Vec::new();
-    if chat.replies == 0 {
+    if model.plan {
+        lines = plan::summary(chat, model.key, model.has_price, context);
+    } else if chat.replies == 0 {
         lines.push("No replies in this chat yet.".to_string());
     } else {
         let total = if chat.costed_replies == 0 && chat.nano_usd == 0 {
@@ -381,34 +448,7 @@ pub(crate) fn summary(
             plural(chat.replies, "reply", "replies")
         ));
 
-        let mut tokens = format!("Tokens: {} in", format_tokens(chat.input_total()));
-        let mut input_detail = Vec::new();
-        if chat.cached_input_tokens > 0 {
-            input_detail.push(format!(
-                "{} cached",
-                format_tokens(chat.cached_input_tokens)
-            ));
-        }
-        if chat.cache_write_tokens > 0 {
-            input_detail.push(format!(
-                "{} cache writes",
-                format_tokens(chat.cache_write_tokens)
-            ));
-        }
-        if !input_detail.is_empty() {
-            tokens.push_str(&format!(" ({})", input_detail.join(", ")));
-        }
-        tokens.push_str(&format!(" · {} out", format_tokens(chat.output_tokens)));
-        if chat.reasoning_tokens > 0 {
-            tokens.push_str(&format!(
-                " ({} reasoning)",
-                format_tokens(chat.reasoning_tokens)
-            ));
-        }
-        if chat.web_searches > 0 {
-            tokens.push_str(&format!(" · {}", searches(chat.web_searches)));
-        }
-        lines.push(tokens);
+        lines.push(token_breakdown(chat));
 
         if chat.research_calls > 0 {
             let name = researcher.map_or("the research model", |model| model.key);
@@ -427,7 +467,9 @@ pub(crate) fn summary(
                 format_tokens(chat.research_input_tokens),
                 format_tokens(chat.research_output_tokens)
             ));
-            if chat.research_nano_usd > 0 {
+            if researcher.is_some_and(|model| model.plan) {
+                research.push_str(" · ChatGPT plan");
+            } else if chat.research_nano_usd > 0 {
                 research.push_str(&format!(" · ≈ {}", format_usd(chat.research_usd())));
             }
             lines.push(research);
@@ -456,7 +498,7 @@ pub(crate) fn summary(
         if uncosted > 0 {
             let unpriced = std::iter::once(model)
                 .chain(researcher.filter(|_| chat.research_calls > 0))
-                .find(|model| !model.has_price);
+                .find(|model| !model.plan && !model.has_price);
             let reason = match unpriced {
                 Some(model) => format!("add a [models.{}.price] table to config.toml", model.key),
                 None => "the provider reported no usage".to_string(),
@@ -474,6 +516,37 @@ pub(crate) fn summary(
     });
     lines.push("Totals start over with /new.".to_string());
     lines.join("\n")
+}
+
+fn token_breakdown(chat: &ChatCost) -> String {
+    let mut tokens = format!("Tokens: {} in", format_tokens(chat.input_total()));
+    let mut input_detail = Vec::new();
+    if chat.cached_input_tokens > 0 {
+        input_detail.push(format!(
+            "{} cached",
+            format_tokens(chat.cached_input_tokens)
+        ));
+    }
+    if chat.cache_write_tokens > 0 {
+        input_detail.push(format!(
+            "{} cache writes",
+            format_tokens(chat.cache_write_tokens)
+        ));
+    }
+    if !input_detail.is_empty() {
+        tokens.push_str(&format!(" ({})", input_detail.join(", ")));
+    }
+    tokens.push_str(&format!(" · {} out", format_tokens(chat.output_tokens)));
+    if chat.reasoning_tokens > 0 {
+        tokens.push_str(&format!(
+            " ({} reasoning)",
+            format_tokens(chat.reasoning_tokens)
+        ));
+    }
+    if chat.web_searches > 0 {
+        tokens.push_str(&format!(" · {}", searches(chat.web_searches)));
+    }
+    tokens
 }
 
 fn marker(source: CostSource) -> &'static str {
@@ -554,6 +627,7 @@ mod tests {
     fn gpt(has_price: bool) -> PricedModel<'static> {
         PricedModel {
             key: "gpt",
+            plan: false,
             has_price,
         }
     }
@@ -565,6 +639,7 @@ mod tests {
             cache_write: Some(10.0),
             output: 40.0,
             web_search: Some(10.0),
+            long_context: None,
         }
     }
 
@@ -738,6 +813,7 @@ mod tests {
             cache_write: Some(2.5),
             output: 10.0,
             web_search: None,
+            long_context: None,
         }
     }
 
@@ -767,6 +843,7 @@ mod tests {
             gpt(true),
             Some(PricedModel {
                 key: "sol",
+                plan: false,
                 has_price: true,
             }),
             None,
@@ -798,6 +875,7 @@ mod tests {
             gpt(true),
             Some(PricedModel {
                 key: "sol",
+                plan: false,
                 has_price: false,
             }),
             None,
@@ -822,6 +900,104 @@ mod tests {
         assert_eq!(
             cost_line(&reply, &chat, None),
             "Tokens 1k in · 100 out · no price set · 1 search, research ≈ $0.0020, 1 of 3 research calls failed"
+        );
+    }
+
+    #[test]
+    fn plan_comparisons_use_each_replys_rates_and_keep_cached_input_in_the_total() {
+        let model: ModelConfig = toml::from_str(
+            r#"
+            wire_format = "responses"
+            model_name = "any-model"
+            auth = "chatgpt"
+            [price]
+            input = 8
+            cached_input = 0.4
+            cache_write = 10
+            output = 40
+            web_search = 10
+            [price.long_context]
+            above_input_tokens = 272000
+            input_multiplier = 2
+            output_multiplier = 1.5
+        "#,
+        )
+        .unwrap();
+        let mut chat = ChatCost::default();
+        let record = |chat: &mut ChatCost, usage, shown| {
+            let reply = ReplyCost::for_model(usage, &model);
+            chat.record_reply(&reply, &model, shown, None)
+        };
+        assert_eq!(
+            record(&mut chat, Some(usage(157_600, 0, 4_700, 25)), false),
+            None
+        );
+        record(&mut chat, Some(usage(200_000, 20_000, 8_100, 29)), false);
+        let last = usage(193_200, 17_100, 7_100, 22);
+        let line = record(&mut chat, Some(last), true).unwrap();
+        assert_eq!(
+            line,
+            "ChatGPT plan · 210.3k in (17.1k cached) · 7.1k out · 22 searches\n\
+                          This chat · 587.9k in · 19.9k out\n\
+                          API equivalent ≈ $2.06 this reply · ≈ $5.98 this chat"
+        );
+        assert_eq!(chat.usd(), 0.0);
+        let info = PricedModel::new("astra", Some(&model));
+        let detail = summary(&chat, true, info, None, None);
+        assert!(
+            detail.contains("37.1k cached") && detail.contains("76 searches"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("6.3%") && detail.contains("2 of 3 replies"),
+            "{detail}"
+        );
+        assert!(detail.contains("API equivalent ≈ $5.98"), "{detail}");
+        assert!(
+            !detail.contains("Long-context") && !detail.contains("150k"),
+            "{detail}"
+        );
+
+        let missing = record(&mut chat, None, true).unwrap();
+        assert!(
+            missing.contains("3 of 4 replies") && missing.contains("partial"),
+            "{missing}"
+        );
+        let mut long = usage(250_000, 20_000, 500, 1);
+        long.cache_write_tokens = 10_000;
+        long.other_web_actions = 2;
+        let line = record(&mut chat, Some(long), true).unwrap();
+        assert!(line.contains("API equivalent ≈ $4.26 this reply"), "{line}");
+        let detail = summary(&chat, true, info, None, None);
+        assert!(
+            detail.contains("Long-context rates applied to 1 request."),
+            "{detail}"
+        );
+        assert!(detail.contains("2 other web actions"), "{detail}");
+        assert!(detail.contains("10k cache writes"), "{detail}");
+    }
+
+    #[test]
+    fn a_plan_researcher_does_not_inflate_api_spend() {
+        let researcher: ModelConfig = toml::from_str(
+            r#"
+            wire_format = "responses"
+            model_name = "custom"
+            auth = "chatgpt"
+            [price]
+            input = 17
+            output = 40
+        "#,
+        )
+        .unwrap();
+        let helper = ResearchCost::for_model(1, 0, Some(usage(100_000, 0, 800, 2)), &researcher);
+        let reply =
+            ReplyCost::new(Some(usage(1000, 0, 100, 0)), Some(&price())).with_research(helper);
+        let mut chat = ChatCost::default();
+        chat.record(&reply);
+        assert_eq!(
+            cost_line(&reply, &chat, None),
+            "Cost ≈ $0.012 (2 searches, research on ChatGPT plan) · this chat ≈ $0.012"
         );
     }
 

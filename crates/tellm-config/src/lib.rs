@@ -92,8 +92,7 @@ pub struct ModelConfig {
     #[serde(default)]
     pub api_key_secret: Option<String>,
     /// `"chatgpt"` runs the model on the signed-in ChatGPT plan instead of
-    /// an API key; it then takes no `api_key_secret`, `base_url`,
-    /// `researcher` or `price`.
+    /// an API key. It takes no `api_key_secret`, `base_url` or `researcher`.
     #[serde(default, skip_serializing_if = "ModelAuth::is_api_key")]
     pub auth: ModelAuth,
     #[serde(default)]
@@ -122,6 +121,7 @@ pub struct ModelConfig {
     /// user's to keep current; tellm never fetches them. When unset, the
     /// cost line shows the provider's own reported cost if it sends one
     /// (xAI, OpenRouter), and token counts otherwise.
+    /// On a ChatGPT plan these rates are for API comparisons only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub price: Option<ModelPrice>,
     /// Key of another configured model that searches the web for this one.
@@ -138,9 +138,8 @@ pub struct ModelConfig {
 
 /// US-dollar list prices for one model. Token prices are per million tokens;
 /// `web_search` is per 1,000 searches. Only `input` and `output` are
-/// required: cache reads and writes fall back to the input price, which can
-/// overstate a cached reply but never understates one, and searches fall back
-/// to free.
+/// required. Cache reads and writes fall back to the input price and searches
+/// fall back to free.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelPrice {
@@ -158,14 +157,31 @@ pub struct ModelPrice {
     /// Provider-native web searches, per 1,000.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_search: Option<f64>,
+    /// Optional whole-reply price adjustments for long input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_context: Option<LongContextPrice>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LongContextPrice {
+    pub above_input_tokens: u64,
+    /// Applies to ordinary input, cache reads and cache writes.
+    pub input_multiplier: f64,
+    pub output_multiplier: f64,
 }
 
 impl ModelPrice {
+    pub fn long_context_for(&self, usage: &tellm_core::Usage) -> Option<LongContextPrice> {
+        self.long_context
+            .filter(|tier| usage.total_input_tokens() > tier.above_input_tokens)
+    }
+
     /// Estimated US-dollar cost of one reply's usage at these prices.
     pub fn cost_usd(&self, usage: &tellm_core::Usage) -> f64 {
         let per_token =
             |price_per_million: f64, tokens: u64| price_per_million * tokens as f64 / 1_000_000.0;
-        per_token(self.input, usage.input_tokens)
+        let input = per_token(self.input, usage.input_tokens)
             + per_token(
                 self.cached_input.unwrap_or(self.input),
                 usage.cached_input_tokens,
@@ -173,9 +189,13 @@ impl ModelPrice {
             + per_token(
                 self.cache_write.unwrap_or(self.input),
                 usage.cache_write_tokens,
-            )
-            + per_token(self.output, usage.output_tokens)
-            + self.web_search.unwrap_or(0.0) * usage.web_searches as f64 / 1_000.0
+            );
+        let output = per_token(self.output, usage.output_tokens);
+        let tokens = match self.long_context_for(usage) {
+            Some(tier) => input * tier.input_multiplier + output * tier.output_multiplier,
+            None => input + output,
+        };
+        tokens + self.web_search.unwrap_or(0.0) * usage.web_searches as f64 / 1_000.0
     }
 
     fn fields(&self) -> [(&'static str, Option<f64>); 5] {
@@ -415,6 +435,23 @@ impl Config {
                 }
             }
             if let Some(price) = &model.price {
+                if let Some(tier) = price.long_context {
+                    if tier.above_input_tokens == 0 {
+                        problems.push(format!(
+                            "model \"{key}\": price.long_context.above_input_tokens must be positive"
+                        ));
+                    }
+                    for (field, value) in [
+                        ("input_multiplier", tier.input_multiplier),
+                        ("output_multiplier", tier.output_multiplier),
+                    ] {
+                        if !value.is_finite() || value < 0.0 {
+                            problems.push(format!(
+                                "model \"{key}\": price.long_context.{field} must be finite and non-negative"
+                            ));
+                        }
+                    }
+                }
                 for (field, value) in price.fields() {
                     if let Some(value) = value
                         && !(value.is_finite() && value >= 0.0)
@@ -477,7 +514,6 @@ impl Config {
                     ("api_key_secret", model.api_key_secret.is_some()),
                     ("base_url", model.base_url.is_some()),
                     ("researcher", model.researcher.is_some()),
-                    ("price", model.price.is_some()),
                 ] {
                     if set {
                         problems.push(format!(
@@ -1568,13 +1604,6 @@ mod tests {
         wrong.wire_format = WireFormat::Anthropic;
         wrong.api_key_secret = Some("openai_api_key".into());
         wrong.base_url = Some("https://api.openai.com/v1".into());
-        wrong.price = Some(ModelPrice {
-            input: 1.0,
-            cached_input: None,
-            cache_write: None,
-            output: 1.0,
-            web_search: None,
-        });
         let Err(ConfigError::Invalid(problems)) = config(&[("astra", wrong)], "astra").validate()
         else {
             panic!("a plan model with key settings must be refused");
@@ -1583,7 +1612,6 @@ mod tests {
             "needs wire_format \"responses\"",
             "takes no api_key_secret",
             "takes no base_url",
-            "takes no price",
         ] {
             assert!(
                 problems.iter().any(|problem| problem.contains(expected)),
@@ -2105,6 +2133,7 @@ telegram_chat_ids = [42]
             cache_write: Some(10.0),
             output: 40.0,
             web_search: Some(10.0),
+            long_context: None,
         });
         let c = config(&[("gpt", gpt)], "gpt");
 
@@ -2133,6 +2162,70 @@ telegram_chat_ids = [42]
     }
 
     #[test]
+    fn plan_price_is_optional_and_long_context_uses_only_this_replys_input() {
+        let mut c: Config = toml::from_str(
+            r#"
+            default_model = "astra"
+            [models.astra]
+            wire_format = "responses"
+            model_name = "gpt-6.3-astra"
+            auth = "chatgpt"
+            [models.astra.price]
+            input = 3
+            cached_input = 1
+            cache_write = 4
+            output = 7
+            web_search = 10
+            [models.astra.price.long_context]
+            above_input_tokens = 2000
+            input_multiplier = 2
+            output_multiplier = 1.5
+        "#,
+        )
+        .unwrap();
+        c.validate().unwrap();
+        let back: Config = toml::from_str(&toml::to_string(&c).unwrap()).unwrap();
+        let price = c.models["astra"].price.unwrap();
+        assert_eq!(back.models["astra"].price, Some(price));
+        let mut usage = tellm_core::Usage {
+            input_tokens: 1000,
+            cached_input_tokens: 600,
+            cache_write_tokens: 400,
+            output_tokens: 1000,
+            web_searches: 1,
+            ..Default::default()
+        };
+        assert!((price.cost_usd(&usage) - 0.0222).abs() < 1e-9);
+        usage.cached_input_tokens += 1;
+        assert!((price.cost_usd(&usage) - 0.030902).abs() < 1e-9);
+
+        let tier = c
+            .models
+            .get_mut("astra")
+            .unwrap()
+            .price
+            .as_mut()
+            .unwrap()
+            .long_context
+            .as_mut()
+            .unwrap();
+        tier.above_input_tokens = 0;
+        tier.input_multiplier = -1.0;
+        tier.output_multiplier = f64::NAN;
+        let problems = c.validate().unwrap_err().to_string();
+        for field in [
+            "above_input_tokens",
+            "input_multiplier",
+            "output_multiplier",
+        ] {
+            assert!(
+                problems.contains(&format!("price.long_context.{field}")),
+                "{problems}"
+            );
+        }
+    }
+
+    #[test]
     fn price_values_must_be_finite_and_non_negative() {
         let mut gpt = model(WireFormat::Responses, None);
         gpt.price = Some(ModelPrice {
@@ -2141,6 +2234,7 @@ telegram_chat_ids = [42]
             cache_write: None,
             output: f64::INFINITY,
             web_search: Some(0.0),
+            long_context: None,
         });
         let error = config(&[("gpt", gpt)], "gpt")
             .validate()
@@ -2171,6 +2265,7 @@ telegram_chat_ids = [42]
             cache_write: Some(10.0),
             output: 40.0,
             web_search: Some(10.0),
+            long_context: None,
         };
         // 8 + 0.8 + 10 + 20 + 0.03
         assert!((full.cost_usd(&usage) - 38.83).abs() < 1e-9);
@@ -2181,6 +2276,7 @@ telegram_chat_ids = [42]
             cache_write: None,
             output: 10.0,
             web_search: None,
+            long_context: None,
         };
         // 2 + 4 + 2 + 5, searches free
         assert!((minimal.cost_usd(&usage) - 13.0).abs() < 1e-9);
