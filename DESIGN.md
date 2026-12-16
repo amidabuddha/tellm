@@ -1302,6 +1302,14 @@ because tellm is an agent OpenAI hasn't verified.
   output; `response.failed` and `error` events end it with their error, and
   a stream that closes before any of them is an error that suggests sending
   the message again.
+- The plan route rules out `background` (checked 2026-12-16, preview
+  limitations), so tellm keeps the stream open for long replies. It waits
+  up to 10 minutes for the response headers. Every chunk, including a
+  keep-alive, starts a fresh 10-minute wait. The whole request has a
+  one-hour deadline so a stream of keep-alives cannot hold the room
+  indefinitely. Responses requests with an API key keep a 10-minute
+  deadline for the whole request. Both routes share the connection pool
+  and the 10-second connect timeout.
 - The plan runs web search but not image generation, and function tools
   would need a namespace, so a plan model gets no research function and
   can't name a researcher. `/imagegen` is off for it, and the client refuses

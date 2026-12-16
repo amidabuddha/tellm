@@ -32,16 +32,16 @@ pub struct MockResponse {
     content_type: String,
     body: Vec<u8>,
     include_content_length: bool,
+    delayed_chunks: Vec<(Duration, Vec<u8>)>,
 }
 
 impl MockResponse {
     pub fn json(status: u16, value: Value) -> Self {
-        Self {
+        Self::bytes(
             status,
-            content_type: "application/json".to_string(),
-            body: serde_json::to_vec(&value).expect("mock JSON response must serialize"),
-            include_content_length: true,
-        }
+            "application/json",
+            serde_json::to_vec(&value).expect("mock JSON response must serialize"),
+        )
     }
 
     pub fn bytes(status: u16, content_type: &str, body: impl Into<Vec<u8>>) -> Self {
@@ -50,6 +50,7 @@ impl MockResponse {
             content_type: content_type.to_string(),
             body: body.into(),
             include_content_length: true,
+            delayed_chunks: Vec::new(),
         }
     }
 
@@ -59,11 +60,15 @@ impl MockResponse {
         body: impl Into<Vec<u8>>,
     ) -> Self {
         Self {
-            status,
-            content_type: content_type.to_string(),
-            body: body.into(),
             include_content_length: false,
+            ..Self::bytes(status, content_type, body)
         }
+    }
+
+    /// Append more body bytes after a pause since the preceding write.
+    pub fn then_bytes(mut self, delay: Duration, bytes: impl Into<Vec<u8>>) -> Self {
+        self.delayed_chunks.push((delay, bytes.into()));
+        self
     }
 }
 
@@ -214,7 +219,8 @@ fn write_response(stream: &mut TcpStream, response: MockResponse) {
         "ERROR"
     };
     let content_length = if response.include_content_length {
-        format!("Content-Length: {}\r\n", response.body.len())
+        let extra: usize = response.delayed_chunks.iter().map(|(_, b)| b.len()).sum();
+        format!("Content-Length: {}\r\n", response.body.len() + extra)
     } else {
         String::new()
     };
@@ -223,9 +229,15 @@ fn write_response(stream: &mut TcpStream, response: MockResponse) {
         response.status, reason, response.content_type
     );
     // A client that has gone away meanwhile simply misses its response.
-    let _ = stream
-        .write_all(headers.as_bytes())
-        .and_then(|()| stream.write_all(&response.body));
+    if stream.write_all(headers.as_bytes()).is_err() || stream.write_all(&response.body).is_err() {
+        return;
+    }
+    for (delay, bytes) in response.delayed_chunks {
+        thread::sleep(delay);
+        if stream.write_all(&bytes).is_err() {
+            return;
+        }
+    }
 }
 
 fn find_header_end(buffer: &[u8]) -> Option<usize> {

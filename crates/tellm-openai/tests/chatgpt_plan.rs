@@ -73,6 +73,57 @@ fn finished(status: &str, output: Value) -> Value {
     })
 }
 
+// Shorten the ten-minute wait. Each keep-alive arrives comfortably inside
+// it, but four of them take longer than one whole wait.
+const WAIT: Duration = Duration::from_millis(300);
+const GAP: Duration = Duration::from_millis(100);
+
+fn slow_reply(keep_alives: usize, final_gap: Duration) -> MockResponse {
+    let mut reply = stream_response(&[json!({ "type": "response.created" })]);
+    for _ in 0..keep_alives {
+        reply = reply.then_bytes(GAP, ": keep-alive\n\n");
+    }
+    let done = finished("completed", json!([message("Finally")]));
+    reply.then_bytes(final_gap, sse(&[done]))
+}
+
+async fn read_slow_reply(reply: MockResponse) -> Result<String, ProviderError> {
+    let server = MockHttpServer::start(vec![reply]);
+    let client = Responses::with_base_url_and_timeout(
+        "plan-access-token",
+        Some(server.base_url().to_string()),
+        WAIT,
+    )
+    .with_chatgpt_plan();
+    let response = client.chat(&request()).await;
+    assert_eq!(server.requests().len(), 1);
+    response.map(|response| response.text)
+}
+
+#[tokio::test]
+async fn a_plan_stream_can_outlast_the_non_streamed_deadline() {
+    let text = read_slow_reply(slow_reply(4, GAP)).await.unwrap();
+    assert_eq!(text, "Finally");
+}
+
+#[tokio::test]
+async fn a_plan_stream_that_goes_silent_still_times_out() {
+    let error = read_slow_reply(slow_reply(1, WAIT * 2)).await.unwrap_err();
+    assert!(
+        matches!(error, ProviderError::Http(ref e) if e.is_timeout()),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn keep_alives_cannot_hold_a_room_forever() {
+    let error = read_slow_reply(slow_reply(24, GAP)).await.unwrap_err();
+    assert!(
+        matches!(error, ProviderError::Http(ref e) if e.is_timeout()),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn a_plan_request_is_streamed_and_read_to_the_finished_response() {
     let reasoning = json!({ "type": "reasoning", "id": "rs_1", "encrypted_content": "opaque" });
@@ -111,6 +162,7 @@ async fn a_plan_request_is_streamed_and_read_to_the_finished_response() {
     assert_eq!(body["input"][0]["role"], "developer");
     assert_eq!(body["tools"], json!([{ "type": "web_search" }]));
     for refused in [
+        "background",
         "max_output_tokens",
         "temperature",
         "previous_response_id",

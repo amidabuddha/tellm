@@ -657,6 +657,28 @@ async fn stalled_provider_request_times_out_instead_of_hanging() {
 }
 
 #[tokio::test]
+async fn an_api_key_request_keeps_its_total_deadline_even_as_data_arrives() {
+    let gap = Duration::from_millis(100);
+    let mut reply = MockResponse::bytes(200, "application/json", "{");
+    for _ in 0..4 {
+        reply = reply.then_bytes(gap, " ");
+    }
+    let mock = MockOpenAi::start(vec![reply.then_bytes(gap, "}")]);
+    let client = Responses::with_base_url_and_timeout(
+        "test-key",
+        Some(mock.base_url().to_string()),
+        gap * 3,
+    );
+
+    let error = client.chat(&request()).await.unwrap_err();
+
+    assert!(
+        matches!(error, ProviderError::Http(ref e) if e.is_timeout()),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn a_connection_closed_without_a_reply_names_that_cause() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());

@@ -222,6 +222,10 @@ usage and the totals for this chat. The plan has no 150k summary trigger.
 Use `/summary` to carry a long conversation into a fresh chat. The 4 MiB
 history cap and OpenAI's context and usage limits still apply.
 
+For long replies on the plan, tellm waits up to an hour while ChatGPT
+keeps sending data. It times out after 10 minutes of silence. You still
+get one complete reply in Telegram.
+
 When the plan's usage limit is reached, the bot says at what time and links
 ChatGPT's usage page; OpenAI gives no reset time. The chat pauses: tellm
 tries the stopped message again every 15 minutes for up to six hours, and

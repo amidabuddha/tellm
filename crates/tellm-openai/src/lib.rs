@@ -108,6 +108,10 @@ pub const META_MODEL_API_BASE_URL: &str = "https://api.meta.ai/v1";
 pub const XAI_BASE_URL: &str = "https://api.x.ai/v1";
 pub const PROVIDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const PROVIDER_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+// A plan stream can stay active through long reasoning and searches. Bound
+// even a stream of keep-alives to six read timeouts (one hour in production)
+// so the room's next message cannot wait forever.
+const PLAN_TIMEOUT_MULTIPLIER: u32 = 6;
 /// `reasoning.effort` sent for `ThinkingLevel::Max` unless the model's
 /// `max_effort` config names another tier. Which tier tops a model's list
 /// differs per model ("max" on some, nothing above "xhigh" or "high" on
@@ -120,6 +124,7 @@ pub const DEFAULT_MAX_EFFORT: &str = "xhigh";
 #[derive(Clone)]
 pub struct Responses {
     http: reqwest::Client,
+    request_timeout: Duration,
     base_url: String,
     api_key: String,
     max_effort: Option<String>,
@@ -130,16 +135,11 @@ pub struct Responses {
 
 impl Responses {
     pub fn new(api_key: impl Into<String>, base_url: Option<String>) -> Self {
-        Self {
-            // Reuse the production connection pool across rooms and model
-            // entries; authentication is still attached per request.
-            http: default_http_client(),
-            base_url: trim_trailing_slash(base_url.unwrap_or_else(|| OPENAI_BASE_URL.to_string())),
-            api_key: api_key.into(),
-            max_effort: None,
-            off_effort: None,
-            chatgpt_plan: false,
-        }
+        // Reuse the production connection pool across rooms and model
+        // entries. Authentication is still attached per request.
+        static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+        let http = CLIENT.get_or_init(|| build_http_client(PROVIDER_REQUEST_TIMEOUT));
+        Self::with_client(api_key, base_url, http.clone(), PROVIDER_REQUEST_TIMEOUT)
     }
 
     /// Sets the `reasoning.effort` sent for `ThinkingLevel::Max`, from the
@@ -165,17 +165,27 @@ impl Responses {
         self
     }
 
+    /// Sets the total timeout for ordinary requests and the time to wait
+    /// for each read on a ChatGPT plan. A plan request gets up to six
+    /// times that long in total.
     pub fn with_base_url_and_timeout(
         api_key: impl Into<String>,
         base_url: Option<String>,
         request_timeout: Duration,
     ) -> Self {
+        let http = build_http_client(request_timeout);
+        Self::with_client(api_key, base_url, http, request_timeout)
+    }
+
+    fn with_client(
+        api_key: impl Into<String>,
+        base_url: Option<String>,
+        http: reqwest::Client,
+        request_timeout: Duration,
+    ) -> Self {
         Self {
-            http: reqwest::Client::builder()
-                .connect_timeout(PROVIDER_CONNECT_TIMEOUT.min(request_timeout))
-                .timeout(request_timeout)
-                .build()
-                .expect("valid reqwest client configuration"),
+            http,
+            request_timeout,
             base_url: trim_trailing_slash(base_url.unwrap_or_else(|| OPENAI_BASE_URL.to_string())),
             api_key: api_key.into(),
             max_effort: None,
@@ -185,17 +195,13 @@ impl Responses {
     }
 }
 
-fn default_http_client() -> reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .connect_timeout(PROVIDER_CONNECT_TIMEOUT)
-                .timeout(PROVIDER_REQUEST_TIMEOUT)
-                .build()
-                .expect("valid reqwest client configuration")
-        })
-        .clone()
+fn build_http_client(request_timeout: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(PROVIDER_CONNECT_TIMEOUT.min(request_timeout))
+        .read_timeout(request_timeout)
+        .timeout(request_timeout)
+        .build()
+        .expect("valid reqwest client configuration")
 }
 
 impl Provider for Responses {
@@ -444,11 +450,16 @@ impl Responses {
     /// returns.
     async fn send_plan_request(&self, mut body: Value) -> Result<Value, ProviderError> {
         body["stream"] = json!(true);
+        // The plan requires streaming and refuses `background` (checked
+        // 2026-12-16 against developers.openai.com, Sign in with ChatGPT,
+        // Preview limitations). Override only the total deadline. reqwest
+        // restarts the read timeout when data arrives, including keep-alives.
         let mut response = self
             .http
             .post(format!("{}/responses", self.base_url))
             .bearer_auth(&self.api_key)
             .json(&body)
+            .timeout(self.request_timeout.saturating_mul(PLAN_TIMEOUT_MULTIPLIER))
             .send()
             .await?;
         if !response.status().is_success() {
