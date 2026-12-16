@@ -2161,6 +2161,7 @@ telegram_chat_ids = [42]
             output_tokens: 500_000,
             reasoning_tokens: 400_000,
             web_searches: 3,
+            other_web_actions: 2,
             reported_cost_usd: None,
             context_tokens: None,
         };

@@ -431,7 +431,7 @@ impl RoomState {
 /// same run. A research turn's main model never searches itself, so its
 /// size is measured as usual.
 fn reply_measures_conversation(wire_format: WireFormat, usage: &Usage) -> bool {
-    usage.web_searches == 0 || !matches!(wire_format, WireFormat::Responses | WireFormat::Anthropic)
+    !usage.used_web() || !matches!(wire_format, WireFormat::Responses | WireFormat::Anthropic)
 }
 
 /// How a wire format's crate rewrites a kept turn once what precedes it
@@ -954,6 +954,13 @@ mod tests {
             assert_eq!(room.context_size(), None, "nothing measured yet");
 
             room.record_context(wire_format, Some(&plain(6_000)));
+            let opened_page = Usage {
+                input_tokens: 300_000,
+                other_web_actions: 1,
+                ..Usage::default()
+            };
+            room.record_context(wire_format, Some(&opened_page));
+            assert_eq!(room.context_size(), size(6_000, true));
             room.record_context(wire_format, Some(&searched(54_100)));
             assert_eq!(room.context_size(), size(6_000, true), "{wire_format:?}");
             room.record_context(wire_format, Some(&searched(90_000)));

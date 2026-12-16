@@ -545,6 +545,7 @@ mod tests {
             output_tokens: output,
             reasoning_tokens: 0,
             web_searches: searches,
+            other_web_actions: 0,
             reported_cost_usd: None,
             context_tokens: None,
         }

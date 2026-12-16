@@ -40,9 +40,9 @@
 //!   `input_tokens_details.cache_write_tokens` billed writes, so ordinary input
 //!   is the remainder; `output_tokens` includes
 //!   `output_tokens_details.reasoning_tokens` (checked 2026-11-18 against
-//!   developers.openai.com, prompt caching). Web search is billed per call,
-//!   counted here as `web_search_call` output items (developers.openai.com
-//!   pricing). xAI adds `usage.cost_in_usd_ticks`, the billed cost after
+//!   developers.openai.com, prompt caching). See [`usage_from_response`] for
+//!   the difference between searches and other web actions.
+//!   xAI adds `usage.cost_in_usd_ticks`, the billed cost after
 //!   caching discounts and server-side tool fees at 10^10 ticks per US dollar
 //!   (checked 2026-11-18 against docs.x.ai, cost tracking). Meta Model API
 //!   reports the same OpenAI-shaped fields and no cost.
@@ -285,7 +285,7 @@ impl Provider for Responses {
         {
             text.push_str(note);
         }
-        let usage = usage_from_response(&response_body, &output);
+        let usage = responses_usage(&response_body, &output, !is_xai && !is_meta);
         let mut turn_items = Vec::with_capacity(1 + call_outputs.len() + output.len());
         turn_items.extend(user_message);
         turn_items.extend(call_outputs);
@@ -365,19 +365,45 @@ pub const USD_TICKS_PER_DOLLAR: f64 = 10_000_000_000.0;
 
 /// Reads a Responses `usage` block into disjoint [`Usage`] buckets. Cache
 /// reads and writes are counted inside `input_tokens`, so ordinary input is
-/// what remains after both. Web searches are the `web_search_call` items in
-/// `output`, since search is billed per call.
+/// what remains after both. A null usage block means usage is unknown.
+///
+/// Checked 2026-12-16 against developers.openai.com, Responses create and
+/// web search. OpenAI's optional `tool_usage.web_search.num_requests` counts
+/// billable searches, excluding discounted searches and page operations.
+/// Without it, exclude known page operations from the estimate and preserve
+/// the old count for items with no action. Other Responses providers keep
+/// their existing per-item count.
 pub fn usage_from_response(body: &Value, output: &[Value]) -> Option<Usage> {
-    let usage = body.get("usage")?;
+    responses_usage(body, output, true)
+}
+
+fn responses_usage(body: &Value, output: &[Value], openai: bool) -> Option<Usage> {
+    let usage = body.get("usage").filter(|value| value.is_object())?;
     let cached_input_tokens = usage_count(usage, "/input_tokens_details/cached_tokens");
     let cache_write_tokens = usage_count(usage, "/input_tokens_details/cache_write_tokens");
     let input_tokens = usage_count(usage, "/input_tokens")
         .saturating_sub(cached_input_tokens)
         .saturating_sub(cache_write_tokens);
-    let web_searches = output
+    let actions = output
         .iter()
-        .filter(|item| item.get("type").and_then(Value::as_str) == Some("web_search_call"))
-        .count() as u64;
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("web_search_call"));
+    let action_count = actions.clone().count() as u64;
+    let web_searches = if openai {
+        body.pointer("/tool_usage/web_search/num_requests")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| {
+                actions
+                    .filter(|item| {
+                        !matches!(
+                            item.pointer("/action/type").and_then(Value::as_str),
+                            Some("open_page" | "find_in_page")
+                        )
+                    })
+                    .count() as u64
+            })
+    } else {
+        action_count
+    };
     let reported_cost_usd = usage
         .get("cost_in_usd_ticks")
         .and_then(Value::as_u64)
@@ -390,6 +416,7 @@ pub fn usage_from_response(body: &Value, output: &[Value]) -> Option<Usage> {
         output_tokens: usage_count(usage, "/output_tokens"),
         reasoning_tokens: usage_count(usage, "/output_tokens_details/reasoning_tokens"),
         web_searches,
+        other_web_actions: action_count.saturating_sub(web_searches),
         reported_cost_usd,
         context_tokens: None,
     })
@@ -1111,6 +1138,25 @@ mod tests {
         assert_eq!(usage.reasoning_tokens, 600);
         assert_eq!(usage.web_searches, 2);
         assert_eq!(usage.reported_cost_usd, None);
+    }
+
+    #[test]
+    fn web_activity_and_billable_searches_can_differ() {
+        let output = [
+            json!({"type": "web_search_call", "action": {"type": "search"}}),
+            json!({"type": "web_search_call", "action": {"type": "open_page"}}),
+            json!({"type": "web_search_call", "action": {"type": "find_in_page"}}),
+        ];
+        let mut body = json!({"usage": {"input_tokens": 157600, "output_tokens": 4700}});
+        let usage = usage_from_response(&body, &output).unwrap();
+        assert_eq!((usage.web_searches, usage.other_web_actions), (1, 2));
+        body["tool_usage"] = json!({"web_search": {"num_requests": 0}});
+        let free = usage_from_response(&body, &output).unwrap();
+        assert_eq!((free.web_searches, free.other_web_actions), (0, 3));
+        assert!(free.used_web());
+        let other = responses_usage(&body, &output, false).unwrap();
+        assert_eq!((other.web_searches, other.other_web_actions), (3, 0));
+        assert_eq!(usage_from_response(&json!({"usage": null}), &output), None);
     }
 
     #[test]

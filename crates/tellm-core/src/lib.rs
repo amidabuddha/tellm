@@ -165,8 +165,11 @@ pub struct Usage {
     pub output_tokens: u64,
     /// The part of `output_tokens` spent on reasoning, for display only.
     pub reasoning_tokens: u64,
-    /// Provider-native web searches the reply ran.
+    /// Provider-native web searches to price, as reported or inferred.
     pub web_searches: u64,
+    /// Web actions outside that count, such as opening a page. These still
+    /// affect the conversation's size and whether research used the web.
+    pub other_web_actions: u64,
     /// The cost the provider says it charged for the reply, in US dollars,
     /// when the provider reports one (xAI, OpenRouter).
     pub reported_cost_usd: Option<f64>,
@@ -194,12 +197,19 @@ impl Usage {
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.reasoning_tokens = self.reasoning_tokens.saturating_add(other.reasoning_tokens);
         self.web_searches = self.web_searches.saturating_add(other.web_searches);
+        self.other_web_actions = self
+            .other_web_actions
+            .saturating_add(other.other_web_actions);
         self.reported_cost_usd = match (self.reported_cost_usd, other.reported_cost_usd) {
             (Some(left), Some(right)) => Some(left + right),
             _ => None,
         };
         // `other` came later and resent everything before it.
         self.context_tokens = Some(other.context_size());
+    }
+
+    pub fn used_web(&self) -> bool {
+        self.web_searches > 0 || self.other_web_actions > 0
     }
 
     /// The conversation's size after this reply, in tokens.
@@ -549,6 +559,7 @@ mod tests {
             output_tokens: 5,
             reasoning_tokens: 3,
             web_searches: 1,
+            other_web_actions: 3,
             reported_cost_usd: Some(0.5),
             context_tokens: None,
         };
@@ -559,6 +570,7 @@ mod tests {
             output_tokens: 7,
             reasoning_tokens: 2,
             web_searches: 2,
+            other_web_actions: 1,
             reported_cost_usd: Some(0.25),
             context_tokens: None,
         });
@@ -568,6 +580,7 @@ mod tests {
         assert_eq!(total.output_tokens, 12);
         assert_eq!(total.reasoning_tokens, 5);
         assert_eq!(total.web_searches, 3);
+        assert_eq!(total.other_web_actions, 4);
         assert_eq!(total.reported_cost_usd, Some(0.75));
         assert_eq!(total.total_input_tokens(), 23);
 

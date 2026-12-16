@@ -444,7 +444,7 @@ fn findings(response: &ChatResponse, sources: &[CitedSource]) -> String {
             text.push_str(&format!("\n- {}", markdown_link(source)));
         }
     }
-    if response.usage.is_some_and(|usage| usage.web_searches == 0) {
+    if response.usage.is_some_and(|usage| !usage.used_web()) {
         text.insert_str(0, NO_SEARCH_PREFIX);
     }
     text

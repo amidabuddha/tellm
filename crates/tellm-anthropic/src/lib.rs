@@ -427,6 +427,7 @@ pub fn usage_from_response(body: &Value) -> Option<Usage> {
         output_tokens: usage_count(usage, "/output_tokens"),
         reasoning_tokens: 0,
         web_searches: usage_count(usage, "/server_tool_use/web_search_requests"),
+        other_web_actions: 0,
         reported_cost_usd: None,
         context_tokens: None,
     })

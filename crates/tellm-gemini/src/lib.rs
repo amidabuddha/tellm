@@ -258,6 +258,7 @@ pub fn usage_from_response(body: &Value) -> Option<Usage> {
         output_tokens: usage_count(usage, "/total_output_tokens").saturating_add(thought_tokens),
         reasoning_tokens: thought_tokens,
         web_searches,
+        other_web_actions: 0,
         reported_cost_usd: None,
         context_tokens: None,
     })

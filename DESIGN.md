@@ -470,7 +470,8 @@ calls a billing API and never fetches prices.
   ordinary input (neither read from nor written to a cache), cache reads,
   cache writes, output (reasoning included, since every provider bills
   reasoning as output), the reasoning part of that output for display,
-  provider-native web searches, and the cost the provider reports, if any.
+  provider-native searches to price, other web actions, and the cost the
+  provider reports, if any.
   Disjoint buckets matter because the shapes differ: OpenAI-style APIs count
   cache reads and writes inside their input total, while Anthropic reports
   them beside it. Each wire-format crate converts its own shape; a reply made
@@ -487,8 +488,13 @@ calls a billing API and never fetches prices.
     `input_tokens_details.cached_tokens` and
     `input_tokens_details.cache_write_tokens`, so ordinary input is the
     remainder; `output_tokens` includes `output_tokens_details.reasoning_tokens`
-    (developers.openai.com, prompt caching). Web search is billed per call and
-    counted as `web_search_call` output items (developers.openai.com pricing).
+    (developers.openai.com, prompt caching). A null usage block gives no
+    usage. OpenAI's `tool_usage.web_search.num_requests` gives the billable
+    search count when present, including zero. Otherwise tellm estimates
+    it from `web_search_call` output items, excluding `open_page` and
+    `find_in_page` actions. All web actions still count as web use for
+    research and context measurement (developers.openai.com, Responses
+    reference and web search). Meta and xAI keep the per-item count.
     Meta Model API reports the same OpenAI-shaped fields and no cost.
   - xAI Responses adds `usage.cost_in_usd_ticks`, the billed amount after
     caching discounts and including server-side tool fees, at 10^10 ticks per
