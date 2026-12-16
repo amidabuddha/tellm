@@ -1205,6 +1205,22 @@ fn spawn_chat_worker(
                     }
                 }
             };
+            // A terminal reset bypasses this queue. Retire the old pause
+            // before it can swallow a fresh message or act on a new command.
+            if let Some(paused) = pause.take() {
+                let origin = handles.for_message(&paused.stopped);
+                let (model, generation) = room_conversation(chat_id, &handles).await;
+                pause = reconcile_pause(
+                    chat_id,
+                    paused,
+                    &origin,
+                    &worker_cancelled,
+                    &mut ready,
+                    model,
+                    generation,
+                )
+                .await;
+            }
             let handles = handles.for_message(&message);
             if let Some(paused) = pause.as_mut()
                 && !usage_pause::runs_while_paused(&message, handles.bot_user_id)
@@ -7313,6 +7329,42 @@ mod tests {
                 && texts.last().unwrap().contains("was dropped"),
             "{texts:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_terminal_reset_retires_the_pause_before_the_next_message() {
+        let telegram = telegram_mock();
+        let provider = MockHttpServer::start(Vec::new());
+        let (handles, limited, sent) = plan_handles(&telegram, &provider).await;
+        let worker = spawn_chat_worker(42, handles.clone(), None);
+        let send_and_wait = |text, replies| {
+            let sender = &worker.sender;
+            let telegram = &telegram;
+            async move {
+                sender.send(text_message(text)).await.unwrap();
+                timeout(Duration::from_secs(3), async {
+                    while sent_texts(telegram).len() < replies {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the worker should reply without waiting for the retry timer");
+            }
+        };
+        send_and_wait("before reset", 1).await;
+        send_and_wait("waiting", 2).await;
+        handles.rooms.lock().await.reset_all_history();
+        limited.store(false, Ordering::Release);
+        send_and_wait("after reset", 4).await;
+        worker.handle.abort();
+
+        let texts = sent_texts(&telegram);
+        assert!(
+            texts[2].contains("and 1 later message were dropped"),
+            "{texts:?}"
+        );
+        assert!(texts[3].contains("answers: after reset"), "{texts:?}");
+        assert_eq!(asked(&sent).len(), 2);
     }
 
     #[tokio::test]

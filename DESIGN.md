@@ -1346,7 +1346,9 @@ only, so a restart drops a pause and what it held.
   the new model answers the stopped message, and the held ones are dropped
   with a notice. A command that starts a new conversation (`/new`, `/role`,
   `/mode message`, a terminal `reset`) drops them all. Both are read from
-  the room after each command, and before each try.
+  the room after each command and before each try. Before holding or
+  handling a new message the worker also checks for a terminal reset, so
+  the first message of the new conversation cannot join the old pause.
 
 ## Configuration
 
