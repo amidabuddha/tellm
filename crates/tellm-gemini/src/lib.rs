@@ -321,6 +321,14 @@ fn request_body(
                 "search_types": ["web_search"]
             }
         ]);
+    } else if request.one_off {
+        // From 2027-01-12 a cache write on Gemini 4 models costs 1.25 times
+        // the input rate, and no later request reads a one-off's input back.
+        // `mode: "off"` stops this turn's writes and keeps cache reads; it
+        // applies to one request only. A request with Google Search keeps
+        // writing, as on the other wire formats. Checked 2026-12-18 against
+        // aistudio.google.com, caching and the v1 Interactions API reference.
+        body["cache_control"] = json!({ "mode": "off" });
     }
 
     if request.image_generation {

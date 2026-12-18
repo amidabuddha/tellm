@@ -105,6 +105,7 @@ pub(crate) fn prepare_standalone_request(
 ) -> PreparedChatRequest {
     let mut request = chat_request_from_room(room, &model_config, researcher.is_some(), input);
     request.history = Vec::new();
+    request.one_off = true;
     PreparedChatRequest {
         model_config,
         request,
@@ -154,6 +155,7 @@ fn chat_request_from_room(
         image_generation: room.settings.image_generation,
         research,
         research_results: Vec::new(),
+        one_off: room.settings.mode == ChatMode::Message,
     }
 }
 
@@ -1097,6 +1099,23 @@ mod tests {
             }],
         );
         assert_eq!(chat_request.history.len(), 1);
+    }
+
+    #[test]
+    fn only_a_request_no_later_one_reads_back_is_one_off() {
+        let model = model(WireFormat::Anthropic);
+        let mut room = RoomState::new(RoomSettings {
+            mode: ChatMode::Message,
+            ..RoomSettings::default()
+        });
+        assert!(chat_request_from_room(&room, &model, false, text("once")).one_off);
+        // A chat's first turn sends no history either, but the next turn
+        // reads it back.
+        room.settings.mode = ChatMode::Chat;
+        let first = chat_request_from_room(&room, &model, false, text("first"));
+        assert!(first.history.is_empty() && !first.one_off);
+        let standalone = prepare_standalone_request(&room, model, None, text("@bot hi"));
+        assert!(standalone.request.one_off);
     }
 
     fn fresh(prompt: &str, notice: Option<&str>) -> ConversationMemory {

@@ -406,6 +406,7 @@ pub(crate) fn research_request(config: &ModelConfig, brief: &str, today: &str) -
         image_generation: false,
         research: false,
         research_results: Vec::new(),
+        one_off: true,
     }
 }
 

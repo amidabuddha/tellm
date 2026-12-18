@@ -17,7 +17,8 @@
 //!   for at most 20 positions back from a breakpoint, and a reply with many
 //!   search and citation blocks can push the new one past that. Markers
 //!   change no content, and the stored turns never carry them. Keep the
-//!   system prompt byte-stable (no timestamps).
+//!   system prompt byte-stable (no timestamps). A one-off request without
+//!   tools sends no top-level marker (see `request_body`).
 //! - Web search: `{"type": "web_search_20260318", "name": "web_search",
 //!   "allowed_callers": ["direct"], "max_uses": N}`. The `["direct"]` pin is
 //!   REQUIRED for tellm: from `_20260209` onward the default routes search
@@ -759,9 +760,6 @@ fn request_body(
         "model": request.model,
         "max_tokens": max_tokens,
         "messages": messages,
-        // Automatic caching: the breakpoint lands on the last cacheable block
-        // and moves forward as the conversation grows.
-        "cache_control": ephemeral(),
     });
 
     if let Some(system) = &request.system {
@@ -789,6 +787,17 @@ fn request_body(
     }
     if request.research {
         tools.push(research_tool());
+    }
+    // Automatic caching: the breakpoint lands on the last cacheable block
+    // and moves forward as the conversation grows. A one-off request without
+    // tools has none: no later request reads its input back, so the write
+    // would cost 1.25 times the input rate for nothing, and the system
+    // breakpoint above still caches the tools and system prompt. Checked
+    // 2026-12-18 against platform.claude.com, prompt caching: writes occur
+    // only at a breakpoint, the prefix runs tools, system, messages, and
+    // server tool results are cached on their own.
+    if !(request.one_off && tools.is_empty()) {
+        body["cache_control"] = ephemeral();
     }
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools);

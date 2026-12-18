@@ -51,6 +51,7 @@ fn request() -> ChatRequest {
         image_generation: false,
         research: false,
         research_results: Vec::new(),
+        one_off: false,
     }
 }
 
@@ -205,6 +206,7 @@ async fn off_reasoning_and_no_options_omit_optional_fields() {
     assert_missing(&body, "generation_config");
     assert_missing(&body, "tools");
     assert_missing(&body, "response_format");
+    assert_missing(&body, "cache_control");
 }
 
 #[tokio::test]
@@ -549,4 +551,47 @@ fn cited_sources_are_read_from_url_citations_once_each_in_order() {
         ]
     );
     assert!(tellm_gemini::cited_sources(&steps[..2]).is_empty());
+}
+
+#[tokio::test]
+async fn a_one_off_request_without_search_writes_nothing_to_the_cache() {
+    let reply = || {
+        MockResponse::json(
+            200,
+            json!({
+                "status": "completed",
+                "steps": [{ "type": "model_output", "content": [{ "type": "text", "text": "ok" }] }]
+            }),
+        )
+    };
+    let mock = MockGemini::start(vec![reply(), reply(), reply()]);
+    let question = |one_off, web_search| ChatRequest {
+        model: "gemini-4-neon".to_string(),
+        system: Some("Be concise.".to_string()),
+        input: vec![ContentPart::Text {
+            text: "A long pasted text.".to_string(),
+        }],
+        web_search,
+        one_off,
+        ..ChatRequest::default()
+    };
+
+    // A message-mode turn; one that searches; a chat's first turn.
+    for request in [
+        question(true, false),
+        question(true, true),
+        question(false, false),
+    ] {
+        client(&mock).chat(&request).await.unwrap();
+    }
+
+    let bodies: Vec<Value> = mock
+        .requests()
+        .iter()
+        .map(|request| request.json_body())
+        .collect();
+    assert_eq!(bodies[0]["cache_control"], json!({ "mode": "off" }));
+    for body in &bodies[1..] {
+        assert_missing(body, "cache_control");
+    }
 }

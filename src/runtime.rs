@@ -6955,6 +6955,7 @@ mod tests {
             image_generation: false,
             research: false,
             research_results: Vec::new(),
+            one_off: false,
         }
     }
 

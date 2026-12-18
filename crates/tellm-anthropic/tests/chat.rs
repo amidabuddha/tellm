@@ -58,6 +58,7 @@ fn request() -> ChatRequest {
         image_generation: false,
         research: false,
         research_results: Vec::new(),
+        one_off: false,
     }
 }
 
@@ -1137,4 +1138,55 @@ async fn each_request_marks_where_the_previous_one_ended_and_stores_no_markers()
         assert!(!item.to_string().contains("cache_control"), "{item}");
     }
     assert_eq!(continuation.history, first.turn_items);
+}
+
+#[tokio::test]
+async fn a_one_off_request_without_tools_caches_only_the_system_prompt() {
+    let reply = || {
+        MockResponse::json(
+            200,
+            json!({
+                "content": [{ "type": "text", "text": "Done." }],
+                "stop_reason": "end_turn"
+            }),
+        )
+    };
+    let mock = MockAnthropic::start(vec![reply(), reply(), reply()]);
+    let anthropic = client(&mock);
+    let question = |one_off, web_search| ChatRequest {
+        model: "claude-fable-5-2".to_string(),
+        system: Some("Be precise.".to_string()),
+        input: vec![ContentPart::Text {
+            text: "A long pasted text.".to_string(),
+        }],
+        web_search,
+        one_off,
+        ..ChatRequest::default()
+    };
+
+    // A message-mode turn; one that searches; a chat's first turn, which
+    // has no history either but is read back by the next turn.
+    for request in [
+        question(true, false),
+        question(true, true),
+        question(false, false),
+    ] {
+        anthropic.chat(&request).await.unwrap();
+    }
+
+    let bodies: Vec<_> = mock
+        .requests()
+        .iter()
+        .map(|request| request.json_body())
+        .collect();
+    assert!(bodies[0].get("cache_control").is_none());
+    for body in &bodies[1..] {
+        assert_eq!(body["cache_control"], json!({ "type": "ephemeral" }));
+    }
+    for body in &bodies {
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
+    }
 }
