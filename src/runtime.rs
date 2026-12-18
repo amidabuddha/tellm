@@ -2818,21 +2818,36 @@ async fn summarize_into_new_chat(
 
     let typing = AbortOnDrop(spawn_typing_indicator(handles.telegram.clone(), chat_id));
     // The request keeps the conversation's tools, research included, so the
-    // provider's cache still matches; a research call is refused.
+    // provider's cache still matches; a research call is refused. Each
+    // request, a retry with fewer turns included, goes out only while the
+    // conversation is still the one being summarized.
+    let generation = prepared.generation;
+    let superseded = AtomicBool::new(false);
     let (response, left_out) = send_summary_request(prepared.request, &turns, |request| {
         let model_config = prepared.model_config.clone();
         let dispatch = dispatch_fn(handles);
+        let superseded = &superseded;
         async move {
-            research::complete_turn(
-                &model_config,
-                request,
-                None,
-                research::Limits::SUMMARY,
-                dispatch,
-                || async { true },
-            )
-            .await
-            .map(|done| done.expect("a summary turn is always wanted").response)
+            let still_wanted = || turn_still_wanted(chat_id, generation, handles, cancelled);
+            let done = if still_wanted().await {
+                research::complete_turn(
+                    &model_config,
+                    request,
+                    None,
+                    research::Limits::SUMMARY,
+                    dispatch,
+                    still_wanted,
+                )
+                .await?
+            } else {
+                None
+            };
+            done.map(|done| done.response).ok_or_else(|| {
+                superseded.store(true, Ordering::Relaxed);
+                "the conversation changed during the summary"
+                    .to_string()
+                    .into()
+            })
         }
     })
     .await;
@@ -2840,6 +2855,15 @@ async fn summarize_into_new_chat(
 
     let response = match response {
         Ok(response) => response,
+        // A reset, revocation or shutdown: nothing failed, so nothing is
+        // counted or said.
+        Err(_) if superseded.load(Ordering::Relaxed) => {
+            let mut rooms = handles.rooms.lock().await;
+            if let Some(room) = rooms.get_mut(chat_id) {
+                room.restore_failed_turn(prepared.generation, prepared.rollback);
+            }
+            return Ok(false);
+        }
         Err(error) => {
             log::warn!(
                 target: "tellm::model",
@@ -6911,6 +6935,49 @@ mod tests {
             );
         }
         room.turn_history()
+    }
+
+    #[tokio::test]
+    async fn a_reset_during_a_summary_sends_no_retry_and_counts_no_failure() {
+        let telegram = telegram_mock();
+        let provider = MockHttpServer::start(Vec::new());
+        let mut handles = mock_handles(&telegram, &provider);
+        {
+            let mut rooms = handles.rooms.lock().await;
+            let room = rooms.get_or_default(42);
+            room.append_turn(WireFormat::Compat, compat_turn("older", "one"));
+            room.append_turn(WireFormat::Compat, compat_turn("recent", "two"));
+        }
+        let sent = SentRequests::default();
+        let log = sent.clone();
+        let rooms = handles.rooms.clone();
+        // The first request is over the context window, and the terminal
+        // resets the room while it is out.
+        handles.dispatch = Arc::new(move |model, request| {
+            log.lock().unwrap().push((model.model_name, request));
+            let rooms = rooms.clone();
+            Box::pin(async move {
+                rooms.lock().await.reset_all_history();
+                Err(too_long())
+            })
+        });
+
+        let carried = summarize_into_new_chat(
+            42,
+            &handles,
+            &AtomicBool::new(false),
+            summary::Trigger::HistoryBytes,
+        )
+        .await
+        .unwrap();
+
+        assert!(!carried);
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        let rooms = handles.rooms.lock().await;
+        let room = rooms.get(42).unwrap();
+        assert!(room.summary.is_none());
+        assert_eq!(room.failed_summaries, 0);
+        assert!(sent_texts(&telegram).is_empty());
     }
 
     fn too_long() -> model_turn::TurnError {

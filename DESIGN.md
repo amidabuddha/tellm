@@ -716,7 +716,10 @@ calls a billing API and never fetches prices.
   with the older half of the turns left out, until it fits or a single turn
   was too much. The kept turns go through their wire-format crate as after
   any history edit (§ Opaque provider state), and the summary message says
-  how many of the oldest turns it leaves out.
+  how many of the oldest turns it leaves out. Every summary request, a
+  retry included, first checks that the chat still wants the turn, as a
+  turn with research does; one no longer wanted ends the summary without a
+  notice and without counting as a failed summary.
 
 ## Research
 
@@ -804,9 +807,10 @@ calls a billing API and never fetches prices.
 - One turn: every request of the turn and every answer are stored as one
   turn of the history, so pruning and summary trimming never split them. The
   reply's text is each request's text, joined by a blank line. Before each
-  round of research tellm checks that the chat still wants the turn (no
-  reset, revocation or shutdown in between); if not, it stops without
-  researching, and the generation guard applies at commit as for any turn.
+  round of research, and again before the room's model gets the findings,
+  tellm checks that the chat still wants the turn (no reset, revocation or
+  shutdown in between); if not, it stops without sending the request, and
+  the generation guard applies at commit as for any turn.
 - History: the calls and answers are stored in the room model's own shape
   (Responses `function_call` and `function_call_output` items; Anthropic
   `tool_use` blocks in assistant messages and `tool_result` blocks in user
