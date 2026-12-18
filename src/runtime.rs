@@ -975,12 +975,13 @@ fn is_long_text(message: &IncomingMessage) -> bool {
 
 /// Whether `next` is the part of a split text that follows `last`. A
 /// message without a sender is never joined, since its parts can't be told
-/// from another member's message, and neither is one in another forum
-/// topic, which is a reply to another question.
+/// from another member's message: that includes one sent on behalf of a
+/// chat, whose placeholder `from` every anonymous admin shares. Neither is
+/// one in another forum topic, which is a reply to another question.
 fn continues_split_text(last: &IncomingMessage, next: &IncomingMessage) -> bool {
     let same_sender = matches!(
-        (&last.from, &next.from),
-        (Some(last), Some(next)) if last.id == next.id
+        (last.sender_user_id(), next.sender_user_id()),
+        (Some(last), Some(next)) if last == next
     );
     let gap = next
         .date
@@ -5219,6 +5220,17 @@ mod tests {
         anonymous.from = None;
         let mut anonymous_next = text_part(2, 1000, "who sent this?");
         anonymous_next.from = None;
+        // Two anonymous admins: the group in `sender_chat`, the same
+        // placeholder bot in `from`.
+        let on_behalf = |message_id, text: &str| {
+            let mut part = text_part(message_id, 1000, text);
+            part.sender_chat = Some(tellm_telegram::Chat {
+                id: -5,
+                title: None,
+            });
+            part.from.as_mut().unwrap().is_bot = true;
+            part
+        };
         let in_topic = |message_id, topic: Option<i64>, text: &str| {
             let mut part = text_part(message_id, 1000, text);
             part.message_thread_id = topic;
@@ -5231,6 +5243,7 @@ mod tests {
             (text_part(1, 1000, &long), later),
             (text_part(1, 1000, &long), photo),
             (anonymous, anonymous_next),
+            (on_behalf(1, &long), on_behalf(2, "another admin")),
             (
                 in_topic(1, Some(15), &long),
                 in_topic(2, Some(16), "elsewhere"),

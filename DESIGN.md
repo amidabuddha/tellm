@@ -929,7 +929,9 @@ calls a billing API and never fetches prices.
   least 2,000 UTF-16 code units, the unit Telegram counts, may be a part:
   the worker waits up to 2 s for the next, and a text message from the same
   sender in the same forum topic dated within 2 s of the part before it
-  joins, after a line break,
+  joins, after a line break (a message sent on behalf of a chat has no
+  sender, since every anonymous admin shares its placeholder, so it never
+  joins),
   while every part so far is that long. Shorter messages never wait. A part
   starting with `/` joins as text, and a long command such as `/role` is
   joined the same way. A part that arrives later, or an iOS first part
