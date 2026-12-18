@@ -323,7 +323,8 @@ fn request_body(
         ]);
     } else if request.one_off {
         // From 2027-01-12 a cache write on Gemini 4 models costs 1.25 times
-        // the input rate, and no later request reads a one-off's input back.
+        // the input rate, and no later request normally reads a one-off's
+        // input back (a message-mode exchange only after `/mode chat`).
         // `mode: "off"` stops this turn's writes and keeps cache reads; it
         // applies to one request only. A request with Google Search keeps
         // writing, as on the other wire formats. Checked 2026-12-18 against

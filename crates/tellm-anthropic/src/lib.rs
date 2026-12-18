@@ -788,14 +788,15 @@ fn request_body(
     if request.research {
         tools.push(research_tool());
     }
-    // Automatic caching: the breakpoint lands on the last cacheable block
-    // and moves forward as the conversation grows. A one-off request without
-    // tools has none: no later request reads its input back, so the write
-    // would cost 1.25 times the input rate for nothing, and the system
-    // breakpoint above still caches the tools and system prompt. Checked
-    // 2026-12-18 against platform.claude.com, prompt caching: writes occur
-    // only at a breakpoint, the prefix runs tools, system, messages, and
-    // server tool results are cached on their own.
+    // Automatic caching: the breakpoint lands on the last cacheable block and
+    // moves forward as the conversation grows. A one-off request without
+    // tools has none: no later request normally reads its input back (a
+    // message-mode exchange is sent again only after a switch to `/mode
+    // chat`), so the write would cost 1.25 times the input rate for nothing,
+    // and the system breakpoint above still caches the tools and system
+    // prompt. Checked 2026-12-18 against platform.claude.com, prompt caching:
+    // writes occur only at a breakpoint, the prefix runs tools, system,
+    // messages, and server tool results are cached on their own.
     if !(request.one_off && tools.is_empty()) {
         body["cache_control"] = ephemeral();
     }

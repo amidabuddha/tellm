@@ -251,21 +251,24 @@ Notes:
   write. Markers change no content; they exist only in the request body,
   never in stored turns. Keep the system prompt byte-stable (no timestamps —
   see the silent-invalidator list in Anthropic's caching docs).
-- A one-off request, one whose input no later request sends again
+- A one-off request, one whose input no later request normally sends again
   (`ChatRequest::one_off`: a message-mode turn, a shared group's standalone
   turn, a research brief), skips the cache write for that input when it
-  offers no tools. Writes occur only at a breakpoint and cost 1.25 times the
-  input rate, so on Anthropic it sends no top-level `cache_control`; the
-  system block's marker still caches tools and system (checked 2026-12-18
-  against platform.claude.com, prompt caching). On Gemini it sends
-  `cache_control: {mode: "off"}`, which stops that request's writes and
-  keeps cache reads, since Gemini 4 writes cost 1.25 times the input rate
-  from 2027-01-12 (checked 2026-12-18 against aistudio.google.com, caching
-  and the v1 Interactions API reference). The flag follows the room's mode,
-  not an empty history: a chat's first turn is read back by its second. A
-  request with tools keeps writing, since a research continuation reads its
-  input back and Anthropic caches server tool results on its own. Other wire
-  formats ignore the flag.
+  offers no tools. Message mode keeps the latest exchange so that `/mode
+  chat` can continue from it; the first chat-mode request after a switch
+  then sends that exchange again without a cache hit, a rare cost that a
+  write on every message-mode turn would not repay. Writes occur only at a
+  breakpoint and cost 1.25 times the input rate, so on Anthropic it sends no
+  top-level `cache_control`; the system block's marker still caches tools
+  and system (checked 2026-12-18 against platform.claude.com, prompt
+  caching). On Gemini it sends `cache_control: {mode: "off"}`, which stops
+  that request's writes and keeps cache reads, since Gemini 4 writes cost
+  1.25 times the input rate from 2027-01-12 (checked 2026-12-18 against
+  aistudio.google.com, caching and the v1 Interactions API reference). The
+  flag follows the room's mode, not an empty history: a chat's first turn is
+  read back by its second. A request with tools keeps writing, since a
+  research continuation reads its input back and Anthropic caches server
+  tool results on its own. Other wire formats ignore the flag.
 - Handle Anthropic `stop_reason: refusal` before reading content.
 - Handle Anthropic `stop_reason: pause_turn` inside the provider crate by
   continuing the request with the paused assistant message appended; return all

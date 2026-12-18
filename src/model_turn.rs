@@ -1102,7 +1102,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_request_no_later_one_reads_back_is_one_off() {
+    fn one_off_follows_the_rooms_mode_not_an_empty_history() {
         let model = model(WireFormat::Anthropic);
         let mut room = RoomState::new(RoomSettings {
             mode: ChatMode::Message,

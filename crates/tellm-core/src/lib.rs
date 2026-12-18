@@ -139,12 +139,14 @@ pub struct ChatRequest {
     /// one per call. A request that carries them continues that turn:
     /// `history` ends with the calls, and `input` is normally empty.
     pub research_results: Vec<research::ResearchResult>,
-    /// No later request sends this one's input again: a message-mode turn,
-    /// a shared group's standalone turn or a research brief. A provider
-    /// crate may then skip writing the input to its prompt cache, but only
-    /// when the request offers no tools, whose continuations and results
-    /// read it back, and never for a reusable prefix such as the system
-    /// prompt. Set from the room's mode, not from an empty history: a
+    /// No later request normally sends this one's input again: a shared
+    /// group's standalone turn, a research brief, or a message-mode turn,
+    /// whose exchange the room keeps only so that a switch to `/mode chat`
+    /// can continue from it (that next request then reads it uncached). A
+    /// provider crate may then skip writing the input to its prompt cache,
+    /// but only when the request offers no tools, whose continuations and
+    /// results read it back, and never for a reusable prefix such as the
+    /// system prompt. Set from the room's mode, not from an empty history: a
     /// chat's first turn is read back by its second.
     pub one_off: bool,
 }
