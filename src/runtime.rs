@@ -628,7 +628,7 @@ impl Runtime {
                     pair_code_from_message(&message, handles.bot_username.as_deref())
                 {
                     log_update_route(&message, UpdateKind::Message, UpdateRoute::Command);
-                    let pairer = message.from.as_ref().map(|user| user.id);
+                    let pairer = message.sender_user_id();
                     drop(start_pair_attempt(chat_id, &code, pairer, handles).await);
                 } else if send_hint {
                     log_update_route(&message, UpdateKind::Message, UpdateRoute::Ignored);
@@ -672,7 +672,13 @@ async fn handle_membership_change(
         return;
     }
 
-    let adder = membership.from.as_ref().map(|user| user.id);
+    // A bot never counts as an owner, like the placeholder user Telegram
+    // puts in `from` for a message sent on behalf of a chat.
+    let adder = membership
+        .from
+        .as_ref()
+        .filter(|user| !user.is_bot)
+        .map(|user| user.id);
     let trusted_adder = match adder {
         Some(user_id) => {
             let config = handles.config.lock().await;
@@ -790,7 +796,7 @@ async fn approve_chat(chat_id: i64, handles: &RuntimeHandles) -> Result<bool, St
 async fn is_owner_direct_chat(message: &IncomingMessage, handles: &RuntimeHandles) -> bool {
     let chat_id = message.chat.id;
     chat_id > 0
-        && message.from.as_ref().map(|user| user.id) == Some(chat_id)
+        && message.sender_user_id() == Some(chat_id)
         && handles
             .config
             .lock()
@@ -1559,7 +1565,7 @@ async fn handle_allowed_message(
             chat_id,
             text,
             message.date,
-            message.from.as_ref().map(|user| user.id),
+            message.sender_user_id(),
             handles,
         )
         .await?
@@ -1643,7 +1649,7 @@ async fn handle_button(
 ) -> Result<(), String> {
     let route = match message.text.as_deref() {
         Some(command) => {
-            let presser = message.from.as_ref().map(|user| user.id);
+            let presser = message.sender_user_id();
             route_command(chat_id, command, message.date, presser, handles).await?
         }
         None => Route::Ignore,
@@ -1784,6 +1790,7 @@ async fn handle_button_press(
         message_id: pressed.message_id,
         chat: pressed.chat,
         from: Some(press.from),
+        sender_chat: None,
         date: unix_now(),
         text: press.data,
         caption: None,
@@ -3215,7 +3222,11 @@ async fn finish_pair_attempt(
                 access.add_owner(user_id);
             }
             warn_privacy_mode(chat_id, handles);
-            let setup = room_setup_reply(chat_id, became_owner, handles).await;
+            let mut setup = room_setup_reply(chat_id, became_owner, handles).await;
+            if pairer_user_id.is_none() {
+                setup.text.push_str("\n\n");
+                setup.text.push_str(NO_OWNER_FROM_PAIRING);
+            }
             send_room_setup(chat_id, setup, handles).await
         }
         PairingAttempt::AlreadyAllowed => {
@@ -3263,6 +3274,12 @@ async fn finish_pair_attempt(
 }
 
 const PAIRING_DISABLED_REPLY: &str = "Pairing is turned off after too many wrong codes. The bot owner can restart tellm to turn it back on.";
+
+/// Added to the room setup when the `/pair` that approved the chat came from
+/// no person's own account, such as an anonymous admin's.
+const NO_OWNER_FROM_PAIRING: &str = "No owner was registered: this /pair was sent \
+     on behalf of the chat, not from your own account. To become the bot's owner, \
+     pair a direct chat with the bot.";
 
 async fn persist_provisional_pair(
     chat_id: i64,
@@ -4645,6 +4662,7 @@ mod tests {
                 title: None,
             },
             from: None,
+            sender_chat: None,
             date: 1000,
             text: Some("edited prompt".to_string()),
             caption: None,
@@ -5829,6 +5847,84 @@ mod tests {
         );
     }
 
+    /// The placeholder user Telegram puts in `from` when a message is sent
+    /// on behalf of a chat; it is the same in every chat.
+    const PLACEHOLDER: i64 = 500;
+
+    /// A message an anonymous admin sends in group `chat_id`: the group is
+    /// in `sender_chat` and the shared placeholder bot in `from`.
+    fn anonymous_admin_message(chat_id: i64, text: &str) -> IncomingMessage {
+        let mut message = group_message(PLACEHOLDER, text);
+        message.chat.id = chat_id;
+        message.sender_chat = Some(tellm_telegram::Chat {
+            id: chat_id,
+            title: None,
+        });
+        message.from.as_mut().unwrap().is_bot = true;
+        message
+    }
+
+    #[tokio::test]
+    async fn an_anonymous_admins_pairing_approves_the_group_without_an_owner() {
+        let telegram = telegram_mock();
+        let provider = MockHttpServer::start(Vec::new());
+        let handles = group_handles(&telegram, &provider, false).await;
+        let code = handles
+            .access
+            .lock()
+            .await
+            .arm_room(-6, now_access_time())
+            .unwrap()
+            .code;
+        let message = anonymous_admin_message(-6, &format!("/pair {code}"));
+        let code = pair_code_from_message(&message, handles.bot_username.as_deref()).unwrap();
+
+        handle_pair_attempt(-6, code, message.sender_user_id(), &handles)
+            .await
+            .unwrap();
+
+        assert!(chat_is_allowed(-6, &handles).await);
+        assert_eq!(handles.config.lock().await.telegram.owner_user_ids, [7]);
+        // The setup reply goes out with the model picker under it.
+        assert!(
+            telegram
+                .requests()
+                .iter()
+                .any(|request| String::from_utf8_lossy(&request.body)
+                    .contains(NO_OWNER_FROM_PAIRING))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_placeholder_saved_as_owner_grants_no_privilege() {
+        let telegram = telegram_mock();
+        let provider = MockHttpServer::start(Vec::new());
+        let handles = group_handles(&telegram, &provider, true).await;
+        // A pairing before this check could have saved the placeholder.
+        handles
+            .config
+            .lock()
+            .await
+            .telegram
+            .owner_user_ids
+            .push(PLACEHOLDER);
+        handles.access.lock().await.add_owner(PLACEHOLDER);
+        let cancelled = AtomicBool::new(false);
+
+        let anonymous = anonymous_admin_message(GROUP, "/allow -1234");
+        handle_allowed_message(GROUP, anonymous, &handles, &cancelled)
+            .await
+            .unwrap();
+        assert!(!chat_is_allowed(-1234, &handles).await);
+
+        // The same id posting as a person is an owner.
+        let person = group_message(PLACEHOLDER, "/allow -1234");
+        handle_allowed_message(GROUP, person, &handles, &cancelled)
+            .await
+            .unwrap();
+        assert!(chat_is_allowed(-1234, &handles).await);
+    }
+
     #[tokio::test]
     async fn a_message_in_a_forum_topic_is_answered_in_that_topic() {
         let telegram = telegram_mock();
@@ -6773,6 +6869,7 @@ mod tests {
                 title: None,
             },
             from: None,
+            sender_chat: None,
             date: 1000,
             text: Some(text.to_string()),
             caption: None,

@@ -164,6 +164,12 @@ pub struct IncomingMessage {
     pub message_id: i64,
     pub chat: Chat,
     pub from: Option<User>,
+    /// The chat a message was sent on behalf of: the group itself for its
+    /// anonymous admins, or a linked channel whose post was forwarded into
+    /// its discussion group. `from` then holds a placeholder user, the same
+    /// one in every such chat. Checked 2026-12-18 against
+    /// core.telegram.org/bots/api#message.
+    pub sender_chat: Option<Chat>,
     pub date: i64,
     pub text: Option<String>,
     pub caption: Option<String>,
@@ -212,6 +218,22 @@ pub struct IncomingMessage {
     /// message the button is under.
     #[serde(skip)]
     pub button_press: Option<String>,
+}
+
+impl IncomingMessage {
+    /// The Telegram user who sent the message, when Telegram says who. A
+    /// message sent on behalf of a chat has none: its `from` is a
+    /// placeholder that every such chat shares. A bot's message has none
+    /// either.
+    pub fn sender_user_id(&self) -> Option<i64> {
+        if self.sender_chat.is_some() {
+            return None;
+        }
+        self.from
+            .as_ref()
+            .filter(|user| !user.is_bot)
+            .map(|user| user.id)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1304,5 +1326,40 @@ mod fallback_golden_tests {
         }
 
         assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    }
+}
+
+#[cfg(test)]
+mod sender_tests {
+    use super::*;
+
+    fn message(extra: serde_json::Value) -> IncomingMessage {
+        let mut value = serde_json::json!({
+            "message_id": 1,
+            "date": 0,
+            "chat": { "id": -5 },
+            "from": { "id": 7, "is_bot": false, "first_name": "Ivo" },
+        });
+        value
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn only_a_person_writing_as_themselves_is_a_sender() {
+        assert_eq!(message(serde_json::json!({})).sender_user_id(), Some(7));
+        // An anonymous admin: the group in `sender_chat`, a placeholder in
+        // `from`.
+        let anonymous = message(serde_json::json!({
+            "sender_chat": { "id": -5 },
+            "from": { "id": 500, "is_bot": true, "first_name": "Group" },
+        }));
+        assert_eq!(anonymous.sender_user_id(), None);
+        let bot = message(serde_json::json!({
+            "from": { "id": 8, "is_bot": true, "first_name": "Other bot" },
+        }));
+        assert_eq!(bot.sender_user_id(), None);
     }
 }

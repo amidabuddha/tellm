@@ -254,6 +254,7 @@ mod tests {
                 title: None,
             },
             from: Some(user(from, "Ana")),
+            sender_chat: None,
             date: 1000,
             text: Some(text.to_string()),
             caption: None,

@@ -1077,8 +1077,13 @@ that key is configured again.
   one hint containing the chat id, the /pair instruction, and the /allow
   alternative.
 - **Owner users**: completing a code pairing records the pairing
-  user's Telegram id in `telegram.owner_user_ids`. When a recorded owner
-  adds the bot to a chat (`my_chat_member.from`), the room is auto-approved
+  user's Telegram id in `telegram.owner_user_ids`. A message sent on behalf
+  of a chat (an anonymous admin's, or a linked channel's post) carries the
+  chat in `sender_chat` and a placeholder user in `from` that every such
+  chat shares (checked 2026-12-18 against core.telegram.org/bots/api#message),
+  so it has no sender, and neither has a bot's: its `/pair` approves the
+  chat, records no owner and says so. When a recorded owner
+  adds the bot to a chat (`my_chat_member.from`, never a bot), the room is auto-approved
   and receives the model picker immediately — one pairing code per bot
   lifetime, not per room. Unknown adders still get the per-room code gate.
   An add is a change from absent to present: `old_chat_member` and
@@ -1103,12 +1108,13 @@ that key is configured again.
 - **Privilege belongs to users, not chats.** There is no
   `admin_chat_ids`. `owner_user_ids` is the single privilege concept:
   recorded on code pairing (console access = ownership proof), checked
-  against `message.from` on every privileged command (`/allow`, `/deny`,
+  against the message's sender on every privileged command (`/allow`, `/deny`,
   `/shutdown`, `/ollama unload`, `/model pin|unpin|add`), valid from any chat
   the owner is in. This closes the group-admin hole (group members inheriting
   chat-based privilege) and makes owner-stranding via `/deny` structurally
-  impossible. Caveat: Telegram anonymous-admin mode hides `from` — owners must
-  post non-anonymously (or use a private chat) for privileged commands.
+  impossible. Caveat: a message sent on behalf of a chat has no sender, even
+  if an older pairing saved its placeholder as an owner, so owners must post
+  non-anonymously (or use a private chat) for privileged commands.
 - After approval the room replies with its current model and the /model /
   /model pin next steps, with the model picker's buttons under it; a shared
   group is then asked who will use it (§ Shared groups). While privacy
