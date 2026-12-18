@@ -54,21 +54,31 @@ pub enum Trigger {
 }
 
 impl Trigger {
-    /// What the chat is told before tellm summarizes it on its own.
+    /// What the chat is told before tellm summarizes it on its own. Text
+    /// reaches the token budget long before the byte cap, so the cap is
+    /// nearly always reached by files, which the summary keeps only as
+    /// text: that notice says so.
     pub fn notice(self) -> Option<String> {
-        let reached = match self {
+        let (reached, after) = match self {
             Self::Command => return None,
-            Self::TokenBudget => format!(
-                "This chat reached {} tokens",
-                format_tokens(CONTEXT_SUMMARY_TOKENS)
+            Self::TokenBudget => (
+                format!(
+                    "This chat reached {} tokens",
+                    format_tokens(CONTEXT_SUMMARY_TOKENS)
+                ),
+                "",
             ),
-            Self::HistoryBytes => format!(
-                "This chat's history reached {} MiB",
-                MAX_HISTORY_BYTES / (1024 * 1024)
+            Self::HistoryBytes => (
+                format!(
+                    "This chat's history reached {} MiB",
+                    MAX_HISTORY_BYTES / (1024 * 1024)
+                ),
+                " Its files and pictures don't carry over, only what the summary \
+                 says about them; send one again to ask more about it.",
             ),
         };
         Some(format!(
-            "{reached}, so I'm summarizing it and continuing in a fresh chat."
+            "{reached}, so I'm summarizing it and continuing in a fresh chat.{after}"
         ))
     }
 }
@@ -218,7 +228,9 @@ mod tests {
         assert_eq!(
             Trigger::HistoryBytes.notice().as_deref(),
             Some(
-                "This chat's history reached 4 MiB, so I'm summarizing it and continuing in a fresh chat."
+                "This chat's history reached 4 MiB, so I'm summarizing it and continuing in a fresh chat. \
+                 Its files and pictures don't carry over, only what the summary says about them; \
+                 send one again to ask more about it."
             )
         );
     }

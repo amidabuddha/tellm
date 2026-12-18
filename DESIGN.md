@@ -691,6 +691,8 @@ calls a billing API and never fetches prices.
   a research turn's model never searches itself. When the size reaches
   `CONTEXT_SUMMARY_TOKENS` (150,000) outside the ChatGPT plan, or the
   history passes the 4 MiB cap on any route, tellm sends a short notice
+  (the cap's says that files and pictures don't carry over beyond what the
+  summary says about them, since files are nearly always what reaches it)
   and runs the summary right after delivering that reply, while the provider's cache
   still holds the conversation. It runs in the chat's worker, so the next
   message waits for it. If it fails, the history stays, and the check runs
