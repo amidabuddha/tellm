@@ -801,10 +801,13 @@ calls a billing API and never fetches prices.
   at the fifth fails the turn. Every call is answered: a call stored without
   its answer would make every later request of the conversation fail.
 - Failures: a research call that fails, for example because the research
-  model's key ran out of credit, is answered with a note saying so and
+  model's key ran out of credit, is answered with a note naming only the
+  kind of failure (a usage limit, a brief over the research model's
+  context window, a timeout or service failure, or another error) and
   asking the model to answer from what it knows and say it couldn't check
   current sources; the turn goes on, and the cost line says the research
-  failed. An error from the room's model fails the turn as usual, and
+  failed. The provider's error text goes only to the log, since the note
+  is stored and sent to the room model's provider on every later request. An error from the room's model fails the turn as usual, and
   nothing of it is stored.
 - One turn: every request of the turn and every answer are stored as one
   turn of the history, so pruning and summary trimming never split them. The

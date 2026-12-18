@@ -60,6 +60,22 @@ pub(crate) const MAX_FINDINGS_CHARS: usize = 12_000;
 /// Most sources listed under the findings.
 const MAX_LISTED_SOURCES: usize = 8;
 
+/// Why a research request failed, as the room's model is told. The
+/// provider's own error text stays in the log: it was written for whoever
+/// runs tellm, and the answer is stored and sent to the room model's
+/// provider with every later request of the conversation.
+fn failure_reason(error: &TurnError) -> &'static str {
+    if error.usage_limit {
+        "the research model's usage limit was reached"
+    } else if error.context_window {
+        "the brief was too long for the research model"
+    } else if error.temporary {
+        "the research model was unavailable or too slow"
+    } else {
+        "the research model returned an error"
+    }
+}
+
 /// The answer to a call whose research request failed.
 pub(crate) fn failed(reason: &str) -> String {
     format!(
@@ -343,7 +359,7 @@ where
                     error.message
                 );
                 spend.failed += 1;
-                outputs[index] = Some(failed(&error.message));
+                outputs[index] = Some(failed(failure_reason(&error)));
             }
         }
     }
@@ -901,8 +917,13 @@ mod tests {
         let replies = Arc::new(Mutex::new(
             vec![calling(0, &[Some("rate")]), answer(1, "Couldn't check.")].into_iter(),
         ));
-        let dispatch = move |config: ModelConfig, _request: ChatRequest| {
+        let sent: Sent = Arc::default();
+        let log = sent.clone();
+        let dispatch = move |config: ModelConfig, request: ChatRequest| {
             let replies = replies.clone();
+            log.lock()
+                .unwrap()
+                .push((config.model_name.clone(), request));
             async move {
                 if config.model_name == "gpt-6.2-sol" {
                     return Err(TurnError::from("api error 402: out of credit".to_string()));
@@ -929,6 +950,38 @@ mod tests {
                 failed: 1,
                 usage: None
             })
+        );
+        // The provider's error text stays out of the room model's request.
+        let sent = sent.lock().unwrap();
+        assert_eq!(
+            sent[2].1.research_results[0].output,
+            failed("the research model returned an error")
+        );
+    }
+
+    #[test]
+    fn a_failed_research_call_names_only_the_kind_of_failure() {
+        let error = |context_window, usage_limit, temporary| TurnError {
+            message: "provider text".to_string(),
+            context_window,
+            usage_limit,
+            temporary,
+        };
+        assert_eq!(
+            failure_reason(&error(false, true, false)),
+            "the research model's usage limit was reached"
+        );
+        assert_eq!(
+            failure_reason(&error(true, false, false)),
+            "the brief was too long for the research model"
+        );
+        assert_eq!(
+            failure_reason(&error(false, false, true)),
+            "the research model was unavailable or too slow"
+        );
+        assert_eq!(
+            failure_reason(&error(false, false, false)),
+            "the research model returned an error"
         );
     }
 
