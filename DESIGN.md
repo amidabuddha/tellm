@@ -908,7 +908,8 @@ calls a billing API and never fetches prices.
   the last line break or full stop before 4,096). So a text message of at
   least 2,000 UTF-16 code units, the unit Telegram counts, may be a part:
   the worker waits up to 2 s for the next, and a text message from the same
-  sender dated within 2 s of the part before it joins, after a line break,
+  sender in the same forum topic dated within 2 s of the part before it
+  joins, after a line break,
   while every part so far is that long. Shorter messages never wait. A part
   starting with `/` joins as text, and a long command such as `/role` is
   joined the same way. A part that arrives later, or an iOS first part

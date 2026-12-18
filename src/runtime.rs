@@ -117,6 +117,15 @@ fn provider_dispatcher() -> Dispatcher {
 }
 
 /// The dispatcher as the plain function [`research::complete_turn`] takes.
+/// The forum topic a message was sent in. A message in a forum's General
+/// topic, or in a group without topics, has none; a reply's thread id
+/// doesn't count.
+fn forum_topic(message: &IncomingMessage) -> Option<i64> {
+    message
+        .message_thread_id
+        .filter(|_| message.is_topic_message)
+}
+
 fn dispatch_fn(
     handles: &RuntimeHandles,
 ) -> impl Fn(ModelConfig, ChatRequest) -> ModelReply + Clone + Send + 'static {
@@ -129,9 +138,7 @@ impl RuntimeHandles {
     /// everything sent to its chat goes to that topic.
     fn for_message(&self, message: &IncomingMessage) -> Self {
         let mut handles = self.clone();
-        if message.is_topic_message
-            && let Some(topic_id) = message.message_thread_id
-        {
+        if let Some(topic_id) = forum_topic(message) {
             handles.telegram = self.telegram.in_topic(message.chat.id, topic_id);
         }
         handles
@@ -968,7 +975,8 @@ fn is_long_text(message: &IncomingMessage) -> bool {
 
 /// Whether `next` is the part of a split text that follows `last`. A
 /// message without a sender is never joined, since its parts can't be told
-/// from another member's message.
+/// from another member's message, and neither is one in another forum
+/// topic, which is a reply to another question.
 fn continues_split_text(last: &IncomingMessage, next: &IncomingMessage) -> bool {
     let same_sender = matches!(
         (&last.from, &next.from),
@@ -979,6 +987,7 @@ fn continues_split_text(last: &IncomingMessage, next: &IncomingMessage) -> bool 
         .checked_sub(last.date)
         .and_then(|gap| u64::try_from(gap).ok());
     same_sender
+        && forum_topic(last) == forum_topic(next)
         && next.text.is_some()
         && next.media_group_id.is_none()
         && gap.is_some_and(|gap| gap <= SPLIT_TEXT_GAP_S)
@@ -5210,12 +5219,26 @@ mod tests {
         anonymous.from = None;
         let mut anonymous_next = text_part(2, 1000, "who sent this?");
         anonymous_next.from = None;
+        let in_topic = |message_id, topic: Option<i64>, text: &str| {
+            let mut part = text_part(message_id, 1000, text);
+            part.message_thread_id = topic;
+            part.is_topic_message = topic.is_some();
+            part
+        };
 
         for (first, next) in [
             (text_part(1, 1000, &long), other_sender),
             (text_part(1, 1000, &long), later),
             (text_part(1, 1000, &long), photo),
             (anonymous, anonymous_next),
+            (
+                in_topic(1, Some(15), &long),
+                in_topic(2, Some(16), "elsewhere"),
+            ),
+            (
+                in_topic(1, Some(15), &long),
+                in_topic(2, None, "in General"),
+            ),
         ] {
             let (sender, mut receiver) = mpsc::channel(CHAT_QUEUE_SIZE);
             sender.send(next).await.unwrap();
@@ -5239,6 +5262,15 @@ mod tests {
         .await;
         assert_eq!(text.split_parts, 0, "a quiet queue ends the wait");
         assert!(next.is_none());
+
+        // Parts in the same topic join; a reply's thread id is no topic.
+        let mut reply = text_part(2, 1000, "rest");
+        reply.message_thread_id = Some(30);
+        assert!(continues_split_text(
+            &in_topic(1, Some(15), &long),
+            &in_topic(2, Some(15), "rest")
+        ));
+        assert!(continues_split_text(&text_part(1, 1000, &long), &reply));
     }
 
     #[tokio::test]
