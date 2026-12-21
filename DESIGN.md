@@ -1467,11 +1467,20 @@ because tellm is an agent OpenAI hasn't verified.
   across processes by a lock file, `chatgpt-refresh.lock` beside the
   config, created exclusively and removed when done. A lock older than two
   minutes is taken over; a waiter gives up after a minute. After taking the
-  lock, tellm reads the record again in case another process refreshed. A
-  refresh error that marks the refresh token dead (`invalid_grant`,
-  `invalid_refresh_token`, `token_expired`, `refresh_token_expired`,
-  `refresh_token_invalidated`, `refresh_token_reused`) clears the session and
-  asks for a new login; any other failure keeps the credentials.
+  lock, tellm reads the record again in case another process refreshed or
+  changed the sign-in, and rechecks plan permission on the record actually
+  used. A refresh response that omits `refresh_token` keeps the current
+  one; one that omits `scope` carries over the prior granted scopes and
+  plan permission, while an explicit `scope` field (including empty)
+  replaces them and recomputes `plan_granted` from
+  `chatgpt.tokens.use.direct`, persisting the rotated session and refusing
+  plan use if that scope is no longer present (checked 2026-12-21 against
+  developers.openai.com/siwc/token-sharing-open-source/sign-in and
+  token-reference). A refresh error that marks the refresh token dead
+  (`invalid_grant`, `invalid_refresh_token`, `token_expired`,
+  `refresh_token_expired`, `refresh_token_invalidated`,
+  `refresh_token_reused`) clears the session and asks for a new login; any
+  other failure keeps the credentials.
 - `models` lists the entries of `GET /v1/models` whose `visibility` is
   `list`, in the server's order. It spells out the plan errors the docs give
   a recovery for: not eligible, usage limit reached (with the link to

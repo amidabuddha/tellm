@@ -625,12 +625,17 @@ where
     match auth.refresh(&registration.client_id, &refresh_token).await {
         Ok(tokens) => {
             let mut session = Session::from_tokens(&tokens, now_secs());
-            // A refresh keeps the grant; an answer without a new refresh
-            // token leaves the current one in place.
+            // Checked 2026-12-21 against developers.openai.com/siwc/token-sharing-open-source
+            // (sign-in and token-reference): a refresh response without a new
+            // refresh_token leaves the current one in place. If `scope` is
+            // omitted, the prior granted scopes and plan permission carry over;
+            // an explicit `scope` field (even empty) replaces them and updates
+            // `plan_granted`, preventing use if `chatgpt.tokens.use.direct` is
+            // no longer present.
             if session.refresh_token.is_none() {
                 session.refresh_token = Some(refresh_token);
             }
-            if session.scopes.is_empty() {
+            if tokens.scope.is_none() {
                 session
                     .scopes
                     .clone_from(&registration.session.as_ref().expect("signed in").scopes);
@@ -1216,6 +1221,108 @@ mod tests {
             saved3.registration.as_ref().unwrap().client_id,
             "oaiapp_test"
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_distinguishes_omitted_scope_from_explicit_empty_or_changed_scope() {
+        let dir = temp_dir("refresh-scope");
+
+        // Case A: omitted `scope` preserves prior scopes and plan_granted=true.
+        let omitted_server = tellm_test_support::MockHttpServer::start(vec![
+            tellm_test_support::MockResponse::json(
+                200,
+                serde_json::json!({
+                    "access_token": "omitted-scope-token",
+                    "refresh_token": "r2",
+                    "expires_in": 3600
+                }),
+            ),
+        ]);
+        let omitted_auth =
+            ChatGptAuth::with_base_urls(omitted_server.base_url(), omitted_server.base_url());
+        let omitted_store = std::sync::Arc::new(std::sync::Mutex::new(signed_in_test_record(
+            "old",
+            Some("r1"),
+            now_secs().saturating_sub(10),
+            true,
+        )));
+        let initial = omitted_store.lock().unwrap().clone();
+        let store_r = std::sync::Arc::clone(&omitted_store);
+        let store_w = std::sync::Arc::clone(&omitted_store);
+        let token = fresh_access_token_from(
+            &omitted_auth,
+            initial,
+            || Ok(dir.clone()),
+            move || {
+                let rec = store_r.lock().unwrap().clone();
+                async move { Ok(rec) }
+            },
+            move |rec| {
+                *store_w.lock().unwrap() = rec;
+                async { Ok(()) }
+            },
+        )
+        .await
+        .expect("omitted scope should preserve prior grant");
+        assert_eq!(token, "omitted-scope-token");
+        let omitted_reg = omitted_store.lock().unwrap().registration.clone().unwrap();
+        assert!(omitted_reg.plan_granted);
+        assert_eq!(
+            omitted_reg.session.unwrap().scopes,
+            vec!["openid".to_string(), PLAN_SCOPE.to_string()]
+        );
+
+        // Case B & C: explicit empty or whitespace-only `scope` replaces scopes,
+        // clears plan_granted, persists the rotated refresh token, and refuses use.
+        for (idx, explicit_scope) in ["", "   "].into_iter().enumerate() {
+            let server = tellm_test_support::MockHttpServer::start(vec![
+                tellm_test_support::MockResponse::json(
+                    200,
+                    serde_json::json!({
+                        "access_token": format!("empty-scope-token-{idx}"),
+                        "refresh_token": format!("r-empty-{idx}"),
+                        "expires_in": 3600,
+                        "scope": explicit_scope
+                    }),
+                ),
+            ]);
+            let auth = ChatGptAuth::with_base_urls(server.base_url(), server.base_url());
+            let store = std::sync::Arc::new(std::sync::Mutex::new(signed_in_test_record(
+                "old",
+                Some("r1"),
+                now_secs().saturating_sub(10),
+                true,
+            )));
+            let initial = store.lock().unwrap().clone();
+            let store_r = std::sync::Arc::clone(&store);
+            let store_w = std::sync::Arc::clone(&store);
+            let err = fresh_access_token_from(
+                &auth,
+                initial,
+                || Ok(dir.clone()),
+                move || {
+                    let rec = store_r.lock().unwrap().clone();
+                    async move { Ok(rec) }
+                },
+                move |rec| {
+                    *store_w.lock().unwrap() = rec;
+                    async { Ok(()) }
+                },
+            )
+            .await
+            .expect_err("explicit empty scope must revoke plan permission");
+            assert!(err.to_string().contains("didn't allow plan use"), "{err}");
+            let reg = store.lock().unwrap().registration.clone().unwrap();
+            assert!(!reg.plan_granted, "plan_granted must become false");
+            let session = reg.session.unwrap();
+            assert!(session.scopes.is_empty(), "scopes must be cleared");
+            assert_eq!(
+                session.refresh_token.as_deref(),
+                Some(format!("r-empty-{idx}").as_str())
+            );
+        }
+
         fs::remove_dir_all(dir).unwrap();
     }
 }

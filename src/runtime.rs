@@ -4627,27 +4627,6 @@ async fn store_prompted_secret_async(
     .map_err(|error| format!("secret store task failed: {error}"))?
 }
 
-#[cfg(test)]
-fn store_prompted_secret(secret_name: &str, value: &str) -> Result<PromptedSecret, String> {
-    let value = value.trim();
-    if value.is_empty() {
-        log::info!(
-            target: "tellm::secrets",
-            "no value entered; secret unchanged key={secret_name}"
-        );
-        return Ok(PromptedSecret::Skipped);
-    }
-    if is_terminal_command_word(value) {
-        return Ok(PromptedSecret::Retry(
-            "That looks like a terminal command, not an API key. It was not stored. Enter the key, or press Enter to skip.",
-        ));
-    }
-    secrets::set_nonempty(secret_name, value)
-        .map(|destination| destination.expect("trimmed non-empty secret should be stored"))
-        .map(PromptedSecret::Stored)
-        .map_err(|error| error.to_string())
-}
-
 fn is_terminal_command_word(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
@@ -5543,16 +5522,66 @@ mod tests {
         assert!(no_secret.contains("[models.ollama]"), "{no_secret}");
     }
 
-    #[test]
-    fn empty_terminal_secret_input_skips_without_storing() {
+    #[tokio::test]
+    async fn prompted_secret_storage_writes_only_trimmed_non_command_keys() {
+        let writes: Arc<StdMutex<Vec<(String, String)>>> = Arc::new(StdMutex::new(Vec::new()));
+        let writes_clone = Arc::clone(&writes);
+        let fake_secrets = RuntimeSecrets {
+            has_secret: Arc::new(|_| false),
+            set_nonempty: Arc::new(move |name, value| {
+                writes_clone
+                    .lock()
+                    .unwrap()
+                    .push((name.to_string(), value.to_string()));
+                Ok(Some(secrets::SecretDestination::OsKeychain))
+            }),
+        };
+
+        for blank in ["", "   ", "\t\n "] {
+            assert!(
+                matches!(
+                    store_prompted_secret_async("openai_api_key", blank, &fake_secrets)
+                        .await
+                        .unwrap(),
+                    PromptedSecret::Skipped
+                ),
+                "blank input {blank:?} should skip"
+            );
+        }
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "blank and whitespace inputs must not write"
+        );
+
+        for cmd in ["exit", " reset ", "QUIT"] {
+            assert!(
+                matches!(
+                    store_prompted_secret_async("openai_api_key", cmd, &fake_secrets)
+                        .await
+                        .unwrap(),
+                    PromptedSecret::Retry(_)
+                ),
+                "terminal command {cmd:?} should ask to retry"
+            );
+        }
+        assert!(
+            writes.lock().unwrap().is_empty(),
+            "terminal command words must not write"
+        );
+
+        let stored =
+            store_prompted_secret_async("openai_api_key", "  sk-test-key-123  ", &fake_secrets)
+                .await
+                .unwrap();
         assert!(matches!(
-            store_prompted_secret("openai_api_key", "").unwrap(),
-            PromptedSecret::Skipped
+            stored,
+            PromptedSecret::Stored(secrets::SecretDestination::OsKeychain)
         ));
-        assert!(matches!(
-            store_prompted_secret("openai_api_key", "   ").unwrap(),
-            PromptedSecret::Skipped
-        ));
+        assert_eq!(
+            *writes.lock().unwrap(),
+            vec![("openai_api_key".to_string(), "sk-test-key-123".to_string())],
+            "normal key must write once with trimmed value"
+        );
     }
 
     #[test]
@@ -5614,18 +5643,6 @@ mod tests {
             reply.contains("tellm secret set anthropic_api_key"),
             "{reply}"
         );
-    }
-
-    #[test]
-    fn terminal_commands_are_not_stored_as_prompted_secrets() {
-        assert!(matches!(
-            store_prompted_secret("openai_api_key", "exit").unwrap(),
-            PromptedSecret::Retry(_)
-        ));
-        assert!(matches!(
-            store_prompted_secret("openai_api_key", " reset ").unwrap(),
-            PromptedSecret::Retry(_)
-        ));
     }
 
     #[test]
