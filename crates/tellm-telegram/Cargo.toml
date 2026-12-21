@@ -14,7 +14,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 reqwest = { workspace = true, features = ["multipart"] }
 log.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 tellm-test-support.workspace = true
-tokio.workspace = true

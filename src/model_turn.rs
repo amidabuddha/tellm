@@ -591,6 +591,7 @@ pub(crate) async fn send_response(
     let has_text = !response.text.trim().is_empty();
     let mut separate_cost_line = cost_line;
     let mut target = target;
+    let mut sent_parts = 0usize;
     if has_text || response.images.is_empty() {
         let text = match separate_cost_line.take() {
             Some(line) if has_text => with_cost_line(&response.text, &line),
@@ -600,7 +601,8 @@ pub(crate) async fn send_response(
         telegram
             .send_message(target, &text)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format_delivery_error(&error, sent_parts))?;
+        sent_parts += 1;
         target = target.without_reply();
     }
 
@@ -609,7 +611,8 @@ pub(crate) async fn send_response(
         telegram
             .send_photo(target, bytes, &media_type)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format_delivery_error(&error, sent_parts))?;
+        sent_parts += 1;
         target = target.without_reply();
     }
 
@@ -617,10 +620,37 @@ pub(crate) async fn send_response(
         telegram
             .send_message(target, &line)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format_delivery_error(&error, sent_parts))?;
     }
 
     Ok(())
+}
+
+fn format_delivery_error(error: &TelegramError, sent_parts: usize) -> String {
+    if error.is_uncertain_delivery() {
+        if sent_parts == 0 {
+            format!(
+                "Telegram delivery was uncertain ({error}); the reply was saved to this chat's \
+                 history and may still have arrived."
+            )
+        } else {
+            format!(
+                "Telegram delivery was uncertain after {sent_parts} part(s) arrived ({error}); \
+                 the full reply was saved to this chat's history and the remaining part may still \
+                 have arrived."
+            )
+        }
+    } else if sent_parts == 0 {
+        format!(
+            "couldn't deliver the reply to Telegram ({error}); the reply was saved to this \
+             chat's history."
+        )
+    } else {
+        format!(
+            "couldn't deliver the rest of the reply after {sent_parts} part(s) ({error}); the \
+             full reply was saved to this chat's history."
+        )
+    }
 }
 
 /// The reply text with its cost line below a blank line. Only the delivered

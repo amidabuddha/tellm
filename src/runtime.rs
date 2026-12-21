@@ -2928,14 +2928,23 @@ async fn run_model_turn(
                     }
                     // Even an undelivered reply was committed, so the
                     // conversation may have reached its budget either way.
-                    let offered = offer_summary_when_due(
+                    // A failed follow-up offer is logged and leaves the room
+                    // un-offered, without turning an already-delivered reply
+                    // into a turn error or breaking usage-pause recovery.
+                    if let Err(error) = offer_summary_when_due(
                         chat_id,
                         handles,
                         cancelled,
                         prepared.model_config.auth,
                     )
-                    .await;
-                    delivered.and(offered).map(|()| MessageOutcome::Answered)
+                    .await
+                    {
+                        log::warn!(
+                            target: "tellm::telegram",
+                            "summary offer not delivered chat_id={chat_id} error={error:?}"
+                        );
+                    }
+                    delivered.map(|()| MessageOutcome::Answered)
                 }
                 _ => Ok(MessageOutcome::Superseded),
             }
@@ -8264,7 +8273,10 @@ mod tests {
 
         // Turn crosses 4 MiB (< 150k tokens); reply succeeds, offer delivery fails.
         let result = handle_model_message(42, text_message(&question), &handles, &cancelled).await;
-        assert!(result.is_err(), "offer delivery failure is reported");
+        assert!(
+            matches!(result, Ok(MessageOutcome::Answered)),
+            "a delivered reply stays answered even if the follow-up offer fails: {result:?}"
+        );
         assert_eq!(
             provider.requests().len(),
             1,
@@ -8368,7 +8380,7 @@ mod tests {
                     || (request.path.ends_with("/sendRichMessage")
                         && request.json_body()["rich_message"]["markdown"]
                             .as_str()
-                            .is_some_and(|text| text.contains("150k tokens")));
+                            .is_some_and(|text| text.contains("This chat reached 150k tokens")));
                 if is_offer {
                     return MockResponse::json(
                         500,
@@ -8396,8 +8408,11 @@ mod tests {
         let handles = mock_handles(&telegram, &provider);
         let cancelled = AtomicBool::new(false);
 
-        let err = handle_model_message(42, text_message("One"), &handles, &cancelled).await;
-        assert!(err.is_err());
+        let outcome = handle_model_message(42, text_message("One"), &handles, &cancelled).await;
+        assert!(
+            matches!(outcome, Ok(MessageOutcome::Answered)),
+            "delivered reply stays answered when offer fails: {outcome:?}"
+        );
         assert_eq!(provider.requests().len(), 1);
         assert_eq!(
             handles.rooms.lock().await.get(42).unwrap().summary_offer,
@@ -9734,6 +9749,186 @@ mod tests {
         );
         assert!(!messages_waiting(&handles, 42));
         stop_chat_workers(dispatchers, &handles.workers).await;
+    }
+
+    #[tokio::test]
+    async fn rate_limited_second_delivery_part_recovers_with_one_model_dispatch_and_one_cost_entry()
+    {
+        let photo_attempts = Arc::new(AtomicU64::new(0));
+        let photo_attempts_clone = Arc::clone(&photo_attempts);
+        let telegram = MockHttpServer::start_with(move |request| {
+            if request.path.ends_with("/sendPhoto") {
+                let n = photo_attempts_clone.fetch_add(1, Ordering::AcqRel);
+                if n == 0 {
+                    return MockResponse::json(
+                        429,
+                        serde_json::json!({
+                            "ok": false,
+                            "error_code": 429,
+                            "description": "Too Many Requests: retry after 1",
+                            "parameters": { "retry_after": 1 }
+                        }),
+                    );
+                }
+            }
+            MockResponse::json(
+                200,
+                serde_json::json!({ "ok": true, "result": { "message_id": 10 } }),
+            )
+        });
+        let provider = MockHttpServer::start(Vec::new());
+        let mut handles = mock_handles(&telegram, &provider);
+        let dispatches = Arc::new(AtomicU64::new(0));
+        let dispatches_clone = Arc::clone(&dispatches);
+        handles.dispatch = Arc::new(move |_, _| {
+            dispatches_clone.fetch_add(1, Ordering::AcqRel);
+            Box::pin(async {
+                Ok(ChatResponse {
+                    text: "Here is your picture.".to_string(),
+                    images: vec![tellm_core::GeneratedImage {
+                        media_type: "image/png".to_string(),
+                        base64: "aGVsbG8=".to_string(),
+                    }],
+                    turn_items: compat_turn("draw", "Here is your picture."),
+                    usage: Some(tellm_core::Usage {
+                        input_tokens: 100,
+                        output_tokens: 50,
+                        reported_cost_usd: Some(0.01),
+                        ..Default::default()
+                    }),
+                    research_calls: Vec::new(),
+                })
+            })
+        });
+        let cancelled = AtomicBool::new(false);
+
+        let outcome = handle_model_message(42, text_message("draw"), &handles, &cancelled)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, MessageOutcome::Answered));
+        assert_eq!(dispatches.load(Ordering::Acquire), 1, "one model dispatch");
+        {
+            let rooms = handles.rooms.lock().await;
+            let room = rooms.get(42).unwrap();
+            assert_eq!(room.history.len(), 2, "one committed turn");
+            assert_eq!(room.cost.replies, 1, "one cost entry");
+        }
+        let delivery_paths: Vec<String> = telegram
+            .requests()
+            .into_iter()
+            .filter(|req| !req.path.ends_with("/sendChatAction"))
+            .map(|req| req.path)
+            .collect();
+        assert_eq!(
+            delivery_paths,
+            vec![
+                "/bottest-token/sendRichMessage",
+                "/bottest-token/sendPhoto",
+                "/bottest-token/sendPhoto",
+            ],
+            "part 1 accepted once, part 2 retried once on 429"
+        );
+    }
+
+    #[tokio::test]
+    async fn ambiguous_delivery_failure_keeps_committed_history_and_cost_and_reports_uncertain_delivery()
+     {
+        let telegram = MockHttpServer::start_with(|request| {
+            if request.path.ends_with("/sendPhoto") {
+                MockResponse::bytes(502, "text/html", b"Bad Gateway")
+            } else {
+                MockResponse::json(
+                    200,
+                    serde_json::json!({ "ok": true, "result": { "message_id": 10 } }),
+                )
+            }
+        });
+        let provider = MockHttpServer::start(Vec::new());
+        let mut handles = mock_handles(&telegram, &provider);
+        let dispatches = Arc::new(AtomicU64::new(0));
+        let dispatches_clone = Arc::clone(&dispatches);
+        handles.dispatch = Arc::new(move |_, _| {
+            dispatches_clone.fetch_add(1, Ordering::AcqRel);
+            Box::pin(async {
+                Ok(ChatResponse {
+                    text: "Caption first.".to_string(),
+                    images: vec![tellm_core::GeneratedImage {
+                        media_type: "image/png".to_string(),
+                        base64: "aGVsbG8=".to_string(),
+                    }],
+                    turn_items: compat_turn("draw", "Caption first."),
+                    usage: Some(tellm_core::Usage {
+                        input_tokens: 100,
+                        output_tokens: 50,
+                        reported_cost_usd: Some(0.01),
+                        ..Default::default()
+                    }),
+                    research_calls: Vec::new(),
+                })
+            })
+        });
+        let cancelled = AtomicBool::new(false);
+
+        let error = handle_model_message(42, text_message("draw"), &handles, &cancelled)
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("uncertain") && error.contains("1 part(s)"),
+            "{error}"
+        );
+        assert_eq!(
+            dispatches.load(Ordering::Acquire),
+            1,
+            "model is never re-run"
+        );
+        {
+            let rooms = handles.rooms.lock().await;
+            let room = rooms.get(42).unwrap();
+            assert_eq!(room.history.len(), 2, "committed history preserved once");
+            assert_eq!(room.cost.replies, 1, "committed cost preserved once");
+        }
+        let delivery_paths: Vec<String> = telegram
+            .requests()
+            .into_iter()
+            .filter(|req| !req.path.ends_with("/sendChatAction"))
+            .map(|req| req.path)
+            .collect();
+        assert_eq!(
+            delivery_paths,
+            vec!["/bottest-token/sendRichMessage", "/bottest-token/sendPhoto",],
+            "neither part is replayed on ambiguous 502"
+        );
+    }
+
+    #[tokio::test]
+    async fn offer_delivery_failure_after_delivered_reply_still_counts_as_answered() {
+        let telegram = MockHttpServer::start_with(|request| {
+            if request.path.ends_with("/sendMessage") {
+                MockResponse::bytes(500, "text/plain", b"server error")
+            } else {
+                MockResponse::json(
+                    200,
+                    serde_json::json!({ "ok": true, "result": { "message_id": 10 } }),
+                )
+            }
+        });
+        let provider = MockHttpServer::start(vec![completion("Answer.", 148_000, 2_000)]);
+        let handles = mock_handles(&telegram, &provider);
+        let cancelled = AtomicBool::new(false);
+
+        let outcome = handle_model_message(42, text_message("hi"), &handles, &cancelled)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, MessageOutcome::Answered));
+        assert_eq!(
+            handles.rooms.lock().await.get(42).unwrap().summary_offer,
+            SummaryOffer::NotMade
+        );
+        assert_eq!(
+            sent_texts(&telegram).len(),
+            1,
+            "500 on offer must not trigger a fallback sendRichMessage"
+        );
     }
 
     fn test_model(wire_format: WireFormat) -> ModelConfig {

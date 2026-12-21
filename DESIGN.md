@@ -1056,10 +1056,23 @@ calls a billing API and never fetches prices.
   no prompt: a chat that isn't approved gets only the one-time hint.
 - Delivery: `sendRichMessage` → HTML `sendMessage` → plain text, with
   chunking at 32000/3900 chars. Fallback triggers ported from the Python
-  implementation's error-marker list. Choices (the model picker, a group's
-  private or shared marking) are buttons under the message (see Buttons
-  below), with a text-command fallback if Telegram refuses them. Generated
-  images preserve their
+  implementation's error-marker list apply only on explicit 4xx formatting
+  or method rejections (never on rate limits, timeouts, or 5xx). Choices
+  (the model picker, a group's private or shared marking, the summary
+  offer) are buttons under the message (see Buttons below), falling back
+  to text only on explicit 400 markup rejection. Non-2xx Telegram HTTP
+  responses are parsed for structured `error_code`, `description`, and
+  `parameters.retry_after` (checked 2026-12-21 against
+  core.telegram.org/bots/api#making-requests and #responseparameters). On
+  explicit HTTP 429 flood control with a bounded `retry_after` (up to
+  30s, at most 3 retries), tellm honors the server wait with cancellable
+  retries of only the rejected part, preserving topic routing, reply
+  metadata, and attachment order; longer waits fail immediately. Timeout,
+  5xx, and malformed-body failures are reported as uncertain delivery
+  without replaying earlier parts, falling back, or re-running the model,
+  while committed history and cost remain recorded once. A post-reply
+  summary offer failure is logged without turning an already-delivered
+  reply into a delivery error. Generated images preserve their
   provider MIME type when uploaded. Telegram transport and API errors strip
   token-bearing request URLs and redact any echoed bot token before the error can
   reach logs or operator-facing output.

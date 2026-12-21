@@ -774,3 +774,260 @@ async fn send_photo_rejects_unsupported_media_type_without_an_http_request() {
     assert!(matches!(error, TelegramError::UnsupportedPhotoMediaType));
     assert!(mock.requests().is_empty());
 }
+
+#[tokio::test]
+async fn non_2xx_error_parses_structured_description_and_redacts_token() {
+    let mock = MockTelegram::start(vec![
+        MockResponse::json(
+            400,
+            json!({
+                "ok": false,
+                "error_code": 400,
+                "description": format!("Bad Request: can't parse entities at /bot{TOKEN}/sendMessage")
+            }),
+        ),
+        MockResponse::json_ok(json!({ "message_id": 10 })),
+    ]);
+
+    // Real Telegram returns HTTP 400 (not HTTP 200) for parse errors.
+    let mock_400_rich = MockTelegram::start(vec![
+        MockResponse::json(
+            400,
+            json!({
+                "ok": false,
+                "error_code": 400,
+                "description": format!("Bad Request: failed to parse rich message (/bot{TOKEN})")
+            }),
+        ),
+        MockResponse::json_ok(json!({ "message_id": 11 })),
+    ]);
+    client(&mock_400_rich)
+        .send_message(42, "**hi**")
+        .await
+        .unwrap();
+    assert_eq!(mock_400_rich.requests().len(), 2);
+
+    // Non-2xx 400 non-fallback error should expose the parsed Telegram description
+    // cleanly (not raw JSON prefixed with "HTTP status from ...") and redact token.
+    let mock_err = MockTelegram::start(vec![MockResponse::json(
+        400,
+        json!({
+            "ok": false,
+            "error_code": 400,
+            "description": format!("Bad Request: chat not found /bot{TOKEN}/sendRichMessage")
+        }),
+    )]);
+    let err = client(&mock_err).send_message(42, "hi").await.unwrap_err();
+    let rendered = err.to_string();
+    assert!(
+        rendered.contains("telegram api error 400: Bad Request: chat not found"),
+        "expected structured parsed description, got: {rendered}"
+    );
+    assert!(!rendered.contains("HTTP status from"), "{rendered}");
+    assert!(!rendered.contains(TOKEN), "{rendered}");
+    assert!(rendered.contains("[REDACTED]"), "{rendered}");
+    drop(mock);
+}
+
+#[tokio::test]
+async fn multipart_text_retries_only_rate_limited_second_part_preserving_topic_and_reply() {
+    let long_text = format!("{}\n{}", "A".repeat(32_000), "B".repeat(200));
+    let mock = MockTelegram::start(vec![
+        MockResponse::json_ok(json!({ "message_id": 1 })),
+        MockResponse::json(
+            429,
+            json!({
+                "ok": false,
+                "error_code": 429,
+                "description": "Too Many Requests: retry after 1",
+                "parameters": { "retry_after": 1 }
+            }),
+        ),
+        MockResponse::json_ok(json!({ "message_id": 2 })),
+    ]);
+
+    client(&mock)
+        .in_topic(-100, 77)
+        .send_message(Target::reply(-100, 9), &long_text)
+        .await
+        .unwrap();
+
+    let requests = mock.requests();
+    assert_eq!(
+        requests.len(),
+        3,
+        "part 1 once, part 2 once (429) + one retry; no fallback"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|req| req.path == format!("/bot{TOKEN}/sendRichMessage")),
+        "429 must never fall back to sendMessage"
+    );
+    assert_eq!(requests[0].json_body()["message_thread_id"], json!(77));
+    assert_eq!(
+        requests[0].json_body()["reply_parameters"]["message_id"],
+        json!(9)
+    );
+    assert_eq!(requests[1].json_body()["message_thread_id"], json!(77));
+    assert!(requests[1].json_body().get("reply_parameters").is_none());
+    assert_eq!(requests[2].json_body(), requests[1].json_body());
+}
+
+#[tokio::test]
+async fn send_photo_retries_on_429_and_preserves_topic_and_bytes() {
+    let mock = MockTelegram::start(vec![
+        MockResponse::json(
+            429,
+            json!({
+                "ok": false,
+                "error_code": 429,
+                "description": "Too Many Requests: retry after 1",
+                "parameters": { "retry_after": 1 }
+            }),
+        ),
+        MockResponse::json_ok(json!({ "message_id": 5 })),
+    ]);
+
+    client(&mock)
+        .in_topic(-100, 55)
+        .send_photo(Target::reply(-100, 12), b"PNGDATA".to_vec(), "image/png")
+        .await
+        .unwrap();
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    for req in &requests {
+        assert_eq!(req.path, format!("/bot{TOKEN}/sendPhoto"));
+        assert!(body_contains(&req.body, b"name=\"message_thread_id\""));
+        assert!(body_contains(&req.body, b"55"));
+        assert!(body_contains(&req.body, b"PNGDATA"));
+    }
+}
+
+#[tokio::test]
+async fn long_server_wait_fails_without_sleeping_or_falling_back() {
+    let mock = MockTelegram::start(vec![MockResponse::json(
+        429,
+        json!({
+            "ok": false,
+            "error_code": 429,
+            "description": "Too Many Requests: retry after 3600",
+            "parameters": { "retry_after": 3600 }
+        }),
+    )]);
+
+    let result = timeout(
+        Duration::from_millis(500),
+        client(&mock).send_message(42, "hello"),
+    )
+    .await
+    .expect("long retry_after must fail promptly instead of sleeping");
+    let err = result.unwrap_err();
+    assert!(err.to_string().contains("429"), "{err}");
+    assert_eq!(mock.requests().len(), 1, "no retry and no fallback");
+}
+
+#[tokio::test]
+async fn buttons_and_prompts_do_not_fall_back_on_5xx_429_or_timeout() {
+    let rows = vec![vec![Button {
+        label: "A".to_string(),
+        data: "/new".to_string(),
+    }]];
+
+    // 502 on send_buttons_with_fallback must NOT send fallback text.
+    let mock_502 = MockTelegram::start(vec![MockResponse::bytes(502, "text/html", b"Bad Gateway")]);
+    let err = client(&mock_502)
+        .send_buttons_with_fallback(42, "Offer", &rows, "Fallback")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("502"), "{err}");
+    assert_eq!(
+        mock_502.requests().len(),
+        1,
+        "ambiguous 5xx must never trigger an immediate fallback send"
+    );
+
+    // Timeout on send_buttons_with_fallback must NOT send fallback text.
+    let mock_stalled = MockTelegram::start_stalled();
+    let err = timeout(
+        Duration::from_secs(2),
+        short_timeout_client(&mock_stalled)
+            .send_buttons_with_fallback(42, "Offer", &rows, "Fallback"),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(matches!(err, TelegramError::Http(_)), "{err}");
+    assert_eq!(
+        mock_stalled.requests().len(),
+        1,
+        "ambiguous timeout must never trigger an immediate fallback send"
+    );
+
+    // 500 on send_prompt must NOT send fallback text.
+    let mock_prompt = MockTelegram::start(vec![MockResponse::bytes(500, "text/plain", b"err")]);
+    let err = client(&mock_prompt)
+        .send_prompt(42, "Reply:", "placeholder", &rows)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("500"), "{err}");
+    assert_eq!(
+        mock_prompt.requests().len(),
+        1,
+        "ambiguous 5xx on prompt must never trigger fallback sends"
+    );
+}
+
+#[tokio::test]
+async fn flood_retry_wait_is_cancellable_and_uncertain_failures_are_marked() {
+    let mock = MockTelegram::start(vec![MockResponse::json(
+        429,
+        json!({
+            "ok": false,
+            "error_code": 429,
+            "description": "Too Many Requests: retry after 10",
+            "parameters": { "retry_after": 10 }
+        }),
+    )]);
+    let tg = client(&mock);
+    let task = tokio::spawn(async move { tg.send_message(42, "hello").await });
+    timeout(Duration::from_secs(1), async {
+        while mock.requests().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("first attempt should arrive");
+    task.abort();
+    assert!(
+        timeout(Duration::from_millis(500), task)
+            .await
+            .expect("aborted flood wait must terminate immediately")
+            .unwrap_err()
+            .is_cancelled()
+    );
+    assert_eq!(mock.requests().len(), 1, "no retry after cancellation");
+
+    let mock_503 = MockTelegram::start(vec![MockResponse::bytes(
+        503,
+        "text/plain",
+        b"upstream unavailable",
+    )]);
+    let err_503 = client(&mock_503)
+        .send_message(42, "hello")
+        .await
+        .unwrap_err();
+    assert!(err_503.is_uncertain_delivery(), "{err_503}");
+    assert_eq!(mock_503.requests().len(), 1);
+
+    let mock_400 = MockTelegram::start(vec![MockResponse::json(
+        400,
+        json!({ "ok": false, "error_code": 400, "description": "Bad Request: chat not found" }),
+    )]);
+    let err_400 = client(&mock_400)
+        .send_message(42, "hello")
+        .await
+        .unwrap_err();
+    assert!(!err_400.is_uncertain_delivery(), "{err_400}");
+}

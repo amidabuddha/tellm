@@ -19,6 +19,12 @@ const FILE_BASE_URL: &str = "https://api.telegram.org/file";
 pub const TELEGRAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const TELEGRAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 pub const TELEGRAM_LONG_POLL_GRACE: Duration = Duration::from_secs(30);
+/// Maximum retries for a single rejected send part when Telegram responds
+/// with explicit HTTP 429 flood control and `parameters.retry_after`.
+pub const MAX_FLOOD_RETRIES: usize = 3;
+/// Longest single `retry_after` wait a send will sleep through before
+/// failing instead of stalling the room worker indefinitely.
+pub const MAX_FLOOD_RETRY_WAIT: Duration = Duration::from_secs(30);
 
 /// Chunk limit for plain/HTML `sendMessage` (Telegram caps at 4096).
 /// Caveat: `chunk_text` counts chars while Telegram's cap counts UTF-16 code
@@ -34,7 +40,11 @@ pub enum TelegramError {
     #[error("http error: {0}")]
     Http(String),
     #[error("telegram api error {code}: {description}")]
-    Api { code: i64, description: String },
+    Api {
+        code: i64,
+        description: String,
+        retry_after: Option<Duration>,
+    },
     #[error("telegram api returned invalid response: {0}")]
     InvalidResponse(String),
     #[error("telegram getFile response did not include file_path")]
@@ -45,6 +55,44 @@ pub enum TelegramError {
     UnsupportedPhotoMediaType,
     #[error("model picker requires at least one model")]
     EmptyModelPicker,
+}
+
+impl TelegramError {
+    /// Server-directed flood-control wait from an explicit 429 response.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Api {
+                code: 429,
+                retry_after,
+                ..
+            } => *retry_after,
+            _ => None,
+        }
+    }
+
+    pub fn is_rate_limited(&self) -> bool {
+        matches!(self, Self::Api { code: 429, .. })
+    }
+
+    pub fn is_unauthorized(&self) -> bool {
+        matches!(self, Self::Api { code: 401, .. })
+    }
+
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, Self::Api { code: 409, .. })
+    }
+
+    /// Whether Telegram may already have accepted the send before this
+    /// failure occurred (transport/timeout error, 5xx gateway/server error,
+    /// or malformed response body). Callers must not fall back or blindly
+    /// replay an uncertain send.
+    pub fn is_uncertain_delivery(&self) -> bool {
+        match self {
+            Self::Http(_) | Self::InvalidResponse(_) => true,
+            Self::Api { code, .. } => (500..=599).contains(code),
+            _ => false,
+        }
+    }
 }
 
 /// The most bytes a button's callback data may have. Checked 2026-11-28
@@ -485,6 +533,8 @@ pub struct Telegram {
     api_base_url: String,
     file_base_url: String,
     request_timeout: Duration,
+    max_flood_retries: usize,
+    max_flood_wait: Duration,
     /// (chat id, topic id): what this client sends to that chat goes to the
     /// topic.
     topic: Option<(i64, i64)>,
@@ -524,7 +574,18 @@ impl Telegram {
             api_base_url: trim_trailing_slash(api_base_url.into()),
             file_base_url: trim_trailing_slash(file_base_url.into()),
             request_timeout,
+            max_flood_retries: MAX_FLOOD_RETRIES,
+            max_flood_wait: MAX_FLOOD_RETRY_WAIT,
             topic: None,
+        }
+    }
+
+    /// Override the bounded flood-control retry count and maximum single wait.
+    pub fn with_flood_retry_limits(&self, max_retries: usize, max_wait: Duration) -> Self {
+        Self {
+            max_flood_retries: max_retries,
+            max_flood_wait: max_wait,
+            ..self.clone()
         }
     }
 
@@ -607,11 +668,11 @@ impl Telegram {
         for part in chunk_text(text, RICH_CHUNK_SIZE) {
             // Checked 2026-07-04 against core.telegram.org/bots/api#sendrichmessage;
             // reply_parameters checked 2026-11-28 on the same page.
+            let payload = self.payload(target, json!({ "rich_message": { "markdown": part } }));
             let result = self
-                .post_json::<Value>(
-                    "sendRichMessage",
-                    &self.payload(target, json!({ "rich_message": { "markdown": part } })),
-                )
+                .retry_on_flood("sendRichMessage", || {
+                    self.post_json::<Value>("sendRichMessage", &payload)
+                })
                 .await;
 
             match result {
@@ -661,21 +722,21 @@ impl Telegram {
         // #inlinekeyboardmarkup and #inlinekeyboardbutton; rechecked
         // 2026-12-21 that sendMessage returns a Message with integer
         // message_id.
+        let payload = self.payload(
+            target,
+            json!({
+                "text": text,
+                "reply_markup": inline_keyboard(rows),
+            }),
+        );
         let sent = self
-            .post_json::<Value>(
-                "sendMessage",
-                &self.payload(
-                    target,
-                    json!({
-                        "text": text,
-                        "reply_markup": inline_keyboard(rows),
-                    }),
-                ),
-            )
+            .retry_on_flood("sendMessage", || {
+                self.post_json::<Value>("sendMessage", &payload)
+            })
             .await;
         match sent {
             Ok(message) => Ok(message.get("message_id").and_then(Value::as_i64)),
-            Err(error) => {
+            Err(error) if should_fallback_from_markup_error(&error) => {
                 log::warn!(
                     target: "tellm::telegram",
                     "buttons failed; sending text fallback error=\"{error}\""
@@ -683,6 +744,7 @@ impl Telegram {
                 self.send_message(target, fallback_text).await?;
                 Ok(None)
             }
+            Err(error) => Err(error),
         }
     }
 
@@ -726,18 +788,19 @@ impl Telegram {
         }
         markups.push(force_reply);
         for markup in markups {
+            let payload = self.payload(target, json!({ "text": text, "reply_markup": markup }));
             let sent = self
-                .post_json::<Value>(
-                    "sendMessage",
-                    &self.payload(target, json!({ "text": text, "reply_markup": markup })),
-                )
+                .retry_on_flood("sendMessage", || {
+                    self.post_json::<Value>("sendMessage", &payload)
+                })
                 .await;
             match sent {
                 Ok(_) => return Ok(()),
-                Err(error) => log::warn!(
+                Err(error) if should_fallback_from_markup_error(&error) => log::warn!(
                     target: "tellm::telegram",
                     "reply prompt refused; trying a plainer one error=\"{error}\""
                 ),
+                Err(error) => return Err(error),
             }
         }
         self.send_message(target, text).await
@@ -858,21 +921,29 @@ impl Telegram {
         // #sending-files. The whitelist also prevents caller-controlled MIME
         // values from entering multipart headers.
         let media_type = PhotoMediaType::parse(media_type)?;
-        let photo = Part::bytes(image_bytes)
-            .file_name(media_type.filename())
-            .mime_str(media_type.content_type())
-            .map_err(|error| self.http_error(error))?;
-        let mut form = Form::new();
-        for (name, value) in self.target_fields(target) {
-            let value = match value {
-                Value::String(text) => text,
-                other => other.to_string(),
-            };
-            form = form.text(name, value);
-        }
-        let form = form.part("photo", photo);
-        self.post_multipart::<Value>("sendPhoto", form).await?;
-        Ok(())
+        let fields = self.target_fields(target);
+        self.retry_on_flood("sendPhoto", || {
+            let photo_bytes = image_bytes.clone();
+            let fields = fields.clone();
+            async move {
+                let photo = Part::bytes(photo_bytes)
+                    .file_name(media_type.filename())
+                    .mime_str(media_type.content_type())
+                    .map_err(|error| self.http_error(error))?;
+                let mut form = Form::new();
+                for (name, value) in fields {
+                    let value = match value {
+                        Value::String(text) => text,
+                        other => other.to_string(),
+                    };
+                    form = form.text(name, value);
+                }
+                let form = form.part("photo", photo);
+                self.post_multipart::<Value>("sendPhoto", form).await?;
+                Ok(())
+            }
+        })
+        .await
     }
 
     /// Fetch a user-sent file (photo or document) for native passthrough to
@@ -928,6 +999,7 @@ impl Telegram {
             return Err(TelegramError::Api {
                 code: i64::from(status.as_u16()),
                 description: self.sanitize_error_text(&String::from_utf8_lossy(&bytes)),
+                retry_after: None,
             });
         }
         Ok(bytes)
@@ -940,31 +1012,65 @@ impl Telegram {
     ) -> Result<(), TelegramError> {
         // Checked 2026-07-04 against core.telegram.org/bots/api#sendmessage and
         // LinkPreviewOptions on the same page.
+        let html_payload = self.payload(
+            target,
+            json!({
+                "text": markdown_to_html(part),
+                "parse_mode": "HTML",
+                "link_preview_options": { "is_disabled": true },
+            }),
+        );
         let html_result = self
-            .post_json::<Value>(
-                "sendMessage",
-                &self.payload(
-                    target,
-                    json!({
-                        "text": markdown_to_html(part),
-                        "parse_mode": "HTML",
-                        "link_preview_options": { "is_disabled": true },
-                    }),
-                ),
-            )
+            .retry_on_flood("sendMessage", || {
+                self.post_json::<Value>("sendMessage", &html_payload)
+            })
             .await;
 
         match html_result {
             Ok(_) => Ok(()),
             Err(error) if should_fallback_from_html_message_error(&error) => {
-                self.post_json::<Value>(
-                    "sendMessage",
-                    &self.payload(target, json!({ "text": part })),
-                )
+                let plain_payload = self.payload(target, json!({ "text": part }));
+                self.retry_on_flood("sendMessage", || {
+                    self.post_json::<Value>("sendMessage", &plain_payload)
+                })
                 .await?;
                 Ok(())
             }
             Err(error) => Err(error),
+        }
+    }
+
+    /// Retries a single rejected send part when Telegram replies with explicit
+    /// HTTP 429 flood control and a bounded `parameters.retry_after`. Sleeps
+    /// with `tokio::time::sleep`, so cancelling or aborting the caller drops
+    /// the retry immediately.
+    async fn retry_on_flood<T, F, Fut>(&self, method: &str, mut send: F) -> Result<T, TelegramError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, TelegramError>>,
+    {
+        let mut attempt = 0;
+        loop {
+            match send().await {
+                Ok(value) => return Ok(value),
+                Err(error) => {
+                    if let Some(wait) = error.retry_after()
+                        && wait <= self.max_flood_wait
+                        && attempt < self.max_flood_retries
+                    {
+                        attempt += 1;
+                        log::warn!(
+                            target: "tellm::telegram",
+                            "flood control; retrying part method={method} attempt={attempt}/{} wait={}s",
+                            self.max_flood_retries,
+                            wait.as_secs()
+                        );
+                        tokio::time::sleep(wait).await;
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
         }
     }
 
@@ -1015,16 +1121,44 @@ impl Telegram {
         method: &str,
         response: reqwest::Response,
     ) -> Result<T, TelegramError> {
+        // Checked 2026-12-21 against core.telegram.org/bots/api#making-requests
+        // and #responseparameters: Telegram returns non-2xx HTTP responses
+        // (400, 401, 404, 409, 429, ...) with a JSON object carrying
+        // `error_code`, `description`, and optional `parameters.retry_after`.
         let status = response.status();
+        let header_retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok());
         let text = response
             .text()
             .await
             .map_err(|error| self.http_error(error))?;
         if !status.is_success() {
+            if let Ok(parsed) = serde_json::from_str::<ApiResponse<Value>>(&text)
+                && (parsed.description.is_some() || parsed.error_code.is_some())
+            {
+                let code = parsed.error_code.unwrap_or(i64::from(status.as_u16()));
+                let description = parsed
+                    .description
+                    .unwrap_or_else(|| format!("HTTP status from {method}"));
+                let retry_after = parsed
+                    .parameters
+                    .and_then(|params| params.retry_after)
+                    .or(header_retry_after)
+                    .map(Duration::from_secs);
+                return Err(TelegramError::Api {
+                    code,
+                    description: self.sanitize_error_text(&description),
+                    retry_after,
+                });
+            }
             return Err(TelegramError::Api {
                 code: i64::from(status.as_u16()),
                 description: self
                     .sanitize_error_text(&format!("HTTP status from {method}: {text}")),
+                retry_after: header_retry_after.map(Duration::from_secs),
             });
         }
 
@@ -1041,6 +1175,11 @@ impl Telegram {
                 )
             })
         } else {
+            let retry_after = response
+                .parameters
+                .and_then(|params| params.retry_after)
+                .or(header_retry_after)
+                .map(Duration::from_secs);
             Err(TelegramError::Api {
                 code: response.error_code.unwrap_or(0),
                 description: self.sanitize_error_text(
@@ -1048,6 +1187,7 @@ impl Telegram {
                         .description
                         .unwrap_or_else(|| "unknown error".to_string()),
                 ),
+                retry_after,
             })
         }
     }
@@ -1122,11 +1262,17 @@ fn cut_to_chars(text: &str, max: usize) -> String {
 }
 
 #[derive(Debug, Deserialize)]
+struct ResponseParameters {
+    retry_after: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
 struct ApiResponse<T> {
     ok: bool,
     result: Option<T>,
     error_code: Option<i64>,
     description: Option<String>,
+    parameters: Option<ResponseParameters>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1176,7 +1322,8 @@ fn trim_trailing_slash(mut value: String) -> String {
 }
 
 fn should_fallback_from_rich_message_error(error: &TelegramError) -> bool {
-    should_fallback_from_rich_message_error_text(&error.to_string())
+    matches!(error, TelegramError::Api { code, .. } if (400..=499).contains(code) && *code != 429)
+        && should_fallback_from_rich_message_error_text(&error.to_string())
 }
 
 fn should_fallback_from_rich_message_error_text(error_text: &str) -> bool {
@@ -1196,7 +1343,38 @@ fn should_fallback_from_rich_message_error_text(error_text: &str) -> bool {
 }
 
 fn should_fallback_from_html_message_error(error: &TelegramError) -> bool {
-    should_fallback_from_html_message_error_text(&error.to_string())
+    matches!(error, TelegramError::Api { code, .. } if (400..=499).contains(code) && *code != 429)
+        && should_fallback_from_html_message_error_text(&error.to_string())
+}
+
+/// Only an explicit HTTP 400 Bad Request rejecting the keyboard/prompt markup
+/// should fall back to plainer text; rate limits (429), ambiguous timeouts,
+/// 5xx errors, and non-markup rejections (e.g. chat not found) must not.
+fn should_fallback_from_markup_error(error: &TelegramError) -> bool {
+    match error {
+        TelegramError::Api {
+            code: 400,
+            description,
+            ..
+        } => {
+            let lower = description.to_ascii_lowercase();
+            ![
+                "chat not found",
+                "message thread not found",
+                "chat was upgraded",
+                "group chat was upgraded",
+                "have no rights",
+                "not enough rights",
+                "bot was blocked",
+                "bot was kicked",
+                "user is deactivated",
+                "message is too long",
+            ]
+            .iter()
+            .any(|marker| lower.contains(marker))
+        }
+        _ => false,
+    }
 }
 
 fn should_fallback_from_html_message_error_text(error_text: &str) -> bool {
