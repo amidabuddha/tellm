@@ -211,8 +211,9 @@ unavailable and offers only Upgrade or Cancel.
    ```
 
    `thinking`, `max_effort` and `off_effort` work as for any OpenAI model.
-   Leave out `base_url` and `researcher`. An optional [price table](#reply-costs)
-   lets you compare what the same usage would cost at API rates.
+   Leave out `base_url`, `researcher`, `summary_tokens` and `request`. An
+   optional [price table](#reply-costs) lets you compare what the same usage
+   would cost at API rates.
 4. Restart tellm, then in Telegram switch a chat to it with
    `/model astra-plan` (or make it `default_model`).
 
@@ -530,6 +531,39 @@ final word.
 
 ## Troubleshooting
 
+- **Polling stops with 401 or 409:**
+  - **401 Unauthorized:** Telegram rejected the bot token (usually because it
+    was revoked in BotFather). Update it with
+    `tellm secret set telegram_bot_token` (or update `TELLM_TELEGRAM_BOT_TOKEN`
+    if you use an environment override) before restarting tellm.
+  - **409 Conflict:** Telegram refuses `getUpdates` while another bot process
+    is polling with the same token or a webhook is configured on it. Before
+    restarting, check for and stop any other running tellm or bot instance
+    sharing that token, or remove the webhook (Telegram Bot API
+    `deleteWebhook`) if the error reports an active webhook.
+- **Telegram rate limits (429):** polling waits for Telegram's `retry_after`
+  (and backs off up to 30 seconds on transient errors while keeping terminal
+  controls responsive). When sending a reply, tellm retries only the rejected
+  part up to 3 times if `retry_after` is 30 seconds or less; longer waits fail
+  immediately instead of stalling the chat. Terminal `reset` suppresses
+  unstarted retries for pre-reset replies.
+- **Uncertain or partial delivery:** on a Telegram timeout, 5xx error, or
+  malformed response, tellm reports uncertain delivery (and notes if part of a
+  multi-chunk or media reply was already sent) without replaying earlier parts
+  or re-running the model. In private chats and private groups the full reply
+  is already saved to chat history; in shared groups replies are not saved to
+  history. Because Telegram may still have delivered the message, check the
+  chat before sending your question again — repeating a request runs and bills
+  a second answer from your provider.
+- **Gemini cutoffs and refusals:** an ordinary Gemini reply that stops early
+  (`incomplete`) still shows any partial text or images with a closing cutoff
+  note (kept out of stored history), while an empty cutoff fails without saving.
+  On `/summary`, an incomplete reply from Gemini (or any other provider) is
+  rejected so a fragment or cutoff notice never replaces your chat; your
+  conversation stays intact and `/summary` can be tried again. Safety-blocked
+  Gemini responses are reported as refusals without saving, and replies that
+  require background execution or a continuation token (such as decodes past
+  64K output tokens) fail with an unsupported follow-up error.
 - **The bot ignores plain text or @mentions in a group:** privacy mode is on,
   and tellm warns about this at startup and in the group. Make the bot an admin
   in that group. Turning privacy mode off only reaches groups the bot is added

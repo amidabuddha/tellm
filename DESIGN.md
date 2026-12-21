@@ -775,9 +775,9 @@ calls a billing API and never fetches prices.
   closes the offer. Nothing goes to the model until "Summarize" is pressed.
   The same model threshold drives the offer copy, the reply cost footer, and
   `/cost`. Because the check runs after a reply completes, a warning
-  threshold cannot guarantee that a large next request will fit inside the
-  model's context window; provider-specific overflow mapping stays separate
-  and evidence-based.
+  threshold does not guarantee that a large next request will fit inside the
+  model's context window; context-window overflow errors remain mapped per
+  provider only from documented API responses (§ Unified parameter set).
   If Telegram refuses the inline keyboard, tellm sends a dedicated text
   fallback that labels `/summary` (the extra request) and `/new` (free)
   and tells the user to keep going by simply sending their next message;
@@ -1498,9 +1498,9 @@ because tellm is an agent OpenAI hasn't verified.
 ### Chat on the plan
 
 - A model with `auth = "chatgpt"` (wire format `responses`, and no
-  `api_key_secret`, `base_url` or `researcher`; config validation
-  refuses them) sends each request with the sign-in's access token as its
-  bearer to `https://api.openai.com/v1/responses`. The token is read from
+  `api_key_secret`, `base_url`, `researcher`, `summary_tokens` or `request`;
+  config validation refuses them) sends each request with the sign-in's
+  access token as its bearer to `https://api.openai.com/v1/responses`. The token is read from
   the login record once per request (reusing the initial validated record
   when the token is fresh) and refreshed as above when near expiry, under
   the same lock as the terminal commands, rereading under the lock and
