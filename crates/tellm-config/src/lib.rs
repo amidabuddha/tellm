@@ -74,6 +74,11 @@ impl ModelAuth {
     }
 }
 
+/// Default context size in tokens at which tellm offers to summarize a
+/// non-plan chat-mode conversation into a new one when a model leaves
+/// `summary_tokens` unset (DESIGN.md § Summaries).
+pub const DEFAULT_SUMMARY_TOKENS: u64 = 150_000;
+
 /// One configured model. Capability routing is EXPLICIT — never inferred
 /// from the spelling of a user-chosen key (a lesson from console-chat-gpt).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +121,13 @@ pub struct ModelConfig {
     /// provider. When unset, the Anthropic client's default applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
+    /// Context size in tokens at which tellm offers to summarize a chat-mode
+    /// conversation into a new one (DESIGN.md § Summaries). Must be greater
+    /// than zero; when unset, [`DEFAULT_SUMMARY_TOKENS`] (150,000) applies.
+    /// Not used on `auth = "chatgpt"`, which has no token-triggered summary
+    /// offer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_tokens: Option<u64>,
     /// The model's list prices, used to estimate what each reply cost from
     /// the token usage the provider reports. Prices change and are the
     /// user's to keep current; tellm never fetches them. When unset, the
@@ -134,6 +146,14 @@ pub struct ModelConfig {
     /// researcher of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub researcher: Option<String>,
+}
+
+impl ModelConfig {
+    /// Context token threshold at which tellm offers to summarize a non-plan
+    /// chat-mode conversation into a new one.
+    pub fn summary_token_threshold(&self) -> u64 {
+        self.summary_tokens.unwrap_or(DEFAULT_SUMMARY_TOKENS)
+    }
 }
 
 /// US-dollar list prices for one model. Token prices are per million tokens;
@@ -470,6 +490,17 @@ impl Config {
                 } else if max_output_tokens == 0 {
                     problems.push(format!(
                         "model \"{key}\": max_output_tokens must be greater than zero"
+                    ));
+                }
+            }
+            if let Some(summary_tokens) = model.summary_tokens {
+                if model.auth == ModelAuth::ChatGpt {
+                    problems.push(format!(
+                        "model \"{key}\": auth \"chatgpt\" has no token-triggered summary offer and takes no summary_tokens"
+                    ));
+                } else if summary_tokens == 0 {
+                    problems.push(format!(
+                        "model \"{key}\": summary_tokens must be greater than zero"
                     ));
                 }
             }
@@ -1558,6 +1589,7 @@ mod tests {
             max_effort: None,
             off_effort: None,
             max_output_tokens: None,
+            summary_tokens: None,
             price: None,
             researcher: None,
         }
@@ -2670,6 +2702,93 @@ telegram_chat_ids = [42]
             restrict_to_owner(&path).unwrap();
             assert_eq!(mode(&path), 0o600);
         });
+    }
+
+    #[test]
+    fn summary_tokens_roundtrips_validates_positive_and_rejects_chatgpt_plan() {
+        let valid_toml = r#"
+default_model = "local"
+
+[models.local]
+wire_format = "compat"
+model_name = "muse-glimmer-1.5:30b-nvfp4"
+base_url = "http://localhost:11434/v1"
+summary_tokens = 24000
+
+[models.default_budget]
+wire_format = "anthropic"
+model_name = "claude-fable-5-2"
+api_key_secret = "anthropic_api_key"
+"#;
+        let (config, upgraded) = parse(valid_toml).unwrap();
+        assert!(!upgraded);
+        config.validate().unwrap();
+        assert_eq!(config.models["local"].summary_tokens, Some(24_000));
+        assert_eq!(config.models["local"].summary_token_threshold(), 24_000);
+        assert_eq!(config.models["default_budget"].summary_tokens, None);
+        assert_eq!(
+            config.models["default_budget"].summary_token_threshold(),
+            DEFAULT_SUMMARY_TOKENS
+        );
+        let serialized = toml::to_string_pretty(&config).unwrap();
+        assert!(
+            serialized.contains("summary_tokens = 24000"),
+            "configured summary_tokens must survive TOML round-trip:\n{serialized}"
+        );
+        assert!(
+            !serialized.contains("summary_tokens = 150000"),
+            "unset summary_tokens must be omitted on serialize:\n{serialized}"
+        );
+
+        let negative_toml = r#"
+default_model = "local"
+
+[models.local]
+wire_format = "compat"
+model_name = "m"
+base_url = "http://localhost:11434/v1"
+summary_tokens = -100
+"#;
+        assert!(
+            parse(negative_toml).is_err(),
+            "negative summary_tokens must fail TOML parsing"
+        );
+
+        let zero_toml = r#"
+default_model = "local"
+
+[models.local]
+wire_format = "compat"
+model_name = "m"
+base_url = "http://localhost:11434/v1"
+summary_tokens = 0
+"#;
+        let (zero_cfg, _) = parse(zero_toml).unwrap();
+        let err = zero_cfg
+            .validate()
+            .expect_err("summary_tokens = 0 must fail validation");
+        assert!(
+            err.to_string().contains("summary_tokens"),
+            "validation error should name summary_tokens: {err}"
+        );
+
+        let chatgpt_toml = r#"
+default_model = "astra"
+
+[models.astra]
+wire_format = "responses"
+model_name = "gpt-6.3-astra"
+auth = "chatgpt"
+summary_tokens = 200000
+"#;
+        let (plan_cfg, _) = parse(chatgpt_toml).unwrap();
+        let err = plan_cfg
+            .validate()
+            .expect_err("auth = chatgpt must reject summary_tokens");
+        assert!(
+            err.to_string().contains("summary_tokens"),
+            "validation error should name summary_tokens: {err}"
+        );
     }
 
     fn with_temp_config_dir(test: impl FnOnce(&std::path::Path)) {

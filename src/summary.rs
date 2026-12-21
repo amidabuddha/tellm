@@ -12,71 +12,76 @@
 use crate::cost::format_tokens;
 use crate::rooms::MAX_HISTORY_BYTES;
 
-/// Outside ChatGPT plan mode, once a reply shows the chat's context at
-/// this size, tellm offers to summarize the chat into a new one right after
-/// delivering that reply. Chosen from what the providers document (checked
-/// 2026-11-19):
+/// Default context size in tokens at which tellm offers to summarize a
+/// non-plan chat into a new one when a model leaves `summary_tokens` unset.
+/// Chosen from what the providers document (checked 2026-11-19, rechecked
+/// 2026-12-21):
 /// - Anthropic's server-side compaction starts at 150,000 input tokens by
 ///   default (platform.claude.com, compaction at a token threshold).
-/// - OpenAI's compaction examples use `compact_threshold: 200000`.
-///   There is no prescribed threshold for the plan route (checked
-///   2026-12-16 against developers.openai.com, compaction, GPT-6.3 Astra
-///   and Sign in with ChatGPT preview limitations).
+/// - OpenAI's compaction examples use `compact_threshold: 200000` (which
+///   the OpenAI preset writes as `summary_tokens = 200000`, below
+///   GPT-6.3 Astra's 272K long-context pricing step; developers.openai.com,
+///   compaction and GPT-6.3 Astra). There is no prescribed threshold for
+///   the ChatGPT plan route, which stays exempt from token offers.
 /// - The lowest long-context price step among the presets is Grok 4.7's:
 ///   a prompt of 200K tokens or more bills the whole request at the higher
-///   rate (docs.x.ai, Grok 4.7). GPT-6.3 Astra's starts above 272K input
-///   tokens (developers.openai.com, GPT-6.3 Astra, checked 2026-12-12), and
-///   Claude Fable 5.2 has
-///   no long-prompt premium (platform.claude.com, pricing).
-/// - Context windows: Gemini 4 Carbon up to 1M tokens (deepmind.google model
-///   card), Muse Wonder 1,048,576 (dev.meta.ai, models), Grok 4.7 500,000.
+///   rate (docs.grok.com, Grok 4.7).
+/// - Context windows: Gemini 4 Carbon and Neon 1,048,576 tokens
+///   (aistudio.google.com), Muse Wonder 1,048,576 (dev.meta.ai), Grok 4.7
+///   500,000 (docs.grok.com), Claude Fable 5.2 1,000,000 (platform.claude.com).
 ///
-/// 150,000 matches the one documented compaction default, leaves room for
-/// the next message below every preset's first price step, and is far
-/// inside every preset's window.
-pub const CONTEXT_SUMMARY_TOKENS: u64 = 150_000;
+/// 150,000 matches Anthropic's documented compaction default, leaves room
+/// below Grok 4.7's 200K price step, and can be overridden per model via
+/// `summary_tokens` (for example on local Ollama models whose loaded
+/// context window from `ollama ps` is smaller than 150k).
+pub const CONTEXT_SUMMARY_TOKENS: u64 = tellm_config::DEFAULT_SUMMARY_TOKENS;
 
 /// Why tellm offers to summarize a conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
-    /// The chat's context reached [`CONTEXT_SUMMARY_TOKENS`].
-    TokenBudget,
+    /// The chat's context reached the model's summary token threshold.
+    TokenBudget(u64),
     /// The stored history passed [`MAX_HISTORY_BYTES`].
     HistoryBytes,
-    /// Both the token budget and the history byte cap were reached.
-    Both,
+    /// Both the model's token budget and the history byte cap were reached.
+    Both(u64),
 }
 
 impl Trigger {
     fn offer_parts(self) -> (String, &'static str, String) {
         let cap = MAX_HISTORY_BYTES / (1024 * 1024);
-        let tokens = format_tokens(CONTEXT_SUMMARY_TOKENS);
         let files_note = " Files and pictures carry over only as what the notes say about them.";
         let prune_note = format!(
             "stay in this chat; before your next message I drop its oldest turns \
              to get back under {cap} MiB."
         );
         match self {
-            Self::TokenBudget => (
-                format!(
-                    "This chat reached {tokens} tokens, so each reply now sends all of it again."
-                ),
-                "",
-                "stay in this chat.".to_string(),
-            ),
+            Self::TokenBudget(threshold) => {
+                let tokens = format_tokens(threshold);
+                (
+                    format!(
+                        "This chat reached {tokens} tokens, so each reply now sends all of it again."
+                    ),
+                    "",
+                    "stay in this chat.".to_string(),
+                )
+            }
             Self::HistoryBytes => (
                 format!("This chat's history reached {cap} MiB, mostly files and pictures."),
                 files_note,
                 prune_note,
             ),
-            Self::Both => (
-                format!(
-                    "This chat reached {tokens} tokens (each reply now sends all of it again) \
-                     and its history reached {cap} MiB, mostly files and pictures."
-                ),
-                files_note,
-                prune_note,
-            ),
+            Self::Both(threshold) => {
+                let tokens = format_tokens(threshold);
+                (
+                    format!(
+                        "This chat reached {tokens} tokens (each reply now sends all of it again) \
+                         and its history reached {cap} MiB, mostly files and pictures."
+                    ),
+                    files_note,
+                    prune_note,
+                )
+            }
         }
     }
 
@@ -267,8 +272,16 @@ mod tests {
     #[test]
     fn an_offer_says_why_and_what_each_choice_does() {
         assert_eq!(
-            Trigger::TokenBudget.offer(),
+            Trigger::TokenBudget(CONTEXT_SUMMARY_TOKENS).offer(),
             "This chat reached 150k tokens, so each reply now sends all of it again.\n\n\
+             Summarize: one more request over the whole chat writes notes, and a new chat \
+             continues from them.\n\
+             New chat: start fresh, at no cost.\n\
+             Keep going: stay in this chat. I won't ask again in this chat."
+        );
+        assert_eq!(
+            Trigger::TokenBudget(24_000).offer(),
+            "This chat reached 24k tokens, so each reply now sends all of it again.\n\n\
              Summarize: one more request over the whole chat writes notes, and a new chat \
              continues from them.\n\
              New chat: start fresh, at no cost.\n\
@@ -285,7 +298,7 @@ mod tests {
              to get back under 4 MiB. I won't ask again in this chat."
         );
         assert_eq!(
-            Trigger::TokenBudget.offer_fallback(),
+            Trigger::TokenBudget(CONTEXT_SUMMARY_TOKENS).offer_fallback(),
             "This chat reached 150k tokens, so each reply now sends all of it again.\n\n\
              /summary: one more request over the whole chat writes notes, and a new chat \
              continues from them.\n\
@@ -305,7 +318,7 @@ mod tests {
              chat."
         );
         assert_eq!(
-            Trigger::Both.offer(),
+            Trigger::Both(CONTEXT_SUMMARY_TOKENS).offer(),
             "This chat reached 150k tokens (each reply now sends all of it again) and its \
              history reached 4 MiB, mostly files and pictures.\n\n\
              Summarize: one more request over the whole chat writes notes, and a new chat \
@@ -316,8 +329,8 @@ mod tests {
              to get back under 4 MiB. I won't ask again in this chat."
         );
         assert_eq!(
-            Trigger::Both.offer_fallback(),
-            "This chat reached 150k tokens (each reply now sends all of it again) and its \
+            Trigger::Both(200_000).offer_fallback(),
+            "This chat reached 200k tokens (each reply now sends all of it again) and its \
              history reached 4 MiB, mostly files and pictures.\n\n\
              /summary: one more request over the whole chat writes notes, and a new chat \
              continues from them. Files and pictures carry over only as what the notes say \

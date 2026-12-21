@@ -259,26 +259,31 @@ impl RoomState {
     }
 
     /// Whether tellm should now offer to summarize the conversation into a
-    /// new one, and why: its context reached the token budget, or its
-    /// history passed the byte cap. Only a chat-mode conversation gets the
-    /// offer, and only once.
-    pub fn summary_offer_due(&self, auth: ModelAuth) -> Option<summary::Trigger> {
+    /// new one, and why: its context reached the model's `summary_tokens`
+    /// threshold, or its history passed the byte cap. Only a chat-mode
+    /// conversation gets the offer, and only once.
+    pub fn summary_offer_due(
+        &self,
+        auth: ModelAuth,
+        summary_tokens: u64,
+    ) -> Option<summary::Trigger> {
         if self.settings.mode != ChatMode::Chat
             || self.history.is_empty()
             || self.summary_offer != SummaryOffer::NotMade
         {
             return None;
         }
-        // The token budget protects against rising API bills. Plan usage
-        // is illustrative, but the memory cap applies to every route.
+        // The token budget protects against rising API bills or a smaller
+        // loaded context window. Plan usage is illustrative, but the memory
+        // cap applies to every route.
         let over_tokens = auth != ModelAuth::ChatGpt
             && self
                 .context_tokens
-                .is_some_and(|tokens| tokens >= summary::CONTEXT_SUMMARY_TOKENS);
+                .is_some_and(|tokens| tokens >= summary_tokens);
         let over_bytes = self.history_bytes() > MAX_HISTORY_BYTES;
         match (over_tokens, over_bytes) {
-            (true, true) => Some(summary::Trigger::Both),
-            (true, false) => Some(summary::Trigger::TokenBudget),
+            (true, true) => Some(summary::Trigger::Both(summary_tokens)),
+            (true, false) => Some(summary::Trigger::TokenBudget(summary_tokens)),
             (false, true) => Some(summary::Trigger::HistoryBytes),
             (false, false) => None,
         }
@@ -1005,7 +1010,7 @@ mod tests {
         };
         room.record_context(WireFormat::Anthropic, Some(&searched));
         assert_eq!(
-            room.summary_offer_due(ModelAuth::ApiKey),
+            room.summary_offer_due(ModelAuth::ApiKey, summary::CONTEXT_SUMMARY_TOKENS),
             None,
             "an inflated search reply doesn't trigger it"
         );
@@ -1017,49 +1022,72 @@ mod tests {
         room.record_context(WireFormat::Anthropic, Some(&at_budget));
         room.record_context(WireFormat::Anthropic, Some(&searched));
         assert_eq!(
-            room.summary_offer_due(ModelAuth::ApiKey),
-            Some(summary::Trigger::TokenBudget)
+            room.summary_offer_due(ModelAuth::ApiKey, summary::CONTEXT_SUMMARY_TOKENS),
+            Some(summary::Trigger::TokenBudget(
+                summary::CONTEXT_SUMMARY_TOKENS
+            ))
+        );
+        assert_eq!(
+            room.summary_offer_due(ModelAuth::ApiKey, 200_000),
+            None,
+            "a lower bound below a higher per-model threshold does not trigger it"
+        );
+        assert_eq!(
+            room.summary_offer_due(ModelAuth::ApiKey, 24_000),
+            Some(summary::Trigger::TokenBudget(24_000)),
+            "a lower bound at or above a lower per-model threshold triggers it"
         );
     }
 
     #[test]
     fn a_chat_gets_the_offer_once_at_the_token_budget_or_the_byte_cap() {
+        let default = summary::CONTEXT_SUMMARY_TOKENS;
         let mut room = RoomState::new(RoomSettings::default());
-        room.context_tokens = Some(summary::CONTEXT_SUMMARY_TOKENS);
+        room.context_tokens = Some(default);
         assert_eq!(
-            room.summary_offer_due(ModelAuth::ApiKey),
+            room.summary_offer_due(ModelAuth::ApiKey, default),
             None,
             "nothing to summarize yet"
         );
 
         room.append_turn(WireFormat::Responses, vec![serde_json::json!({"turn": 1})]);
-        room.context_tokens = Some(summary::CONTEXT_SUMMARY_TOKENS - 1);
-        assert_eq!(room.summary_offer_due(ModelAuth::ApiKey), None);
+        room.context_tokens = Some(default - 1);
+        assert_eq!(room.summary_offer_due(ModelAuth::ApiKey, default), None);
         room.context_tokens = None;
-        assert_eq!(room.summary_offer_due(ModelAuth::ApiKey), None);
-        room.context_tokens = Some(summary::CONTEXT_SUMMARY_TOKENS);
+        assert_eq!(room.summary_offer_due(ModelAuth::ApiKey, default), None);
+        room.context_tokens = Some(24_000);
         assert_eq!(
-            room.summary_offer_due(ModelAuth::ApiKey),
-            Some(summary::Trigger::TokenBudget)
+            room.summary_offer_due(ModelAuth::ApiKey, 24_000),
+            Some(summary::Trigger::TokenBudget(24_000))
+        );
+        assert_eq!(
+            room.summary_offer_due(ModelAuth::ChatGpt, 24_000),
+            None,
+            "ChatGPT plan stays exempt even with a low token threshold"
+        );
+        room.context_tokens = Some(default);
+        assert_eq!(
+            room.summary_offer_due(ModelAuth::ApiKey, default),
+            Some(summary::Trigger::TokenBudget(default))
         );
 
-        assert_eq!(room.summary_offer_due(ModelAuth::ChatGpt), None);
+        assert_eq!(room.summary_offer_due(ModelAuth::ChatGpt, default), None);
         room.append_turn(
             WireFormat::Responses,
             vec![serde_json::json!({ "content": "x".repeat(MAX_HISTORY_BYTES) })],
         );
         assert_eq!(
-            room.summary_offer_due(ModelAuth::ChatGpt),
+            room.summary_offer_due(ModelAuth::ChatGpt, default),
             Some(summary::Trigger::HistoryBytes)
         );
         assert_eq!(
-            room.summary_offer_due(ModelAuth::ApiKey),
-            Some(summary::Trigger::Both),
+            room.summary_offer_due(ModelAuth::ApiKey, default),
+            Some(summary::Trigger::Both(default)),
             "crossing both limits includes the 4 MiB warning"
         );
         room.context_tokens = None;
         assert_eq!(
-            room.summary_offer_due(ModelAuth::ApiKey),
+            room.summary_offer_due(ModelAuth::ApiKey, default),
             Some(summary::Trigger::HistoryBytes)
         );
 
@@ -1067,9 +1095,13 @@ mod tests {
             chat_id: 42,
             message_id: 30,
         };
-        assert_eq!(room.summary_offer_due(ModelAuth::ApiKey), None, "only once");
+        assert_eq!(
+            room.summary_offer_due(ModelAuth::ApiKey, default),
+            None,
+            "only once"
+        );
         room.summary_offer = SummaryOffer::Closed;
-        assert_eq!(room.summary_offer_due(ModelAuth::ApiKey), None);
+        assert_eq!(room.summary_offer_due(ModelAuth::ApiKey, default), None);
         room.reset_history();
         assert_eq!(room.summary_offer, SummaryOffer::NotMade);
         room.append_turn(
@@ -1077,14 +1109,14 @@ mod tests {
             vec![serde_json::json!({ "content": "x".repeat(MAX_HISTORY_BYTES) })],
         );
         assert_eq!(
-            room.summary_offer_due(ModelAuth::ApiKey),
+            room.summary_offer_due(ModelAuth::ApiKey, default),
             Some(summary::Trigger::HistoryBytes),
             "a new conversation gets its own offer"
         );
 
         room.settings.mode = ChatMode::Message;
         assert_eq!(
-            room.summary_offer_due(ModelAuth::ApiKey),
+            room.summary_offer_due(ModelAuth::ApiKey, default),
             None,
             "message mode is never summarized"
         );

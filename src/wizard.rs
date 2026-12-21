@@ -25,6 +25,9 @@ pub(crate) struct ProviderPreset {
     /// Written to the model's `max_output_tokens` config. `None` leaves the
     /// wire format's default; only Anthropic models take a value.
     pub(crate) max_output_tokens: Option<u32>,
+    /// Written to the model's `summary_tokens` config when vendor guidance
+    /// supports a threshold other than tellm's 150,000-token default.
+    pub(crate) summary_tokens: Option<u64>,
     /// Written to the model's `price` config, for the per-reply cost line.
     /// `None` when the provider reports its own cost or when tellm could not
     /// check the list price against the provider's pricing page.
@@ -54,6 +57,7 @@ pub(crate) fn model_config_from_preset(preset: &ProviderPreset) -> ModelConfig {
         max_effort: preset.max_effort.map(str::to_string),
         off_effort: preset.off_effort.map(str::to_string),
         max_output_tokens: preset.max_output_tokens,
+        summary_tokens: preset.summary_tokens,
         price: preset.price,
         researcher: None,
     }
@@ -131,6 +135,21 @@ pub(crate) fn model_config_from_preset(preset: &ProviderPreset) -> ModelConfig {
 //   on Gemini 4 models cost 1.25 times the input rate from 2027-01-12.
 //   The Interactions usage reports no cache-write count, so the preset
 //   still writes no cache-write price.
+// Summary warning thresholds (`summary_tokens`, checked 2026-12-21 against
+// live provider docs): tellm defaults to 150,000 when unset.
+// - platform.claude.com compaction docs: server-side compaction defaults to
+//   150,000 input tokens on Claude Fable 5.2 (1M flat-priced window), so the
+//   preset leaves `summary_tokens` unset to inherit 150,000.
+// - developers.openai.com compaction and GPT-6.3 Astra docs: compaction
+//   examples use `compact_threshold: 200000`, which leaves 72K headroom
+//   before GPT-6.3 Astra's 272K long-context price cliff (1.05M window), so
+//   the OpenAI preset writes `summary_tokens = 200000`.
+// - docs.grok.com Grok 4.7 docs: pricing steps up at 200K prompt tokens
+//   (500K window), so leaving `summary_tokens` unset keeps 50K headroom at
+//   the 150,000 default.
+// - dev.meta.ai (Muse Wonder 1.0, 1M flat) and aistudio.google.com (Gemini 4
+//   Carbon, 1M flat) document no compaction threshold or long-context price
+//   cliff, so both keep the 150,000 default.
 const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         key: "anthropic",
@@ -142,6 +161,7 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
         max_effort: None,
         off_effort: Some("low"),
         max_output_tokens: Some(64_000),
+        summary_tokens: None,
         price: Some(ModelPrice {
             input: 8.0,
             cached_input: Some(0.20),
@@ -161,6 +181,7 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
         max_effort: Some("max"),
         off_effort: Some("low"),
         max_output_tokens: None,
+        summary_tokens: Some(200_000),
         price: Some(ModelPrice {
             input: 8.0,
             cached_input: Some(0.40),
@@ -180,6 +201,7 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
         max_effort: None,
         off_effort: Some("low"),
         max_output_tokens: None,
+        summary_tokens: None,
         price: None,
     },
     ProviderPreset {
@@ -192,6 +214,7 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
         max_effort: Some("max"),
         off_effort: Some("minimal"),
         max_output_tokens: None,
+        summary_tokens: None,
         price: Some(ModelPrice {
             input: 4.0,
             cached_input: Some(0.20),
@@ -211,6 +234,7 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
         max_effort: None,
         off_effort: Some("low"),
         max_output_tokens: None,
+        summary_tokens: None,
         price: Some(ModelPrice {
             input: 4.0,
             cached_input: Some(0.20),
@@ -609,6 +633,25 @@ mod tests {
             "first-run input ended before setup was complete"
         );
         assert_eq!(output, b"Telegram bot token: ");
+    }
+
+    #[test]
+    fn presets_write_vendor_evidenced_summary_tokens_only() {
+        let openai = model_config_from_preset(preset_by_key("openai").unwrap());
+        let openai_toml = toml::to_string_pretty(&openai).unwrap();
+        assert!(
+            openai_toml.contains("summary_tokens = 200000"),
+            "openai preset should write OpenAI's documented 200k compact_threshold:\n{openai_toml}"
+        );
+
+        for key in ["anthropic", "xai", "meta", "gemini"] {
+            let model = model_config_from_preset(preset_by_key(key).unwrap());
+            let text = toml::to_string_pretty(&model).unwrap();
+            assert!(
+                !text.contains("summary_tokens"),
+                "{key} preset should inherit the 150k default:\n{text}"
+            );
+        }
     }
 
     #[test]

@@ -3114,6 +3114,7 @@ async fn run_model_turn(
                         handles,
                         cancelled,
                         prepared.model_config.auth,
+                        prepared.model_config.summary_token_threshold(),
                     )
                     .await
                     {
@@ -3211,6 +3212,7 @@ async fn offer_summary_when_due(
     handles: &RuntimeHandles,
     cancelled: &AtomicBool,
     auth: tellm_config::ModelAuth,
+    summary_tokens: u64,
 ) -> Result<(), String> {
     if !worker_can_reply(chat_id, handles, cancelled).await {
         return Ok(());
@@ -3218,7 +3220,7 @@ async fn offer_summary_when_due(
     let due = {
         let rooms = handles.rooms.lock().await;
         rooms.get(chat_id).and_then(|room| {
-            room.summary_offer_due(auth)
+            room.summary_offer_due(auth, summary_tokens)
                 .map(|trigger| (trigger, room.generation()))
         })
     };
@@ -8311,7 +8313,10 @@ mod tests {
         let sent = sent_texts(&telegram);
         assert_eq!(sent.len(), 2, "{sent:?}");
         let fallback = &sent[1];
-        assert_eq!(fallback, &summary::Trigger::TokenBudget.offer_fallback());
+        assert_eq!(
+            fallback,
+            &summary::Trigger::TokenBudget(summary::CONTEXT_SUMMARY_TOKENS).offer_fallback()
+        );
         assert!(
             !fallback.contains("/summary later"),
             "fallback must not expose a /summary later command link: {fallback}"
@@ -8704,7 +8709,10 @@ mod tests {
         assert_eq!(provider.requests().len(), 1, "no summary without a press");
         let offers = request_bodies(&telegram, "sendMessage");
         assert_eq!(offers.len(), 1);
-        assert_eq!(offers[0]["text"], summary::Trigger::TokenBudget.offer());
+        assert_eq!(
+            offers[0]["text"],
+            summary::Trigger::TokenBudget(summary::CONTEXT_SUMMARY_TOKENS).offer()
+        );
         assert_eq!(
             buttons_of(&offers[0]),
             [
@@ -10590,6 +10598,103 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn per_model_summary_tokens_drives_offer_footer_and_cost_command() {
+        // Low-threshold model (e.g. local Ollama loaded at 32k -> 24k warning).
+        let telegram = telegram_mock();
+        let provider = MockHttpServer::start(vec![completion("Local reply.", 23_000, 1_000)]);
+        let handles = mock_handles(&telegram, &provider);
+        {
+            let mut config = handles.config.lock().await;
+            let low_model: ModelConfig = toml::from_str(&format!(
+                "wire_format = \"compat\"\nmodel_name = \"local-32k\"\nbase_url = \"{}/v1\"\nsummary_tokens = 24000\n",
+                provider.base_url()
+            ))
+            .unwrap();
+            config.models.insert("local".to_string(), low_model);
+        }
+        let cancelled = AtomicBool::new(false);
+
+        handle_model_message(42, text_message("Hello local."), &handles, &cancelled)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            provider.requests().len(),
+            1,
+            "reaching the custom threshold must stay opt-in (no automatic summary request)"
+        );
+        let sent = sent_texts(&telegram);
+        let reply_text = &sent[0];
+        assert!(
+            reply_text.contains("24k of 24k tokens"),
+            "footer must use the model's 24k threshold: {reply_text}"
+        );
+        let offers = request_bodies(&telegram, "sendMessage");
+        assert_eq!(offers.len(), 1, "offer should fire at 24k tokens");
+        let offer_text = offers[0]["text"].as_str().unwrap();
+        assert!(
+            offer_text.contains("This chat reached 24k tokens"),
+            "offer copy must name the 24k threshold: {offer_text}"
+        );
+
+        handle_allowed_message(42, text_message("/cost"), &handles, &cancelled)
+            .await
+            .unwrap();
+        let cost_messages = request_bodies(&telegram, "sendMessage");
+        let cost_text = cost_messages.last().unwrap()["text"].as_str().unwrap();
+        assert!(
+            cost_text.contains(
+                "Chat size: 24k of 24k tokens; at 24k tellm offers to summarize it into a new chat."
+            ),
+            "/cost must use the same 24k threshold: {cost_text}"
+        );
+
+        // Higher-threshold model (e.g. OpenAI 200k): 150k does not trigger; 200k does.
+        let telegram_high = telegram_mock();
+        let provider_high = MockHttpServer::start(vec![
+            completion("First reply.", 149_000, 1_000),
+            completion("Second reply.", 199_000, 1_000),
+        ]);
+        let handles_high = mock_handles(&telegram_high, &provider_high);
+        {
+            let mut config = handles_high.config.lock().await;
+            let high_model: ModelConfig = toml::from_str(&format!(
+                "wire_format = \"compat\"\nmodel_name = \"high-200k\"\nbase_url = \"{}/v1\"\nsummary_tokens = 200000\n",
+                provider_high.base_url()
+            ))
+            .unwrap();
+            config.models.insert("local".to_string(), high_model);
+        }
+
+        handle_model_message(42, text_message("First"), &handles_high, &cancelled)
+            .await
+            .unwrap();
+        assert!(
+            request_bodies(&telegram_high, "sendMessage").is_empty(),
+            "150k tokens must not trigger a 200k-threshold model"
+        );
+        let first_footer = sent_texts(&telegram_high)[0].clone();
+        assert!(
+            first_footer.contains("150k of 200k tokens"),
+            "footer must show 200k denominator: {first_footer}"
+        );
+
+        handle_model_message(42, text_message("Second"), &handles_high, &cancelled)
+            .await
+            .unwrap();
+        let high_offers = request_bodies(&telegram_high, "sendMessage");
+        assert_eq!(high_offers.len(), 1, "offer must fire at 200k tokens");
+        assert!(
+            high_offers[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("This chat reached 200k tokens"),
+            "offer copy must name 200k: {}",
+            high_offers[0]["text"]
+        );
+    }
+
     fn test_model(wire_format: WireFormat) -> ModelConfig {
         ModelConfig {
             wire_format,
@@ -10602,6 +10707,7 @@ mod tests {
             max_effort: None,
             off_effort: None,
             max_output_tokens: None,
+            summary_tokens: None,
             price: None,
             researcher: None,
         }

@@ -225,7 +225,7 @@ impl ChatCost {
             let estimate = self.plan.record(model.price.as_ref(), reply.usage);
             shown.then(|| plan::footer(self, reply.usage, estimate))
         } else {
-            shown.then(|| cost_line(reply, self, context))
+            shown.then(|| cost_line(reply, self, context, model.summary_token_threshold()))
         }
     }
 
@@ -304,7 +304,12 @@ const UNKNOWN_COST_LINE: &str = "Cost unknown: the provider reported no usage";
 
 /// The line appended under a reply. `chat` already includes `reply`, and
 /// `context` is the chat's size as of this reply, when known.
-pub(crate) fn cost_line(reply: &ReplyCost, chat: &ChatCost, context: Option<ChatSize>) -> String {
+pub(crate) fn cost_line(
+    reply: &ReplyCost,
+    chat: &ChatCost,
+    context: Option<ChatSize>,
+    summary_tokens: u64,
+) -> String {
     let Some(usage) = reply.usage else {
         return UNKNOWN_COST_LINE.to_string();
     };
@@ -339,7 +344,7 @@ pub(crate) fn cost_line(reply: &ReplyCost, chat: &ChatCost, context: Option<Chat
         }
     };
     if let Some(size) = context {
-        line.push_str(&format!(" · {}", chat_size(size)));
+        line.push_str(&format!(" · {}", chat_size(size, summary_tokens)));
     }
     line
 }
@@ -417,12 +422,12 @@ impl ChatSize {
     }
 }
 
-fn chat_size(size: ChatSize) -> String {
+fn chat_size(size: ChatSize, summary_tokens: u64) -> String {
     format!(
         "{}{} of {} tokens",
         if size.at_least { "≥ " } else { "" },
         format_tokens(size.tokens),
-        format_tokens(CONTEXT_SUMMARY_TOKENS)
+        format_tokens(summary_tokens)
     )
 }
 
@@ -432,6 +437,7 @@ pub(crate) struct PricedModel<'a> {
     key: &'a str,
     has_price: bool,
     plan: bool,
+    summary_tokens: u64,
 }
 
 impl<'a> PricedModel<'a> {
@@ -440,6 +446,8 @@ impl<'a> PricedModel<'a> {
             key,
             has_price: model.is_some_and(|model| model.price.is_some()),
             plan: model.is_some_and(|model| model.auth == ModelAuth::ChatGpt),
+            summary_tokens: model
+                .map_or(CONTEXT_SUMMARY_TOKENS, ModelConfig::summary_token_threshold),
         }
     }
 }
@@ -517,8 +525,8 @@ pub(crate) fn summary(
             };
             lines.push(format!(
                 "Chat size: {}{measured}; at {} tellm offers to summarize it into a new chat.",
-                chat_size(size),
-                format_tokens(CONTEXT_SUMMARY_TOKENS)
+                chat_size(size, model.summary_tokens),
+                format_tokens(model.summary_tokens)
             ));
         }
 
@@ -657,6 +665,7 @@ mod tests {
             key: "gpt",
             plan: false,
             has_price,
+            summary_tokens: CONTEXT_SUMMARY_TOKENS,
         }
     }
 
@@ -692,35 +701,64 @@ mod tests {
         chat.record(&first);
         // 0.08 + 0.02 + 0.04 + 0.02
         assert_eq!(
-            cost_line(&first, &chat, None),
+            cost_line(&first, &chat, None, CONTEXT_SUMMARY_TOKENS),
             "Cost ≈ $0.160 (2 searches) · this chat ≈ $0.160"
         );
         assert_eq!(
-            cost_line(&first, &chat, Some(ChatSize::exact(61_000))),
+            cost_line(
+                &first,
+                &chat,
+                Some(ChatSize::exact(61_000)),
+                CONTEXT_SUMMARY_TOKENS
+            ),
             "Cost ≈ $0.160 (2 searches) · this chat ≈ $0.160 · 61k of 150k tokens"
+        );
+        assert_eq!(
+            cost_line(&first, &chat, Some(ChatSize::exact(18_000)), 24_000),
+            "Cost ≈ $0.160 (2 searches) · this chat ≈ $0.160 · 18k of 24k tokens"
         );
         let lower_bound = ChatSize {
             tokens: 6_000,
             at_least: true,
         };
         assert_eq!(
-            cost_line(&first, &chat, Some(lower_bound)),
+            cost_line(&first, &chat, Some(lower_bound), CONTEXT_SUMMARY_TOKENS),
             "Cost ≈ $0.160 (2 searches) · this chat ≈ $0.160 · ≥ 6k of 150k tokens"
+        );
+        assert_eq!(
+            cost_line(&first, &chat, Some(lower_bound), 200_000),
+            "Cost ≈ $0.160 (2 searches) · this chat ≈ $0.160 · ≥ 6k of 200k tokens"
         );
         assert!(
             summary(&chat, true, gpt(false), None, Some(lower_bound)).contains(
                 "Chat size: ≥ 6k of 150k tokens, as measured before the model's own web search; at 150k tellm offers to summarize it into a new chat."
             )
         );
+        let custom_model = PricedModel {
+            key: "ollama",
+            plan: false,
+            has_price: false,
+            summary_tokens: 24_000,
+        };
+        assert!(
+            summary(&chat, true, custom_model, None, Some(lower_bound)).contains(
+                "Chat size: ≥ 6k of 24k tokens, as measured before the model's own web search; at 24k tellm offers to summarize it into a new chat."
+            )
+        );
 
         let unpriced = ReplyCost::new(Some(usage(12_300, 0, 1_240, 0)), None);
         chat.record(&unpriced);
         assert_eq!(
-            cost_line(&unpriced, &chat, None),
+            cost_line(&unpriced, &chat, None, CONTEXT_SUMMARY_TOKENS),
             "Tokens 12.3k in · 1.2k out · no price set"
         );
         assert_eq!(
-            cost_line(&unpriced, &chat, Some(ChatSize::exact(13_540))),
+            cost_line(
+                &unpriced,
+                &chat,
+                Some(ChatSize::exact(13_540)),
+                CONTEXT_SUMMARY_TOKENS
+            ),
             "Tokens 12.3k in · 1.2k out · no price set · 13.5k of 150k tokens"
         );
 
@@ -729,13 +767,18 @@ mod tests {
         let reported = ReplyCost::new(Some(billed), None);
         chat.record(&reported);
         assert_eq!(
-            cost_line(&reported, &chat, Some(ChatSize::exact(151_200))),
+            cost_line(
+                &reported,
+                &chat,
+                Some(ChatSize::exact(151_200)),
+                CONTEXT_SUMMARY_TOKENS
+            ),
             "Cost $0.0042 (1 search) · this chat ≥ $0.164 · 151.2k of 150k tokens"
         );
 
         let silent = ReplyCost::new(None, Some(&price()));
         assert_eq!(
-            cost_line(&silent, &chat, None),
+            cost_line(&silent, &chat, None, CONTEXT_SUMMARY_TOKENS),
             "Cost unknown: the provider reported no usage"
         );
     }
@@ -748,11 +791,28 @@ mod tests {
         let unpriced = ReplyCost::new(Some(usage(154, 0, 755, 0)), None);
         chat.record(&unpriced);
         let lines = [
-            cost_line(&priced, &chat, None),
-            cost_line(&priced, &chat, Some(ChatSize::exact(61_000))),
-            cost_line(&unpriced, &chat, None),
-            cost_line(&unpriced, &chat, Some(ChatSize::exact(909))),
-            cost_line(&ReplyCost::new(None, None), &chat, None),
+            cost_line(&priced, &chat, None, CONTEXT_SUMMARY_TOKENS),
+            cost_line(
+                &priced,
+                &chat,
+                Some(ChatSize::exact(61_000)),
+                CONTEXT_SUMMARY_TOKENS,
+            ),
+            cost_line(&priced, &chat, Some(ChatSize::exact(18_000)), 24_000),
+            cost_line(&unpriced, &chat, None, CONTEXT_SUMMARY_TOKENS),
+            cost_line(
+                &unpriced,
+                &chat,
+                Some(ChatSize::exact(909)),
+                CONTEXT_SUMMARY_TOKENS,
+            ),
+            cost_line(&unpriced, &chat, Some(ChatSize::exact(909)), 24_000),
+            cost_line(
+                &ReplyCost::new(None, None),
+                &chat,
+                None,
+                CONTEXT_SUMMARY_TOKENS,
+            ),
         ];
         for line in &lines {
             assert_eq!(
@@ -826,7 +886,7 @@ mod tests {
         chat.record(&reply);
         chat.record(&reply);
         assert_eq!(
-            cost_line(&reply, &chat, None),
+            cost_line(&reply, &chat, None, CONTEXT_SUMMARY_TOKENS),
             "Cost $1.50 · this chat $3.00"
         );
         assert!(!chat.estimated);
@@ -936,7 +996,12 @@ mod tests {
         chat.record(&reply);
         // Research: 0.003 + 0.003.
         assert_eq!(
-            cost_line(&reply, &chat, Some(ChatSize::exact(21_500))),
+            cost_line(
+                &reply,
+                &chat,
+                Some(ChatSize::exact(21_500)),
+                CONTEXT_SUMMARY_TOKENS
+            ),
             "Cost ≈ $0.040 (3 searches, research ≈ $0.0040) · this chat ≈ $0.040 · 21.5k of 150k tokens"
         );
         assert_eq!(chat.costed_replies, 1);
@@ -954,6 +1019,7 @@ mod tests {
                 key: "sol",
                 plan: false,
                 has_price: true,
+                summary_tokens: CONTEXT_SUMMARY_TOKENS,
             }),
             None,
         );
@@ -975,7 +1041,7 @@ mod tests {
             ReplyCost::new(Some(usage(1_000, 0, 100, 0)), Some(&price())).with_research(unpriced);
         chat.record(&reply);
         assert_eq!(
-            cost_line(&reply, &chat, None),
+            cost_line(&reply, &chat, None, CONTEXT_SUMMARY_TOKENS),
             "Cost ≥ $0.012 (2 searches, research cost unknown) · this chat ≥ $0.012"
         );
         let text = summary(
@@ -986,6 +1052,7 @@ mod tests {
                 key: "sol",
                 plan: false,
                 has_price: false,
+                summary_tokens: CONTEXT_SUMMARY_TOKENS,
             }),
             None,
         );
@@ -1000,14 +1067,14 @@ mod tests {
         let mut chat = ChatCost::default();
         chat.record(&reply);
         assert_eq!(
-            cost_line(&reply, &chat, None),
+            cost_line(&reply, &chat, None, CONTEXT_SUMMARY_TOKENS),
             "Cost ≈ $0.012 (research failed) · this chat ≈ $0.012"
         );
 
         let partly = ResearchCost::new(3, 1, Some(usage(1_000, 0, 0, 1)), Some(&sol_price()));
         let reply = ReplyCost::new(Some(usage(1_000, 0, 100, 0)), None).with_research(partly);
         assert_eq!(
-            cost_line(&reply, &chat, None),
+            cost_line(&reply, &chat, None, CONTEXT_SUMMARY_TOKENS),
             "Tokens 1k in · 100 out · no price set · 1 search, research ≈ $0.0020, 1 of 3 research calls failed"
         );
     }
@@ -1105,7 +1172,7 @@ mod tests {
         let mut chat = ChatCost::default();
         chat.record(&reply);
         assert_eq!(
-            cost_line(&reply, &chat, None),
+            cost_line(&reply, &chat, None, CONTEXT_SUMMARY_TOKENS),
             "Cost ≈ $0.012 (2 searches, research on ChatGPT plan) · this chat ≈ $0.012"
         );
     }

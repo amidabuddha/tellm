@@ -588,12 +588,13 @@ calls a billing API and never fetches prices.
   never sees its bill. An estimate is marked `≈`; a chat total that includes
   replies with no known cost is marked `≥`.
 - Outside the ChatGPT plan, the line ends with the conversation's size
-  against its token budget, for example `· 48k of 150k tokens` (§ Summaries).
+  against the model's token budget (`summary_tokens`, defaulting to 150k;
+  § Summaries), for example `· 48k of 150k tokens`.
   It is left out when the size is unknown: the provider reported no usage,
   or the room is in message mode. After a reply that couldn't measure it
   (a native web search on Responses or Anthropic, § Summaries) it reads
-  `· ≥ 6k of 150k tokens`: the last measured size. `/cost` shows the size
-  too.
+  `· ≥ 6k of 150k tokens` (using that same model threshold): the last
+  measured size. `/cost` shows the size and threshold too.
 - `/cost` also shows the conversation's cache hit rate: cache reads as a
   share of all input tokens (ordinary, cache reads and cache writes), summed
   over its replies. It appears once a reply has reported nonzero input.
@@ -724,14 +725,20 @@ calls a billing API and never fetches prices.
   shown as `≥`, until a later reply measures it again; a lower bound at the
   budget still brings the offer. Gemini's grounding bills none of the
   retrieved results, so its replies measure as usual, and a research turn's
-  model never searches itself. When the size reaches
-  `CONTEXT_SUMMARY_TOKENS` (150,000) outside the ChatGPT plan, or the
+  model never searches itself. When the size reaches the model's
+  `summary_tokens` threshold (defaulting to `CONTEXT_SUMMARY_TOKENS`,
+  150,000, when unset) outside the ChatGPT plan, or the
   history passes the 4 MiB cap on any route, tellm offers a summary right
   after delivering that reply, once per conversation: a message that says
   which limit the chat reached and what each choice does and costs, with
   three buttons. "Summarize" runs `/summary`, "New chat" runs `/new`, and
   "Keep going" runs `/summary later`, which keeps the conversation and
   closes the offer. Nothing goes to the model until "Summarize" is pressed.
+  The same model threshold drives the offer copy, the reply cost footer, and
+  `/cost`. Because the check runs after a reply completes, a warning
+  threshold cannot guarantee that a large next request will fit inside the
+  model's context window; provider-specific overflow mapping stays separate
+  and evidence-based.
   If Telegram refuses the inline keyboard, tellm sends a dedicated text
   fallback that labels `/summary` (the extra request) and `/new` (free)
   and tells the user to keep going by simply sending their next message;
@@ -767,13 +774,20 @@ calls a billing API and never fetches prices.
   specifies no recommended threshold. A plan chat can still use `/summary`,
   and the history byte cap and its offer apply. Its provider's context and
   usage limits still apply.
-- Other routes share one token budget. Anthropic's server-side compaction
-  starts at 150,000 input tokens by default, and OpenAI's compaction
-  examples use `compact_threshold: 200000`. The lowest long-context price
-  step among the presets is Grok 4.7's: a prompt of 200K tokens or more
-  bills the whole request at the higher rate. GPT-6.3 Astra's step is above
-  272K input tokens, and Claude Fable 5.2 has none. Gemini 4 Carbon and Muse
-  Wonder have windows of about 1M tokens, Grok 4.7 500K.
+- Other routes use each model's optional positive `summary_tokens` setting
+  in `config.toml`, retaining 150,000 when unset (checked 2026-12-21).
+  Anthropic's server-side compaction starts at 150,000 input tokens by
+  default, so the Claude preset inherits 150,000. OpenAI's compaction
+  examples use `compact_threshold: 200000`, below GPT-6.3 Astra's 272K
+  long-context price step, so the OpenAI preset sets `summary_tokens =
+  200000`. Grok 4.7's long-context price step starts at 200K prompt tokens
+  (500K window), so inheriting 150,000 leaves headroom before the rate
+  doubles. Gemini 4 Carbon and Neon (1M window) and Muse Wonder 1.0 (1M
+  window) have flat pricing and no documented compaction threshold, so they
+  inherit 150,000. For local Ollama models, `ollama show` reports the
+  model's maximum context length rather than what Ollama loads into memory;
+  check the actual loaded context window (`ollama ps` / `GET /api/ps`)
+  before choosing a `summary_tokens` value.
 - When the provider says a summary request is over the model's context
   window (see Notes in § Unified parameter set), the request is sent again
   with the older half of the turns left out, until it fits or a single turn
@@ -1609,7 +1623,8 @@ only, so a restart drops a pause and what it held.
   nonempty and secret names cannot use tellm's internal marker prefix;
   `max_effort` and `off_effort`, when present, are each one whitespace-free
   token; `max_output_tokens`, when present, is positive and belongs to an
-  Anthropic model; `price` rates and multipliers must be finite and
+  Anthropic model; `summary_tokens`, when present, is positive and is not
+  set on a ChatGPT plan (`auth = "chatgpt"`) model; `price` rates and multipliers must be finite and
   non-negative, the long-context input threshold must be positive,
   and unknown `price` fields are a parse
   error rather than silently ignored;
