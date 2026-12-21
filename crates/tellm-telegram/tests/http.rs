@@ -562,6 +562,43 @@ async fn send_buttons_returns_the_sent_message_id_and_none_on_text_fallback() {
 }
 
 #[tokio::test]
+async fn send_buttons_with_fallback_uses_custom_text_without_listing_button_data() {
+    let mock = MockTelegram::start(vec![
+        MockResponse::json_error(400, "keyboard rejected"),
+        MockResponse::json_ok(json!({ "message_id": 32 })),
+    ]);
+    let rows = vec![vec![
+        Button {
+            label: "Summarize".to_string(),
+            data: "/summary".to_string(),
+        },
+        Button {
+            label: "Keep going".to_string(),
+            data: "/summary later".to_string(),
+        },
+    ]];
+
+    let result = client(&mock)
+        .send_buttons_with_fallback(
+            42,
+            "Offer text",
+            &rows,
+            "Custom fallback without slash-later.",
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(result, None);
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].path, format!("/bot{TOKEN}/sendRichMessage"));
+    assert_eq!(
+        requests[1].json_body()["rich_message"]["markdown"],
+        json!("Custom fallback without slash-later.")
+    );
+}
+
+#[tokio::test]
 async fn stalled_api_request_times_out_instead_of_hanging() {
     let mock = MockTelegram::start_stalled();
 

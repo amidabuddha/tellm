@@ -641,6 +641,21 @@ impl Telegram {
         text: &str,
         rows: &[Vec<Button>],
     ) -> Result<Option<i64>, TelegramError> {
+        let fallback = buttons_fallback_text(text, rows);
+        self.send_buttons_with_fallback(target, text, rows, &fallback)
+            .await
+    }
+
+    /// Like [`Self::send_buttons`], but sends `fallback_text` instead of a
+    /// generated list of button commands if Telegram refuses the inline
+    /// keyboard.
+    pub async fn send_buttons_with_fallback(
+        &self,
+        target: impl Into<Target>,
+        text: &str,
+        rows: &[Vec<Button>],
+        fallback_text: &str,
+    ) -> Result<Option<i64>, TelegramError> {
         let target = target.into();
         // Checked 2026-11-28 against core.telegram.org/bots/api#sendmessage,
         // #inlinekeyboardmarkup and #inlinekeyboardbutton; rechecked
@@ -665,8 +680,7 @@ impl Telegram {
                     target: "tellm::telegram",
                     "buttons failed; sending text fallback error=\"{error}\""
                 );
-                self.send_message(target, &buttons_fallback_text(text, rows))
-                    .await?;
+                self.send_message(target, fallback_text).await?;
                 Ok(None)
             }
         }

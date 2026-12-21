@@ -46,13 +46,9 @@ pub enum Trigger {
 }
 
 impl Trigger {
-    /// The offer sent above its buttons: what each choice does and costs.
-    /// Text reaches the token budget long before the byte cap, so the cap
-    /// is nearly always reached by files, which a summary keeps only as
-    /// text, and which go first when the history is cut to the cap.
-    pub fn offer(self) -> String {
+    fn offer_parts(self) -> (String, &'static str, String) {
         let cap = MAX_HISTORY_BYTES / (1024 * 1024);
-        let (reached, summarized, kept) = match self {
+        match self {
             Self::TokenBudget => (
                 format!(
                     "This chat reached {} tokens, so each reply now sends all of it again.",
@@ -69,13 +65,37 @@ impl Trigger {
                      to get back under {cap} MiB."
                 ),
             ),
-        };
+        }
+    }
+
+    /// The offer sent above its buttons: what each choice does and costs.
+    /// Text reaches the token budget long before the byte cap, so the cap
+    /// is nearly always reached by files, which a summary keeps only as
+    /// text, and which go first when the history is cut to the cap.
+    pub fn offer(self) -> String {
+        let (reached, summarized, kept) = self.offer_parts();
         format!(
             "{reached}\n\n\
              Summarize: one more request over the whole chat writes notes, and a new chat \
              continues from them.{summarized}\n\
              New chat: start fresh, at no cost.\n\
              Keep going: {kept} I won't ask again in this chat."
+        )
+    }
+
+    /// The text-only fallback when Telegram refuses the inline keyboard.
+    /// Avoids listing `/summary later` because Telegram auto-links only the
+    /// command word (`/summary`), which would let tapping the free choice
+    /// buy a summary (checked 2026-12-21 against
+    /// core.telegram.org/bots/features#commands).
+    pub fn offer_fallback(self) -> String {
+        let (reached, summarized, kept) = self.offer_parts();
+        format!(
+            "{reached}\n\n\
+             /summary: one more request over the whole chat writes notes, and a new chat \
+             continues from them.{summarized}\n\
+             /new: start fresh, at no cost.\n\
+             Keep going: {kept} Just send your next message; I won't ask again in this chat."
         )
     }
 }
@@ -224,6 +244,26 @@ mod tests {
              New chat: start fresh, at no cost.\n\
              Keep going: stay in this chat; before your next message I drop its oldest turns \
              to get back under 4 MiB. I won't ask again in this chat."
+        );
+        assert_eq!(
+            Trigger::TokenBudget.offer_fallback(),
+            "This chat reached 150k tokens, so each reply now sends all of it again.\n\n\
+             /summary: one more request over the whole chat writes notes, and a new chat \
+             continues from them.\n\
+             /new: start fresh, at no cost.\n\
+             Keep going: stay in this chat. Just send your next message; I won't ask again in \
+             this chat."
+        );
+        assert_eq!(
+            Trigger::HistoryBytes.offer_fallback(),
+            "This chat's history reached 4 MiB, mostly files and pictures.\n\n\
+             /summary: one more request over the whole chat writes notes, and a new chat \
+             continues from them. Files and pictures carry over only as what the notes say \
+             about them.\n\
+             /new: start fresh, at no cost.\n\
+             Keep going: stay in this chat; before your next message I drop its oldest turns \
+             to get back under 4 MiB. Just send your next message; I won't ask again in this \
+             chat."
         );
     }
 

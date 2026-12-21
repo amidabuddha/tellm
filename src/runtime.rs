@@ -2797,7 +2797,12 @@ async fn offer_summary_when_due(
     };
     let message_id = handles
         .telegram
-        .send_buttons(chat_id, &trigger.offer(), &buttons::summary_offer())
+        .send_buttons_with_fallback(
+            chat_id,
+            &trigger.offer(),
+            &buttons::summary_offer(),
+            &trigger.offer_fallback(),
+        )
         .await
         .map_err(|error| error.to_string())?;
     let still_current = if cancelled.load(Ordering::Acquire) {
@@ -7752,6 +7757,101 @@ mod tests {
                 .unwrap()["text"],
             "This button no longer works."
         );
+    }
+
+    #[tokio::test]
+    async fn a_rejected_offer_keyboard_falls_back_without_a_summary_later_link() {
+        let telegram = MockHttpServer::start_with(|request| {
+            if request.path.ends_with("/sendMessage")
+                && request.json_body().get("reply_markup").is_some()
+            {
+                MockResponse::json(
+                    200,
+                    serde_json::json!({
+                        "ok": false,
+                        "error_code": 400,
+                        "description": "Bad Request: inline keyboard rejected"
+                    }),
+                )
+            } else {
+                MockResponse::json(
+                    200,
+                    serde_json::json!({ "ok": true, "result": { "message_id": 40 } }),
+                )
+            }
+        });
+        let provider = MockHttpServer::start(vec![
+            completion("Sure.", 148_000, 2_000),
+            completion("Still going.", 155_000, 1_000),
+        ]);
+        let handles = mock_handles(&telegram, &provider);
+        let cancelled = AtomicBool::new(false);
+
+        handle_model_message(42, text_message("And then?"), &handles, &cancelled)
+            .await
+            .unwrap();
+
+        assert_eq!(provider.requests().len(), 1);
+        assert_eq!(request_bodies(&telegram, "sendMessage").len(), 1);
+        let sent = sent_texts(&telegram);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        let fallback = &sent[1];
+        assert_eq!(fallback, &summary::Trigger::TokenBudget.offer_fallback());
+        assert!(
+            !fallback.contains("/summary later"),
+            "fallback must not expose a /summary later command link: {fallback}"
+        );
+        assert!(fallback.contains("/summary"), "{fallback}");
+        assert!(fallback.contains("/new"), "{fallback}");
+        assert!(
+            fallback.to_ascii_lowercase().contains("next message"),
+            "fallback should explain how to keep going without a command: {fallback}"
+        );
+        for line in fallback.lines().filter(|line| line.contains("Keep going")) {
+            assert!(
+                !line.contains('/'),
+                "Keep going line must contain no slash command: {line}"
+            );
+        }
+
+        // Absence of an active keyboard: the offer is closed and buttons are rejected.
+        assert_eq!(
+            handles.rooms.lock().await.get(42).unwrap().summary_offer,
+            SummaryOffer::Closed
+        );
+        handle_allowed_message(42, offer_press_on(40, "/new"), &handles, &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(
+            request_bodies(&telegram, "answerCallbackQuery")
+                .last()
+                .unwrap()["text"],
+            "This button no longer works."
+        );
+        assert_eq!(handles.rooms.lock().await.get(42).unwrap().history.len(), 2);
+
+        // Continuing by sending the next message incurs zero extra provider calls
+        // and does not re-send the offer.
+        handle_model_message(42, text_message("Next question"), &handles, &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(provider.requests().len(), 2);
+        assert_eq!(request_bodies(&telegram, "sendMessage").len(), 1);
+
+        // Typed /summary later still works with zero provider calls.
+        handle_allowed_message(42, text_message("/summary later"), &handles, &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(provider.requests().len(), 2);
+        assert_eq!(sent_texts(&telegram).last().unwrap(), summary::KEPT_GOING);
+
+        // Unrelated keyboards keep the generic command-list fallback.
+        handle_allowed_message(42, text_message("/mode"), &handles, &cancelled)
+            .await
+            .unwrap();
+        let mode_fallback = sent_texts(&telegram).last().unwrap().clone();
+        assert!(mode_fallback.contains("- /mode chat"), "{mode_fallback}");
+        assert!(mode_fallback.contains("- /mode message"), "{mode_fallback}");
     }
 
     /// The label and command of each button under a sent message.

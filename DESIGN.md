@@ -719,6 +719,12 @@ calls a billing API and never fetches prices.
   three buttons. "Summarize" runs `/summary`, "New chat" runs `/new`, and
   "Keep going" runs `/summary later`, which keeps the conversation and
   closes the offer. Nothing goes to the model until "Summarize" is pressed.
+  If Telegram refuses the inline keyboard, tellm sends a dedicated text
+  fallback that labels `/summary` (the extra request) and `/new` (free)
+  and tells the user to keep going by simply sending their next message;
+  it does not list `/summary later`, because Telegram links only the
+  command word and tapping it could send bare `/summary`. Typed
+  `/summary later` still works.
   The buttons work only while the offer is open and only on the keyboard
   message that made that offer (matched by chat and message id): a press
   closes it atomically before acting and removes the buttons, a reset
