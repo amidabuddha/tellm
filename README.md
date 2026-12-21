@@ -218,7 +218,7 @@ unavailable and offers only Upgrade or Cancel.
 
 `/websearch` uses OpenAI's own search. `/imagegen` isn't available on the
 plan. Use a model with an API key for images. Each reply shows its token
-usage and the totals for this chat. The plan has no 150k summary trigger.
+usage and the totals for this chat. The plan has no 150k summary offer.
 Use `/summary` to carry a long conversation into a fresh chat. The 4 MiB
 history cap and OpenAI's context and usage limits still apply.
 
@@ -444,10 +444,10 @@ On other routes a reply ends with a line such as
   table.
 - **This chat:** everything since the conversation started. It starts over with
   `/new`, `/model`, `/role` and `/mode message`.
-- **Tokens:** the conversation's size. At 150k tokens tellm summarizes it into
-  a fresh one. After the model's own web search on OpenAI or Claude it reads
-  `≥ 6k`: that reply can't measure the conversation, so the figure is the
-  last measured size until the next reply.
+- **Tokens:** the conversation's size. At 150k tokens tellm offers to
+  summarize it into a fresh one. After the model's own web search on OpenAI
+  or Claude it reads `≥ 6k`: that reply can't measure the conversation, so
+  the figure is the last measured size until the next reply.
 
 A `≥` means some replies had no known cost. With a
 [research model](#research-model), the line adds its share, as in
@@ -494,9 +494,12 @@ final word.
   - On `localhost:11434`, tellm starts `ollama serve` when needed. On exit it
     unloads the models it used and stops the server it started.
   - Images go only to models that `ollama show` lists with `vision`.
-- **Conversation size:** tellm summarizes a chat into a fresh one at 4 MiB
-  of history. Outside the ChatGPT plan it also does this at 150k context
-  tokens. `/summary` does it at any time.
+- **Conversation size:** at 4 MiB of history, and outside the ChatGPT plan
+  at 150k context tokens, tellm asks once whether to summarize the chat
+  into a fresh one. Buttons answer: Summarize, New chat (free) or Keep
+  going. It never summarizes on its own, since a summary is one more
+  request over the whole chat. Keeping going past 4 MiB drops the oldest
+  turns before your next message. `/summary` summarizes at any time.
 - **Attachments:** up to 20 MiB.
 - **Replies:** replying to a message sends that message along, with its
   photo or file, so you can ask about something earlier. A quoted photo

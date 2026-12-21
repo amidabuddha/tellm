@@ -13,11 +13,11 @@ use crate::summary;
 
 const ROOMS_FILE: &str = "rooms.toml";
 /// A memory safety net for the opaque history, not its usual bound. History
-/// is append-only within a conversation, and a chat is summarized into a new
-/// one when its history passes this size or, outside the ChatGPT plan,
-/// its context reaches [`summary::CONTEXT_SUMMARY_TOKENS`]. Only when
-/// summarizing fails does [`RoomState::prune_to_byte_cap`] drop the
-/// oldest whole turns.
+/// is append-only within a conversation, and tellm offers to summarize a
+/// chat into a new one when its history passes this size or, outside the
+/// ChatGPT plan, its context reaches [`summary::CONTEXT_SUMMARY_TOKENS`].
+/// When the next message comes without a summary or a new chat,
+/// [`RoomState::prune_to_byte_cap`] drops the oldest whole turns.
 pub const MAX_HISTORY_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -103,13 +103,26 @@ pub struct RoomState {
     /// measurement couldn't measure the conversation (see
     /// [`RoomState::record_context`]), which has grown since.
     pub context_at_least: bool,
-    /// Automatic summaries of the current conversation that failed. At
-    /// [`summary::MAX_AUTOMATIC_SUMMARY_FAILURES`] the conversation is no
-    /// longer summarized on its own, since each attempt sends all of it
-    /// again; `/summary` still works.
-    pub failed_summaries: u8,
+    /// Whether tellm has offered to summarize the current conversation,
+    /// which it does once, when the conversation reaches its budget.
+    pub summary_offer: SummaryOffer,
     history_turns: VecDeque<HistoryTurn>,
     generation: u64,
+}
+
+/// tellm's offer to summarize a conversation that reached its budget: a
+/// message with buttons for `/summary`, `/new` and `/summary later`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SummaryOffer {
+    /// Not made in this conversation yet.
+    #[default]
+    NotMade,
+    /// Made, and its buttons work until one is pressed or the conversation
+    /// ends.
+    Open,
+    /// Answered, or turned down with `/summary later`: not made again in
+    /// this conversation.
+    Closed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +162,7 @@ impl RoomState {
             summary: None,
             context_tokens: None,
             context_at_least: false,
-            failed_summaries: 0,
+            summary_offer: SummaryOffer::NotMade,
             history_turns: VecDeque::new(),
             generation: 0,
         }
@@ -203,7 +216,8 @@ impl RoomState {
     }
 
     /// Starts a new conversation: the history, its running cost and size,
-    /// and the memory and summary it started with.
+    /// the memory and summary it started with, and any offer to summarize
+    /// it.
     pub fn reset_history(&mut self) {
         self.invalidate_history();
         self.cost = ChatCost::default();
@@ -211,7 +225,7 @@ impl RoomState {
         self.summary = None;
         self.context_tokens = None;
         self.context_at_least = false;
-        self.failed_summaries = 0;
+        self.summary_offer = SummaryOffer::NotMade;
     }
 
     /// Records the conversation's size after a committed reply, from the
@@ -244,14 +258,14 @@ impl RoomState {
         })
     }
 
-    /// Whether the conversation has grown enough to be summarized into a new
-    /// one, and why: its context reached the token budget, or its history
-    /// passed the byte cap. Only a chat-mode conversation is summarized, and
-    /// only until its automatic summaries have failed too often.
-    pub fn summary_due(&self, auth: ModelAuth) -> Option<summary::Trigger> {
+    /// Whether tellm should now offer to summarize the conversation into a
+    /// new one, and why: its context reached the token budget, or its
+    /// history passed the byte cap. Only a chat-mode conversation gets the
+    /// offer, and only once.
+    pub fn summary_offer_due(&self, auth: ModelAuth) -> Option<summary::Trigger> {
         if self.settings.mode != ChatMode::Chat
             || self.history.is_empty()
-            || self.failed_summaries >= summary::MAX_AUTOMATIC_SUMMARY_FAILURES
+            || self.summary_offer != SummaryOffer::NotMade
         {
             return None;
         }
@@ -270,7 +284,7 @@ impl RoomState {
         }
     }
 
-    /// The last-resort bound, for when summarizing failed or isn't possible:
+    /// The bound for a chat that went on without a summary or a new chat:
     /// drops the oldest whole turns until the history fits in
     /// [`MAX_HISTORY_BYTES`] and returns how many turns are gone, so the
     /// caller can say so in the chat. The kept turns then follow a different
@@ -980,7 +994,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lower_bound_still_triggers_the_summary_once_it_reaches_the_budget() {
+    fn a_lower_bound_still_brings_the_offer_once_it_reaches_the_budget() {
         let mut room = RoomState::new(RoomSettings::default());
         room.begin_turn(WireFormat::Anthropic);
         room.append_turn(WireFormat::Anthropic, vec![serde_json::json!({"turn": 1})]);
@@ -991,7 +1005,7 @@ mod tests {
         };
         room.record_context(WireFormat::Anthropic, Some(&searched));
         assert_eq!(
-            room.summary_due(ModelAuth::ApiKey),
+            room.summary_offer_due(ModelAuth::ApiKey),
             None,
             "an inflated search reply doesn't trigger it"
         );
@@ -1003,50 +1017,66 @@ mod tests {
         room.record_context(WireFormat::Anthropic, Some(&at_budget));
         room.record_context(WireFormat::Anthropic, Some(&searched));
         assert_eq!(
-            room.summary_due(ModelAuth::ApiKey),
+            room.summary_offer_due(ModelAuth::ApiKey),
             Some(summary::Trigger::TokenBudget)
         );
     }
 
     #[test]
-    fn a_chat_is_due_for_a_summary_at_the_token_budget_or_the_byte_cap() {
+    fn a_chat_gets_the_offer_once_at_the_token_budget_or_the_byte_cap() {
         let mut room = RoomState::new(RoomSettings::default());
         room.context_tokens = Some(summary::CONTEXT_SUMMARY_TOKENS);
         assert_eq!(
-            room.summary_due(ModelAuth::ApiKey),
+            room.summary_offer_due(ModelAuth::ApiKey),
             None,
             "nothing to summarize yet"
         );
 
         room.append_turn(WireFormat::Responses, vec![serde_json::json!({"turn": 1})]);
         room.context_tokens = Some(summary::CONTEXT_SUMMARY_TOKENS - 1);
-        assert_eq!(room.summary_due(ModelAuth::ApiKey), None);
+        assert_eq!(room.summary_offer_due(ModelAuth::ApiKey), None);
         room.context_tokens = None;
-        assert_eq!(room.summary_due(ModelAuth::ApiKey), None);
+        assert_eq!(room.summary_offer_due(ModelAuth::ApiKey), None);
         room.context_tokens = Some(summary::CONTEXT_SUMMARY_TOKENS);
         assert_eq!(
-            room.summary_due(ModelAuth::ApiKey),
+            room.summary_offer_due(ModelAuth::ApiKey),
             Some(summary::Trigger::TokenBudget)
         );
 
-        assert_eq!(room.summary_due(ModelAuth::ChatGpt), None);
+        assert_eq!(room.summary_offer_due(ModelAuth::ChatGpt), None);
         room.append_turn(
             WireFormat::Responses,
             vec![serde_json::json!({ "content": "x".repeat(MAX_HISTORY_BYTES) })],
         );
         assert_eq!(
-            room.summary_due(ModelAuth::ChatGpt),
+            room.summary_offer_due(ModelAuth::ChatGpt),
             Some(summary::Trigger::HistoryBytes)
         );
         room.context_tokens = None;
         assert_eq!(
-            room.summary_due(ModelAuth::ApiKey),
+            room.summary_offer_due(ModelAuth::ApiKey),
             Some(summary::Trigger::HistoryBytes)
+        );
+
+        room.summary_offer = SummaryOffer::Open;
+        assert_eq!(room.summary_offer_due(ModelAuth::ApiKey), None, "only once");
+        room.summary_offer = SummaryOffer::Closed;
+        assert_eq!(room.summary_offer_due(ModelAuth::ApiKey), None);
+        room.reset_history();
+        assert_eq!(room.summary_offer, SummaryOffer::NotMade);
+        room.append_turn(
+            WireFormat::Responses,
+            vec![serde_json::json!({ "content": "x".repeat(MAX_HISTORY_BYTES) })],
+        );
+        assert_eq!(
+            room.summary_offer_due(ModelAuth::ApiKey),
+            Some(summary::Trigger::HistoryBytes),
+            "a new conversation gets its own offer"
         );
 
         room.settings.mode = ChatMode::Message;
         assert_eq!(
-            room.summary_due(ModelAuth::ApiKey),
+            room.summary_offer_due(ModelAuth::ApiKey),
             None,
             "message mode is never summarized"
         );

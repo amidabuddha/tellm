@@ -1,7 +1,8 @@
-//! Carrying a conversation into a new one as a summary: `/summary`, or
-//! tellm on its own once a chat reaches its token budget, asks the room's
-//! model to summarize the chat, then starts a new conversation whose system
-//! prompt holds the summary.
+//! Carrying a conversation into a new one as a summary: `/summary`, or its
+//! button under tellm's offer once a chat reaches its budget, asks the
+//! room's model to summarize the chat, then starts a new conversation whose
+//! system prompt holds the summary. tellm never summarizes on its own: each
+//! summary is one more request over the whole conversation.
 //!
 //! The summary request is an ordinary turn of the conversation: same model,
 //! system prompt, tools and effort, and the full history. Only the user
@@ -12,9 +13,8 @@ use crate::cost::format_tokens;
 use crate::rooms::MAX_HISTORY_BYTES;
 
 /// Outside ChatGPT plan mode, once a reply shows the chat's context at
-/// this size, tellm summarizes the chat into a new one right after
-/// delivering that reply, while the provider's cache
-/// still holds it. Chosen from what the providers document (checked
+/// this size, tellm offers to summarize the chat into a new one right after
+/// delivering that reply. Chosen from what the providers document (checked
 /// 2026-11-19):
 /// - Anthropic's server-side compaction starts at 150,000 input tokens by
 ///   default (platform.claude.com, compaction at a token threshold).
@@ -36,17 +36,9 @@ use crate::rooms::MAX_HISTORY_BYTES;
 /// inside every preset's window.
 pub const CONTEXT_SUMMARY_TOKENS: u64 = 150_000;
 
-/// Failed automatic summaries after which a conversation is no longer
-/// summarized on its own. Each attempt resends the whole conversation, so a
-/// provider that keeps failing would otherwise bill a full context after
-/// every reply. Two allows one retry for a passing outage.
-pub const MAX_AUTOMATIC_SUMMARY_FAILURES: u8 = 2;
-
-/// Why a conversation is being summarized.
+/// Why tellm offers to summarize a conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
-    /// The user sent `/summary` or `/new summary`.
-    Command,
     /// The chat's context reached [`CONTEXT_SUMMARY_TOKENS`].
     TokenBudget,
     /// The stored history passed [`MAX_HISTORY_BYTES`].
@@ -54,34 +46,46 @@ pub enum Trigger {
 }
 
 impl Trigger {
-    /// What the chat is told before tellm summarizes it on its own. Text
-    /// reaches the token budget long before the byte cap, so the cap is
-    /// nearly always reached by files, which the summary keeps only as
-    /// text: that notice says so.
-    pub fn notice(self) -> Option<String> {
-        let (reached, after) = match self {
-            Self::Command => return None,
+    /// The offer sent above its buttons: what each choice does and costs.
+    /// Text reaches the token budget long before the byte cap, so the cap
+    /// is nearly always reached by files, which a summary keeps only as
+    /// text, and which go first when the history is cut to the cap.
+    pub fn offer(self) -> String {
+        let cap = MAX_HISTORY_BYTES / (1024 * 1024);
+        let (reached, summarized, kept) = match self {
             Self::TokenBudget => (
                 format!(
-                    "This chat reached {} tokens",
+                    "This chat reached {} tokens, so each reply now sends all of it again.",
                     format_tokens(CONTEXT_SUMMARY_TOKENS)
                 ),
                 "",
+                "stay in this chat.".to_string(),
             ),
             Self::HistoryBytes => (
+                format!("This chat's history reached {cap} MiB, mostly files and pictures."),
+                " Files and pictures carry over only as what the notes say about them.",
                 format!(
-                    "This chat's history reached {} MiB",
-                    MAX_HISTORY_BYTES / (1024 * 1024)
+                    "stay in this chat; before your next message I drop its oldest turns \
+                     to get back under {cap} MiB."
                 ),
-                " Its files and pictures don't carry over, only what the summary \
-                 says about them; send one again to ask more about it.",
             ),
         };
-        Some(format!(
-            "{reached}, so I'm summarizing it and continuing in a fresh chat.{after}"
-        ))
+        format!(
+            "{reached}\n\n\
+             Summarize: one more request over the whole chat writes notes, and a new chat \
+             continues from them.{summarized}\n\
+             New chat: start fresh, at no cost.\n\
+             Keep going: {kept} I won't ask again in this chat."
+        )
     }
 }
+
+/// The argument of `/summary later`, the offer's "Keep going" button.
+pub const LATER: &str = "later";
+
+/// Reply to `/summary later`.
+pub const KEPT_GOING: &str =
+    "This chat goes on. /summary carries it into a new chat whenever you like.";
 
 /// The user message of a summary request. The new conversation's system
 /// prompt holds the room's role and memory block again, so the summary
@@ -133,24 +137,15 @@ pub fn carried_reply(summary: &str, left_out: usize) -> String {
 }
 
 /// What the chat gets when the summary request failed. The conversation is
-/// still the one it was; an automatic summary is tried again after the next
-/// reply.
-/// `will_retry` says whether an automatic summary is tried again after the
-/// next reply; it is ignored for `/summary`.
-pub fn failed_reply(trigger: Trigger, error: &str, will_retry: bool) -> String {
-    let next = match trigger {
-        Trigger::Command => "so it continues unchanged",
-        Trigger::TokenBudget | Trigger::HistoryBytes if will_retry => {
-            "so it continues and I'll try again after the next reply"
-        }
-        Trigger::TokenBudget | Trigger::HistoryBytes => {
-            "so it continues unchanged. I won't try again on my own: /summary tries now, /new starts a fresh chat"
-        }
-    };
-    format!("Couldn't summarize this chat, {next}.\nProvider error: {error}")
+/// still the one it was.
+pub fn failed_reply(error: &str) -> String {
+    format!(
+        "Couldn't summarize this chat, so it continues unchanged. /summary tries again.\n\
+         Provider error: {error}"
+    )
 }
 
-/// What the chat gets when the last-resort pruning dropped turns.
+/// What the chat gets when its history was cut to the byte cap.
 pub fn pruned_notice(dropped: usize) -> String {
     format!(
         "To keep this chat's history under {} MiB, I dropped its oldest {}; the model no longer sees them.",
@@ -198,17 +193,11 @@ mod tests {
             "Summary carried into a new chat. The oldest 3 turns didn't fit the model's \
              context window, so the summary leaves them out:\n\nNotes."
         );
-        let failed = failed_reply(Trigger::Command, "api error 500: boom", true);
-        assert!(failed.contains("continues unchanged"), "{failed}");
-        assert!(failed.contains("api error 500: boom"), "{failed}");
-        let automatic = failed_reply(Trigger::TokenBudget, "boom", true);
-        assert!(
-            automatic.contains("try again after the next reply"),
-            "{automatic}"
+        assert_eq!(
+            failed_reply("api error 500: boom"),
+            "Couldn't summarize this chat, so it continues unchanged. /summary tries again.\n\
+             Provider error: api error 500: boom"
         );
-        let last = failed_reply(Trigger::HistoryBytes, "boom", false);
-        assert!(last.contains("won't try again"), "{last}");
-        assert!(last.contains("/summary tries now"), "{last}");
         assert_eq!(
             pruned_notice(1),
             "To keep this chat's history under 4 MiB, I dropped its oldest turn; the model no longer sees them."
@@ -217,21 +206,24 @@ mod tests {
     }
 
     #[test]
-    fn automatic_summaries_say_why_before_they_start() {
-        assert_eq!(Trigger::Command.notice(), None);
+    fn an_offer_says_why_and_what_each_choice_does() {
         assert_eq!(
-            Trigger::TokenBudget.notice().as_deref(),
-            Some(
-                "This chat reached 150k tokens, so I'm summarizing it and continuing in a fresh chat."
-            )
+            Trigger::TokenBudget.offer(),
+            "This chat reached 150k tokens, so each reply now sends all of it again.\n\n\
+             Summarize: one more request over the whole chat writes notes, and a new chat \
+             continues from them.\n\
+             New chat: start fresh, at no cost.\n\
+             Keep going: stay in this chat. I won't ask again in this chat."
         );
         assert_eq!(
-            Trigger::HistoryBytes.notice().as_deref(),
-            Some(
-                "This chat's history reached 4 MiB, so I'm summarizing it and continuing in a fresh chat. \
-                 Its files and pictures don't carry over, only what the summary says about them; \
-                 send one again to ask more about it."
-            )
+            Trigger::HistoryBytes.offer(),
+            "This chat's history reached 4 MiB, mostly files and pictures.\n\n\
+             Summarize: one more request over the whole chat writes notes, and a new chat \
+             continues from them. Files and pictures carry over only as what the notes say \
+             about them.\n\
+             New chat: start fresh, at no cost.\n\
+             Keep going: stay in this chat; before your next message I drop its oldest turns \
+             to get back under 4 MiB. I won't ask again in this chat."
         );
     }
 

@@ -4,7 +4,7 @@ use tellm_core::ThinkingLevel;
 
 use crate::groups::ChatKind;
 use crate::prompts::Prompt;
-use crate::{access, rooms};
+use crate::{access, rooms, summary};
 
 #[derive(Debug, Clone)]
 pub struct CommandContext<'a> {
@@ -85,6 +85,9 @@ pub enum CommandAction {
     /// the summary into
     /// a new one.
     SummarizeChat,
+    /// `/summary later`, the "Keep going" button under tellm's offer to
+    /// summarize: the conversation goes on and the offer isn't made again.
+    KeepChat,
     ShowChatId,
     ShowMode {
         current: rooms::ChatMode,
@@ -307,7 +310,12 @@ pub fn resolve(command: KnownCommand, args: &str, context: &CommandContext<'_>) 
     }
     match command {
         KnownCommand::New => route_new(args, shared),
-        KnownCommand::Summary => route_new("summary", shared),
+        KnownCommand::Summary => match first_arg(args) {
+            Some(value) if value.eq_ignore_ascii_case(summary::LATER) && !shared => {
+                CommandAction::KeepChat
+            }
+            _ => route_new("summary", shared),
+        },
         KnownCommand::Id => CommandAction::ShowChatId,
         KnownCommand::Mode => route_mode(args, context.settings, shared),
         KnownCommand::Model => route_model(args, context),
@@ -362,7 +370,7 @@ pub fn pair_code<'a>(text: &'a str, bot_username: Option<&str>) -> Option<&'a st
 }
 
 /// `/new` starts over and `/new summary`, like `/summary`, carries a
-/// summary along; `/summary` takes no argument. Anything
+/// summary along; `/summary` takes no argument but `later`. Anything
 /// else is refused rather than read as a plain `/new`, so a mistyped
 /// `summary` never throws the conversation away.
 /// In a shared group `/new summary` is refused: there is no conversation
@@ -1016,6 +1024,11 @@ mod tests {
             route_command("/summary@TeLLM_test_bot"),
             Route::Command(CommandAction::SummarizeChat),
             "its own command, so the menu and links reach it"
+        );
+        assert_eq!(
+            route_command("/summary Later"),
+            Route::Command(CommandAction::KeepChat),
+            "the offer's Keep going button"
         );
         // Like /new, it is not owner-gated.
         assert_eq!(
@@ -1856,7 +1869,13 @@ mod tests {
                 current: rooms::ChatMode::Message,
             })
         );
-        for text in ["/mode chat", "/mode message", "/new summary", "/summary"] {
+        for text in [
+            "/mode chat",
+            "/mode message",
+            "/new summary",
+            "/summary",
+            "/summary later",
+        ] {
             assert_eq!(
                 route_in(shared, text, Allowed),
                 rejected(CommandReject::StandaloneInSharedGroup),
@@ -1877,6 +1896,10 @@ mod tests {
                 "{text}"
             );
         }
+        assert_eq!(
+            route_in(ChatKind::PrivateGroup, "/summary later", Allowed),
+            Route::Command(CommandAction::KeepChat)
+        );
     }
 
     #[test]

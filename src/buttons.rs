@@ -74,6 +74,21 @@ pub fn clear_role() -> Vec<Vec<Button>> {
     vec![vec![choice("Clear role", "/role clear", false)]]
 }
 
+/// The buttons under tellm's offer to summarize a chat that reached its
+/// budget. They are the only buttons for these commands, so a press of one
+/// is always an answer to the offer.
+pub fn summary_offer() -> Vec<Vec<Button>> {
+    vec![vec![
+        choice("Summarize", "/summary", false),
+        choice("New chat", "/new", false),
+        choice(
+            "Keep going",
+            &format!("/summary {}", crate::summary::LATER),
+            false,
+        ),
+    ]]
+}
+
 /// The one button under `/cost`: turn the cost line the other way.
 pub fn cost(shown: bool) -> Vec<Vec<Button>> {
     let button = if shown {

@@ -111,14 +111,15 @@ state, so:
 - Switching a room's wire format resets the opaque history (announced to the
   user).
 - History is append-only within a conversation. Dropping its oldest turns
-  would change the prefix every provider caches, so a conversation that
-  grows too large is summarized into a new one instead (§ Summaries). About
-  4 MiB of history per room is a memory safety net: passing it also triggers
-  the summary. Only when summarizing fails, or a message-mode exchange alone
-  is over it, does tellm prune the oldest whole turns down to the cap, so a
+  would change the prefix every provider caches, so tellm offers to
+  summarize a conversation that grows too large into a new one instead (§
+  Summaries). About 4 MiB of history per room is a memory safety net:
+  passing it also brings the offer. When the next message comes without a
+  summary or a new chat, or a message-mode exchange alone is over the cap,
+  tellm prunes the oldest whole turns down to the cap before that turn, so a
   request/response pair is never split, and it says in the chat how many
-  turns it dropped. The notices are best-effort: a Telegram failure is
-  logged and reported, but never skips the summary or the prune.
+  turns it dropped. The notice is best-effort: a Telegram failure is logged
+  and reported, but never skips the prune.
 - Verbatim replay holds only while history is append-only. When the runtime
   itself changes what precedes the kept turns (the last-resort pruning
   above, a summary request that leaves the oldest turns out, or a
@@ -654,13 +655,14 @@ calls a billing API and never fetches prices.
 
 ## Summaries
 
-- `/summary` (also typed as `/new summary`), or tellm on its own when a
-  chat reaches its budget, asks the room's current model to summarize the
-  conversation, sends the summary to the chat, and starts a new
-  conversation that carries it. Like `/new`, `/summary` is not
-  owner-gated. It is its own command so the command menu reaches it, and
-  so a tip that names it links to it: Telegram links only the command
-  name, and in "/new summary" the link would start a fresh chat.
+- `/summary` (also typed as `/new summary`) asks the room's current model to
+  summarize the conversation, sends the summary to the chat, and starts a
+  new conversation that carries it. tellm never summarizes on its own: a
+  summary is one more request over the whole conversation, so it runs only
+  when asked. Like `/new`, `/summary` is not owner-gated. It is its own
+  command so the command menu reaches it, and so a tip that names it links
+  to it: Telegram links only the command name, and in "/new summary" the
+  link would start a fresh chat.
 - The summary request is an ordinary turn of the conversation: the same
   model, system prompt, full history, tools, web-search and image settings,
   and effort as any turn in the room, built by the same request path. Only
@@ -697,36 +699,43 @@ calls a billing API and never fetches prices.
   conversation's size, that reply's input tokens in every bucket (ordinary,
   cache reads, cache writes) plus its output tokens, as the provider
   reported them; for a reply that took several requests, the last one's.
-  Unknown usage records no size, and message mode records
-  none. A reply whose provider ran its own web search inside the request on
-  the Responses or Anthropic wire format measures nothing: after each search
-  the model reads the conversation again, and the usage bills every pass,
-  so its input counts the conversation several times over. A live run on
-  2026-12-12 showed it: GPT-6.3 Astra reported 54.1k after a reply with six
-  searches and 8.8k for the next one without, and Claude Fable 5.2 115.4k
-  then 77.8k; neither provider documents how such a reply's input is
-  counted (checked 2026-12-12). Such a reply keeps the last measured size
-  as a lower bound, shown as `≥`, until a later reply measures it again; a
-  lower bound at the budget still triggers the summary. Gemini's grounding
-  bills none of the retrieved results, so its replies measure as usual, and
-  a research turn's model never searches itself. When the size reaches
+  Unknown usage records no size, and message mode records none. A reply
+  whose provider ran its own web search inside the request on the Responses
+  or Anthropic wire format measures nothing: after each search the model
+  reads the conversation again, and the usage bills every pass, so its input
+  counts the conversation several times over. A live run on 2026-12-12
+  showed it: GPT-6.3 Astra reported 54.1k after a reply with six searches
+  and 8.8k for the next one without, and Claude Fable 5.2 115.4k then 77.8k;
+  neither provider documents how such a reply's input is counted (checked
+  2026-12-12). Such a reply keeps the last measured size as a lower bound,
+  shown as `≥`, until a later reply measures it again; a lower bound at the
+  budget still brings the offer. Gemini's grounding bills none of the
+  retrieved results, so its replies measure as usual, and a research turn's
+  model never searches itself. When the size reaches
   `CONTEXT_SUMMARY_TOKENS` (150,000) outside the ChatGPT plan, or the
-  history passes the 4 MiB cap on any route, tellm sends a short notice
-  (the cap's says that files and pictures don't carry over beyond what the
-  summary says about them, since files are nearly always what reaches it)
-  and runs the summary right after delivering that reply, while the provider's cache
-  still holds the conversation. It runs in the chat's worker, so the next
-  message waits for it. If it fails, the history stays, and the check runs
-  again after the next reply. Each attempt resends the whole conversation,
-  so after `MAX_AUTOMATIC_SUMMARY_FAILURES` (2) failures in one
-  conversation tellm stops summarizing it on its own and says so; `/new
-  summary` still tries on request, and a new conversation starts the count
-  again. A history over the byte cap is still pruned.
-- The ChatGPT plan has no token-triggered summary. OpenAI's compaction
-  example gives a sample setting for server-side compaction, and the plan
-  preview specifies no recommended threshold. A plan chat can still use
-  `/summary` and the history byte cap. Its provider's context and usage
-  limits still apply.
+  history passes the 4 MiB cap on any route, tellm offers a summary right
+  after delivering that reply, once per conversation: a message that says
+  which limit the chat reached and what each choice does and costs, with
+  three buttons. "Summarize" runs `/summary`, "New chat" runs `/new`, and
+  "Keep going" runs `/summary later`, which keeps the conversation and
+  closes the offer. Nothing goes to the model until "Summarize" is pressed.
+  The buttons work only while the offer is open: a press closes it and
+  removes them, and a new conversation (a summary, `/new`, or anything else
+  that resets the chat) makes its own offer when it reaches the budget, so
+  an old "New chat" never throws away a newer conversation; a stale press
+  answers that the button no longer works. An offer that Telegram didn't
+  take is made again after the next reply. A pressed summary that fails
+  leaves the conversation unchanged and says so; `/summary` tries again. At
+  the byte cap, the offer says that files and pictures carry over only as
+  what the summary says about them, since files are nearly always what
+  reaches the cap, and that the chat's oldest turns are dropped before its
+  next message when it keeps going. Before every turn of the conversation a
+  history over the cap is pruned to it.
+- The ChatGPT plan has no token-triggered offer. OpenAI's compaction example
+  gives a sample setting for server-side compaction, and the plan preview
+  specifies no recommended threshold. A plan chat can still use `/summary`,
+  and the history byte cap and its offer apply. Its provider's context and
+  usage limits still apply.
 - Other routes share one token budget. Anthropic's server-side compaction
   starts at 150,000 input tokens by default, and OpenAI's compaction
   examples use `compact_threshold: 200000`. The lowest long-context price
@@ -742,7 +751,7 @@ calls a billing API and never fetches prices.
   how many of the oldest turns it leaves out. Every summary request, a
   retry included, first checks that the chat still wants the turn, as a
   turn with research does; one no longer wanted ends the summary without a
-  notice and without counting as a failed summary.
+  notice.
 
 ## Research
 
@@ -883,8 +892,8 @@ calls a billing API and never fetches prices.
   save and the reply to a separate task; their hints are sent the same way.
   Nothing an unknown chat sends makes the poll loop wait on Telegram or disk.
 - After each committed reply, the chat's worker checks the conversation's
-  budget (§ Summaries) before it takes the next message, and summarizes the
-  chat into a new one when it is due.
+  budget (§ Summaries) before it takes the next message, and offers to
+  summarize the chat into a new one when it is due.
 - Forum topics: a group with topics is still one room with one
   conversation, but everything sent while handling a message from a topic
   (`is_topic_message` with its `message_thread_id`) goes to that topic,
@@ -1078,7 +1087,9 @@ bot, works as `/help` in a direct chat; in a group it is most likely another
 bot's, so it stays unknown there.
 Argument semantics: `/new` starts a new conversation; `/new summary`
 works as `/summary`, which carries a summary of this one into it
-(§ Summaries) and ignores arguments; any other `/new` argument is refused,
+(§ Summaries) and ignores arguments except `later`: `/summary later`, the
+"Keep going" button under tellm's offer, keeps the conversation and closes
+the offer; any other `/new` argument is refused,
 so a mistyped `summary` never ends a conversation. `/id`
 replies with the current Telegram chat id,
 `/mode [chat|message]`, `/model [key]` (the model the room already uses

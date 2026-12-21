@@ -27,7 +27,7 @@ use crate::ollama;
 use crate::persistence::{self, Persistence};
 use crate::prompts::{self, Prompt};
 use crate::research;
-use crate::rooms::{self, ChatMode, RoomState, RoomStates};
+use crate::rooms::{self, ChatMode, RoomState, RoomStates, SummaryOffer};
 use crate::summary;
 use crate::usage_pause;
 
@@ -1668,7 +1668,9 @@ async fn handle_button(
     let no_longer = || ("This button no longer works.".to_string(), false);
     let (answer, alert) = match route {
         Route::Command(action) => {
-            if let Some(note) = kept_choice(chat_id, &action, handles).await {
+            if answers_summary_offer(&action) && !close_summary_offer(chat_id, handles).await {
+                no_longer()
+            } else if let Some(note) = kept_choice(chat_id, &action, handles).await {
                 remove_buttons(chat_id, message.message_id, handles).await;
                 (note, false)
             } else if makes_choice(&action) {
@@ -1694,20 +1696,46 @@ async fn handle_button(
         .map_err(|error| error.to_string())
 }
 
+/// Whether a button's command answers tellm's offer to summarize: only the
+/// offer has buttons for these commands.
+fn answers_summary_offer(action: &CommandAction) -> bool {
+    matches!(
+        action,
+        CommandAction::SummarizeChat | CommandAction::ResetHistory | CommandAction::KeepChat
+    )
+}
+
+/// Closes the room's open offer to summarize, for a press of one of its
+/// buttons. `false` when no offer is open: it was answered already, or the
+/// conversation it was made for has ended, so an old "New chat" never
+/// throws away a newer conversation.
+async fn close_summary_offer(chat_id: i64, handles: &RuntimeHandles) -> bool {
+    let mut rooms = handles.rooms.lock().await;
+    let Some(room) = rooms.get_mut(chat_id) else {
+        return false;
+    };
+    if room.summary_offer != SummaryOffer::Open {
+        return false;
+    }
+    room.summary_offer = SummaryOffer::Closed;
+    true
+}
+
 /// Whether a button's command makes a choice, which ends the choosing: the
 /// buttons under the message go away and the command replies as typed.
 fn makes_choice(action: &CommandAction) -> bool {
-    matches!(
-        action,
-        CommandAction::SetModel { .. }
-            | CommandAction::SetGroupPrivate { .. }
-            | CommandAction::SetMode { .. }
-            | CommandAction::SetReasoning { .. }
-            | CommandAction::SetCostLine { .. }
-            | CommandAction::SetMemory { .. }
-            | CommandAction::Forget { .. }
-            | CommandAction::SetRole { role: None }
-    )
+    answers_summary_offer(action)
+        || matches!(
+            action,
+            CommandAction::SetModel { .. }
+                | CommandAction::SetGroupPrivate { .. }
+                | CommandAction::SetMode { .. }
+                | CommandAction::SetReasoning { .. }
+                | CommandAction::SetCostLine { .. }
+                | CommandAction::SetMemory { .. }
+                | CommandAction::Forget { .. }
+                | CommandAction::SetRole { role: None }
+        )
 }
 
 /// For a button that stands for the room's current choice, the brief note
@@ -1911,10 +1939,17 @@ async fn handle_command(
                 .await
                 .map_err(|error| error.to_string())
         }
-        CommandAction::SummarizeChat => {
-            summarize_into_new_chat(chat_id, handles, cancelled, summary::Trigger::Command)
+        CommandAction::SummarizeChat => summarize_into_new_chat(chat_id, handles, cancelled)
+            .await
+            .map(|_| ()),
+        CommandAction::KeepChat => {
+            handles
+                .rooms
+                .lock()
                 .await
-                .map(|_| ())
+                .get_or_default(chat_id)
+                .summary_offer = SummaryOffer::Closed;
+            send_command_reply(handles, chat_id, summary::KEPT_GOING).await
         }
         CommandAction::ShowChatId => {
             send_command_reply(handles, chat_id, &chat_id_reply(chat_id)).await
@@ -2487,7 +2522,7 @@ fn reset_room_model_context(room: &mut RoomState) {
 enum TurnKind {
     /// A turn of the room's conversation (in chat or message mode): it
     /// reads and stores the room's history and memory, and the chat may be
-    /// summarized after it.
+    /// offered a summary after it.
     Conversation,
     /// A shared group's turn: no history, memory or summary goes out, and
     /// nothing of the room's conversation changes; only its cost is counted.
@@ -2519,6 +2554,9 @@ async fn run_model_turn(
     }
     if !worker_can_reply(chat_id, handles, cancelled).await {
         return Ok(MessageOutcome::Superseded);
+    }
+    if kind == TurnKind::Conversation {
+        keep_history_under_cap(chat_id, handles, cancelled).await;
     }
 
     let prepared = match kind {
@@ -2629,16 +2667,16 @@ async fn run_model_turn(
                     if kind == TurnKind::Standalone {
                         return delivered.map(|()| MessageOutcome::Answered);
                     }
-                    // Even an undelivered reply was committed, so the bound
-                    // applies either way.
-                    let bounded = keep_chat_within_budget(
+                    // Even an undelivered reply was committed, so the
+                    // conversation may have reached its budget either way.
+                    let offered = offer_summary_when_due(
                         chat_id,
                         handles,
                         cancelled,
                         prepared.model_config.auth,
                     )
                     .await;
-                    delivered.and(bounded).map(|()| MessageOutcome::Answered)
+                    delivered.and(offered).map(|()| MessageOutcome::Answered)
                 }
                 _ => Ok(MessageOutcome::Superseded),
             }
@@ -2716,12 +2754,12 @@ async fn turn_still_wanted(
 }
 
 /// Runs after each committed reply. A chat whose context reached its token
-/// budget, or whose history passed the byte cap, is summarized into a new
-/// one right away: the provider's cache still holds the conversation, and
-/// this runs in the chat's worker, so the next message waits for it. When
-/// summarizing fails (or a message-mode exchange alone is over the cap), the
-/// oldest whole turns are dropped to the cap instead, and the chat is told.
-async fn keep_chat_within_budget(
+/// budget, or whose history passed the byte cap, gets a one-time offer: a
+/// message with buttons to summarize it into a new one, start a new chat, or
+/// keep going. Nothing goes to the model until "Summarize" is pressed, since
+/// a summary is one more request over the whole conversation. An offer that
+/// couldn't be sent is made again after the next reply.
+async fn offer_summary_when_due(
     chat_id: i64,
     handles: &RuntimeHandles,
     cancelled: &AtomicBool,
@@ -2729,41 +2767,64 @@ async fn keep_chat_within_budget(
 ) -> Result<(), String> {
     let due = {
         let rooms = handles.rooms.lock().await;
-        rooms.get(chat_id).and_then(|room| room.summary_due(auth))
+        rooms
+            .get(chat_id)
+            .and_then(|room| room.summary_offer_due(auth))
     };
-    // Telegram failures here are reported, never allowed to skip a step:
-    // the prune below is what keeps the next request under the cap.
-    let mut result = Ok(());
-    if let Some(trigger) = due {
-        if !worker_can_reply(chat_id, handles, cancelled).await {
+    let Some(trigger) = due else {
+        return Ok(());
+    };
+    if !worker_can_reply(chat_id, handles, cancelled).await {
+        return Ok(());
+    }
+    let generation = {
+        let mut rooms = handles.rooms.lock().await;
+        let Some(room) = rooms.get_mut(chat_id) else {
             return Ok(());
-        }
-        if let Some(notice) = trigger.notice() {
-            send_best_effort(handles, chat_id, &notice).await;
-        }
-        match summarize_into_new_chat(chat_id, handles, cancelled, trigger).await {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
-            Err(error) => result = Err(error),
+        };
+        room.summary_offer = SummaryOffer::Open;
+        room.generation()
+    };
+    let sent = send_choices(
+        handles,
+        chat_id,
+        &trigger.offer(),
+        &buttons::summary_offer(),
+    )
+    .await;
+    if sent.is_err() {
+        let mut rooms = handles.rooms.lock().await;
+        if let Some(room) = rooms
+            .get_mut(chat_id)
+            .filter(|room| room.generation() == generation)
+        {
+            room.summary_offer = SummaryOffer::NotMade;
         }
     }
+    sent
+}
 
+/// Runs before each turn of a room's conversation. A history over the byte
+/// cap, which the chat went on with instead of a summary or a new chat,
+/// loses its oldest whole turns so the request stays under the cap, and
+/// the chat is told.
+async fn keep_history_under_cap(chat_id: i64, handles: &RuntimeHandles, cancelled: &AtomicBool) {
     let dropped = {
         let mut rooms = handles.rooms.lock().await;
         rooms
             .get_mut(chat_id)
             .map_or(0, RoomState::prune_to_byte_cap)
     };
-    if dropped > 0 {
-        log::warn!(
-            target: "tellm::history",
-            "history over the byte cap; oldest turns dropped chat_id={chat_id} turns={dropped}"
-        );
-        if worker_can_reply(chat_id, handles, cancelled).await {
-            send_best_effort(handles, chat_id, &summary::pruned_notice(dropped)).await;
-        }
+    if dropped == 0 {
+        return;
     }
-    result
+    log::warn!(
+        target: "tellm::history",
+        "history over the byte cap; oldest turns dropped chat_id={chat_id} turns={dropped}"
+    );
+    if worker_can_reply(chat_id, handles, cancelled).await {
+        send_best_effort(handles, chat_id, &summary::pruned_notice(dropped)).await;
+    }
 }
 
 /// Sends a notice whose loss must not stop the work around it; a failure
@@ -2778,8 +2839,8 @@ async fn send_best_effort(handles: &RuntimeHandles, chat_id: i64, text: &str) {
 }
 
 /// Asks the room's model to summarize the conversation and starts a new
-/// conversation that carries the summary (`/summary`, or a chat that
-/// reached its budget). The request is built exactly like a turn in the room
+/// conversation that carries the summary (`/summary`, also the "Summarize"
+/// button under the offer). The request is built exactly like a turn in the room
 /// (model, system prompt, history, tools and effort), so only its user
 /// message differs from what the provider has cached. The summary is the old
 /// conversation's last reply: its cost joins that conversation's total. A
@@ -2789,7 +2850,6 @@ async fn summarize_into_new_chat(
     chat_id: i64,
     handles: &RuntimeHandles,
     cancelled: &AtomicBool,
-    trigger: summary::Trigger,
 ) -> Result<bool, String> {
     let nothing_to_summarize = {
         let mut rooms = handles.rooms.lock().await;
@@ -2883,22 +2943,14 @@ async fn summarize_into_new_chat(
                 "summary failed chat_id={chat_id} error={:?}",
                 error.message
             );
-            let will_retry = {
+            let restored = {
                 let mut rooms = handles.rooms.lock().await;
-                rooms.get_mut(chat_id).and_then(|room| {
-                    if !room.restore_failed_turn(prepared.generation, prepared.rollback) {
-                        return None;
-                    }
-                    if trigger != summary::Trigger::Command {
-                        room.failed_summaries = room.failed_summaries.saturating_add(1);
-                    }
-                    Some(room.failed_summaries < summary::MAX_AUTOMATIC_SUMMARY_FAILURES)
+                rooms.get_mut(chat_id).is_some_and(|room| {
+                    room.restore_failed_turn(prepared.generation, prepared.rollback)
                 })
             };
-            if let Some(will_retry) = will_retry
-                && worker_can_reply(chat_id, handles, cancelled).await
-            {
-                let reply = summary::failed_reply(trigger, &error.message, will_retry);
+            if restored && worker_can_reply(chat_id, handles, cancelled).await {
+                let reply = summary::failed_reply(&error.message);
                 send_command_reply(handles, chat_id, &reply).await?;
             }
             return Ok(false);
@@ -6969,14 +7021,9 @@ mod tests {
             ));
         }
 
-        summarize_into_new_chat(
-            42,
-            &handles,
-            &AtomicBool::new(false),
-            summary::Trigger::Command,
-        )
-        .await
-        .unwrap();
+        summarize_into_new_chat(42, &handles, &AtomicBool::new(false))
+            .await
+            .unwrap();
 
         // Same system prompt and history as an ordinary turn; only the user
         // message is the summary instruction.
@@ -7026,14 +7073,9 @@ mod tests {
             .get_or_default(42)
             .append_turn(WireFormat::Compat, turn.clone());
 
-        summarize_into_new_chat(
-            42,
-            &handles,
-            &AtomicBool::new(false),
-            summary::Trigger::Command,
-        )
-        .await
-        .unwrap();
+        summarize_into_new_chat(42, &handles, &AtomicBool::new(false))
+            .await
+            .unwrap();
 
         let rooms = handles.rooms.lock().await;
         let room = rooms.get(42).unwrap();
@@ -7052,28 +7094,18 @@ mod tests {
         let provider = MockHttpServer::start(Vec::new());
         let handles = mock_handles(&telegram, &provider);
 
-        summarize_into_new_chat(
-            42,
-            &handles,
-            &AtomicBool::new(false),
-            summary::Trigger::Command,
-        )
-        .await
-        .unwrap();
+        summarize_into_new_chat(42, &handles, &AtomicBool::new(false))
+            .await
+            .unwrap();
         {
             let mut rooms = handles.rooms.lock().await;
             let room = rooms.get_or_default(42);
             room.settings.mode = ChatMode::Message;
             room.append_turn(WireFormat::Compat, compat_turn("One-off?", "Yes."));
         }
-        summarize_into_new_chat(
-            42,
-            &handles,
-            &AtomicBool::new(false),
-            summary::Trigger::Command,
-        )
-        .await
-        .unwrap();
+        summarize_into_new_chat(42, &handles, &AtomicBool::new(false))
+            .await
+            .unwrap();
 
         assert!(provider.requests().is_empty());
         assert_eq!(
@@ -7164,21 +7196,15 @@ mod tests {
             })
         });
 
-        let carried = summarize_into_new_chat(
-            42,
-            &handles,
-            &AtomicBool::new(false),
-            summary::Trigger::HistoryBytes,
-        )
-        .await
-        .unwrap();
+        let carried = summarize_into_new_chat(42, &handles, &AtomicBool::new(false))
+            .await
+            .unwrap();
 
         assert!(!carried);
         assert_eq!(sent.lock().unwrap().len(), 1);
         let rooms = handles.rooms.lock().await;
         let room = rooms.get(42).unwrap();
         assert!(room.summary.is_none());
-        assert_eq!(room.failed_summaries, 0);
         assert!(sent_texts(&telegram).is_empty());
     }
 
@@ -7261,8 +7287,30 @@ mod tests {
         assert_eq!(result.unwrap_err().message, summary::EMPTY_SUMMARY_ERROR);
     }
 
+    /// A press of one of the buttons under the offer to summarize.
+    fn offer_press(command: &str) -> IncomingMessage {
+        let mut press = text_message(command);
+        press.message_id = 30;
+        press.button_press = Some("query".to_string());
+        press
+    }
+
+    /// The label and command of each button under a sent message.
+    fn buttons_of(sent: &serde_json::Value) -> Vec<(String, String)> {
+        sent["reply_markup"]["inline_keyboard"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|row| row.as_array().into_iter().flatten())
+            .map(|button| {
+                let field = |key: &str| button[key].as_str().unwrap_or_default().to_string();
+                (field("text"), field("callback_data"))
+            })
+            .collect()
+    }
+
     #[tokio::test]
-    async fn a_reply_that_reaches_the_token_budget_is_followed_by_a_summary() {
+    async fn a_chat_at_the_token_budget_is_offered_a_summary_and_summarized_only_on_request() {
         let telegram = telegram_mock();
         let provider = MockHttpServer::start(vec![
             completion("Sure.", 149_000, 2_000),
@@ -7275,15 +7323,35 @@ mod tests {
             .await
             .get_or_default(42)
             .append_turn(WireFormat::Compat, compat_turn("I move in May.", "Noted."));
+        let cancelled = AtomicBool::new(false);
 
-        handle_model_message(
-            42,
-            text_message("And then?"),
-            &handles,
-            &AtomicBool::new(false),
-        )
-        .await
-        .unwrap();
+        handle_model_message(42, text_message("And then?"), &handles, &cancelled)
+            .await
+            .unwrap();
+
+        assert_eq!(provider.requests().len(), 1, "no summary without a press");
+        let offers = request_bodies(&telegram, "sendMessage");
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0]["text"], summary::Trigger::TokenBudget.offer());
+        assert_eq!(
+            buttons_of(&offers[0]),
+            [
+                ("Summarize", "/summary"),
+                ("New chat", "/new"),
+                ("Keep going", "/summary later"),
+            ]
+            .map(|(label, command)| (label.to_string(), command.to_string()))
+        );
+        {
+            let rooms = handles.rooms.lock().await;
+            let room = rooms.get(42).unwrap();
+            assert_eq!(room.summary_offer, SummaryOffer::Open);
+            assert_eq!(room.history.len(), 4);
+        }
+
+        handle_allowed_message(42, offer_press("/summary"), &handles, &cancelled)
+            .await
+            .unwrap();
 
         let requests = provider.requests();
         assert_eq!(requests.len(), 2);
@@ -7291,151 +7359,161 @@ mod tests {
         assert_eq!(messages.as_array().unwrap().len(), 5);
         assert_eq!(messages[3]["content"], "Sure.");
         assert_eq!(messages[4]["content"], summary::SUMMARY_REQUEST);
-
-        let rooms = handles.rooms.lock().await;
-        let room = rooms.get(42).unwrap();
-        assert!(room.history.is_empty());
-        assert_eq!(room.summary.as_deref(), Some("- Notes."));
-        assert_eq!(room.context_tokens, None);
-        drop(rooms);
-
+        {
+            let rooms = handles.rooms.lock().await;
+            let room = rooms.get(42).unwrap();
+            assert!(room.history.is_empty());
+            assert_eq!(room.summary.as_deref(), Some("- Notes."));
+            assert_eq!(room.context_tokens, None);
+            assert_eq!(room.summary_offer, SummaryOffer::NotMade);
+        }
         assert_eq!(
             sent_texts(&telegram),
             vec![
                 "Sure.\n\nTokens 149k in · 2k out · no price set · 151k of 150k tokens".to_string(),
-                summary::Trigger::TokenBudget.notice().unwrap(),
                 "Summary carried into a new chat:\n\n- Notes.\n\n\
                  Tokens 151.5k in · 300 out · no price set · 151.8k of 150k tokens"
                     .to_string(),
             ]
         );
-    }
-
-    #[tokio::test]
-    async fn automatic_summaries_stop_after_failing_twice() {
-        let telegram = telegram_mock();
-        let failure =
-            || MockResponse::json(500, serde_json::json!({ "error": { "message": "boom" } }));
-        let provider = MockHttpServer::start(vec![
-            completion("Sure.", 149_000, 2_000),
-            failure(),
-            completion("Again.", 152_000, 2_000),
-            failure(),
-        ]);
-        let handles = mock_handles(&telegram, &provider);
-
-        for text in ["And then?", "And now?"] {
-            handle_model_message(42, text_message(text), &handles, &AtomicBool::new(false))
-                .await
-                .unwrap();
-        }
-
-        let rooms = handles.rooms.lock().await;
-        let room = rooms.get(42).unwrap();
-        assert_eq!(room.failed_summaries, 2);
-        assert_eq!(room.context_tokens, Some(154_000));
         assert_eq!(
-            room.summary_due(tellm_config::ModelAuth::ApiKey),
-            None,
-            "no third attempt on its own"
+            request_bodies(&telegram, "editMessageReplyMarkup").len(),
+            1,
+            "the pressed offer loses its buttons"
         );
-        drop(rooms);
-        let sent = sent_texts(&telegram);
-        assert!(sent.last().unwrap().contains("won't try again"), "{sent:?}");
 
-        handles
-            .rooms
-            .lock()
+        handle_allowed_message(42, offer_press("/summary"), &handles, &cancelled)
             .await
-            .get_mut(42)
-            .unwrap()
-            .reset_history();
+            .unwrap();
         assert_eq!(
-            handles.rooms.lock().await.get(42).unwrap().failed_summaries,
-            0
+            provider.requests().len(),
+            2,
+            "an answered offer sends nothing"
+        );
+        let answers = request_bodies(&telegram, "answerCallbackQuery");
+        assert_eq!(
+            answers.last().unwrap()["text"],
+            "This button no longer works."
         );
     }
 
     #[tokio::test]
-    async fn a_failed_automatic_summary_keeps_the_chat_and_tries_again_later() {
+    async fn keep_going_closes_the_offer_for_the_rest_of_the_chat() {
         let telegram = telegram_mock();
         let provider = MockHttpServer::start(vec![
             completion("Sure.", 149_000, 2_000),
-            MockResponse::json(500, serde_json::json!({ "error": { "message": "boom" } })),
+            completion("Still here.", 155_000, 1_000),
         ]);
         let handles = mock_handles(&telegram, &provider);
+        let cancelled = AtomicBool::new(false);
 
-        handle_model_message(
-            42,
-            text_message("And then?"),
-            &handles,
-            &AtomicBool::new(false),
-        )
-        .await
-        .unwrap();
+        handle_model_message(42, text_message("And then?"), &handles, &cancelled)
+            .await
+            .unwrap();
+        handle_allowed_message(42, offer_press("/summary later"), &handles, &cancelled)
+            .await
+            .unwrap();
+        handle_model_message(42, text_message("And now?"), &handles, &cancelled)
+            .await
+            .unwrap();
 
+        assert_eq!(provider.requests().len(), 2, "no summary request");
+        assert_eq!(
+            request_bodies(&telegram, "sendMessage").len(),
+            1,
+            "one offer per conversation"
+        );
+        assert_eq!(sent_texts(&telegram)[1], summary::KEPT_GOING);
+        assert_eq!(
+            handles.rooms.lock().await.get(42).unwrap().summary_offer,
+            SummaryOffer::Closed
+        );
+
+        handle_allowed_message(42, offer_press("/new"), &handles, &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(
+            handles.rooms.lock().await.get(42).unwrap().history.len(),
+            4,
+            "the answered offer's New chat button keeps the conversation"
+        );
+        let answers = request_bodies(&telegram, "answerCallbackQuery");
+        assert_eq!(
+            answers.last().unwrap()["text"],
+            "This button no longer works."
+        );
+
+        handle_allowed_message(42, text_message("/new"), &handles, &cancelled)
+            .await
+            .unwrap();
         let rooms = handles.rooms.lock().await;
         let room = rooms.get(42).unwrap();
-        assert_eq!(room.history.len(), 2);
-        assert_eq!(room.summary, None);
-        assert_eq!(room.context_tokens, Some(151_000));
-        assert_eq!(
-            room.summary_due(tellm_config::ModelAuth::ApiKey),
-            Some(summary::Trigger::TokenBudget)
-        );
-        drop(rooms);
+        assert!(room.history.is_empty(), "a typed /new still starts over");
+        assert_eq!(room.summary_offer, SummaryOffer::NotMade);
+    }
 
-        let sent = sent_texts(&telegram);
-        assert_eq!(sent.len(), 3, "{sent:?}");
-        assert!(
-            sent[2].contains("try again after the next reply"),
-            "{sent:?}"
+    /// Fills chat 42's history to just under the byte cap and returns a
+    /// question whose turn takes it over.
+    async fn just_under_the_byte_cap(handles: &RuntimeHandles) -> String {
+        let mut rooms = handles.rooms.lock().await;
+        let room = rooms.get_or_default(42);
+        room.append_turn(
+            WireFormat::Compat,
+            compat_turn(&"x".repeat(rooms::MAX_HISTORY_BYTES - 1_000), "Long."),
         );
-        assert!(sent[2].contains("boom"), "{sent:?}");
+        assert!(room.history_bytes() <= rooms::MAX_HISTORY_BYTES);
+        format!("And then? {}", "y".repeat(2_000))
     }
 
     #[tokio::test]
-    async fn history_over_the_byte_cap_is_pruned_and_announced_when_summarizing_fails() {
+    async fn a_history_over_the_byte_cap_is_offered_a_summary_then_cut_before_the_next_message() {
         let telegram = telegram_mock();
         let provider = MockHttpServer::start(vec![
             completion("Sure.", 1_000, 10),
-            MockResponse::json(500, serde_json::json!({ "error": { "message": "boom" } })),
+            completion("More.", 1_000, 10),
         ]);
         let handles = mock_handles(&telegram, &provider);
-        handles.rooms.lock().await.get_or_default(42).append_turn(
-            WireFormat::Compat,
-            compat_turn(&"x".repeat(rooms::MAX_HISTORY_BYTES), "Long."),
-        );
+        let cancelled = AtomicBool::new(false);
+        let question = just_under_the_byte_cap(&handles).await;
 
-        handle_model_message(
-            42,
-            text_message("And then?"),
-            &handles,
-            &AtomicBool::new(false),
-        )
-        .await
-        .unwrap();
+        handle_model_message(42, text_message(&question), &handles, &cancelled)
+            .await
+            .unwrap();
 
-        let rooms = handles.rooms.lock().await;
-        let room = rooms.get(42).unwrap();
+        let offers = request_bodies(&telegram, "sendMessage");
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0]["text"], summary::Trigger::HistoryBytes.offer());
         assert_eq!(
-            room.history,
-            compat_turn("And then?", "Sure."),
-            "only the turn that fits is kept"
+            handles.rooms.lock().await.get(42).unwrap().history.len(),
+            4,
+            "nothing is dropped before the chat can choose"
         );
-        drop(rooms);
 
+        handle_model_message(42, text_message("And now?"), &handles, &cancelled)
+            .await
+            .unwrap();
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1].json_body()["messages"],
+            serde_json::json!([
+                { "role": "user", "content": question },
+                { "role": "assistant", "content": "Sure." },
+                { "role": "user", "content": "And now?" }
+            ])
+        );
         let sent = sent_texts(&telegram);
-        assert_eq!(sent.len(), 4, "{sent:?}");
-        assert_eq!(sent[1], summary::Trigger::HistoryBytes.notice().unwrap());
-        assert!(sent[2].contains("Couldn't summarize"), "{sent:?}");
-        assert_eq!(sent[3], summary::pruned_notice(1));
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert_eq!(sent[1], summary::pruned_notice(1));
+        assert!(sent[2].starts_with("More."), "{sent:?}");
+        assert_eq!(request_bodies(&telegram, "sendMessage").len(), 1);
     }
 
     #[tokio::test]
-    async fn history_over_the_byte_cap_is_pruned_even_when_telegram_fails() {
+    async fn history_over_the_byte_cap_is_cut_even_when_telegram_fails() {
         let telegram = MockHttpServer::start(
-            (0..12)
+            (0..40)
                 .map(|_| {
                     MockResponse::json(
                         500,
@@ -7446,28 +7524,33 @@ mod tests {
         );
         let provider = MockHttpServer::start(vec![
             completion("Sure.", 1_000, 10),
-            MockResponse::json(500, serde_json::json!({ "error": { "message": "boom" } })),
+            completion("More.", 1_000, 10),
         ]);
         let handles = mock_handles(&telegram, &provider);
-        handles.rooms.lock().await.get_or_default(42).append_turn(
-            WireFormat::Compat,
-            compat_turn(&"x".repeat(rooms::MAX_HISTORY_BYTES), "Long."),
-        );
+        let cancelled = AtomicBool::new(false);
+        let question = just_under_the_byte_cap(&handles).await;
 
-        let result = handle_model_message(
-            42,
-            text_message("And then?"),
-            &handles,
-            &AtomicBool::new(false),
-        )
-        .await;
-
+        let result = handle_model_message(42, text_message(&question), &handles, &cancelled).await;
         assert!(result.is_err(), "the undelivered reply is still reported");
-        let rooms = handles.rooms.lock().await;
+        {
+            let rooms = handles.rooms.lock().await;
+            let room = rooms.get(42).unwrap();
+            assert!(room.history_bytes() > rooms::MAX_HISTORY_BYTES);
+            assert_eq!(
+                room.summary_offer,
+                SummaryOffer::NotMade,
+                "an offer that couldn't be sent is made again"
+            );
+        }
+
+        let result = handle_model_message(42, text_message("And now?"), &handles, &cancelled).await;
+        assert!(result.is_err());
+        let mut expected = compat_turn(&question, "Sure.");
+        expected.extend(compat_turn("And now?", "More."));
         assert_eq!(
-            rooms.get(42).unwrap().history,
-            compat_turn("And then?", "Sure."),
-            "the prune ran although no notice could be sent"
+            handles.rooms.lock().await.get(42).unwrap().history,
+            expected,
+            "the cut ran although no notice could be sent"
         );
     }
 
