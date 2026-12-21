@@ -894,16 +894,20 @@ calls a billing API and never fetches prices.
 ## Runtime model (ported from console-chat-gpt)
 
 - Long polling (`getUpdates`, modest timeout so terminal controls stay responsive).
-- **Strictly ordered execution per chat via one tokio mpsc task per chat**
-  (decided 2026-07-04; idle tasks are reaped). An idle task closes its
-  queue and finishes whatever reached it before the close; the next
-  message starts a new task that waits for the old one to end, so no
-  message is lost and two tasks never serve one chat at once. Shutdown
-  joins both. The channel gives ordering and
-  backpressure for free and is the tokio-native equivalent of the parent's
-  chained-futures design. The queue is bounded (32 per chat); when a room
-  backs up behind a slow turn, further messages are dropped with a busy
-  notice instead of blocking the poll loop for every other chat. At most one
+- **Strictly ordered execution per chat via one tokio task per chat**
+  (decided 2026-07-04; idle tasks are reaped). Each chat's bounded queue
+  (32 messages) and retirement state share one synchronized inbox: an
+  idle task retires atomically only when its inbox is empty, so a message
+  arriving at retirement keeps that single worker owning the chat
+  (preserving in-flight work, queued messages, cancellation handles, and
+  any usage-limit pause). Successful enqueues increment the room's
+  waiting count atomically before the worker can consume them, once each
+  for fresh, normal, and replacement sends. When a worker has retired or
+  been cancelled, the next message starts a replacement task that waits
+  for the old one to end; cancellation reaches every live task for that
+  chat, and shutdown aborts and joins all of them. When a room backs up
+  behind a slow turn, further messages are dropped with a busy notice
+  instead of blocking the poll loop for every other chat. At most one
   busy-notice send may be outstanding per room.
 - Chats that are not allowed have no worker. The poll loop checks their
   `/pair` code itself, so attempts count in update order, and hands the

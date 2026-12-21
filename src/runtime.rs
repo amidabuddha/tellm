@@ -1,14 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant as StdInstant, SystemTime, UNIX_EPOCH};
 
 use tellm_config::{Access, ChatConfig, Config, ModelConfig, WireFormat, secrets};
 use tellm_core::{ChatRequest, ChatResponse, ContentPart};
 use tellm_telegram::{CommandScope, IncomingMessage, Target, Telegram, TelegramError};
-use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::{sleep, timeout};
 
@@ -98,6 +97,96 @@ struct RuntimeHandles {
     /// Sends one request to a model: [`provider_dispatcher`] in production,
     /// mock providers in tests.
     dispatch: Dispatcher,
+    #[cfg(test)]
+    worker_hooks: Arc<WorkerTestHooks>,
+}
+
+#[cfg(test)]
+struct TestBarrier {
+    reached: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    arrived: AtomicBool,
+    released: AtomicBool,
+}
+
+#[cfg(test)]
+impl TestBarrier {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            reached: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            arrived: AtomicBool::new(false),
+            released: AtomicBool::new(false),
+        })
+    }
+
+    async fn arrive_and_wait(&self) {
+        self.arrived.store(true, Ordering::Release);
+        self.reached.notify_waiters();
+        while !self.released.load(Ordering::Acquire) {
+            let notified = self.release.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.released.load(Ordering::Acquire) {
+                break;
+            }
+            notified.await;
+        }
+    }
+
+    async fn wait_until_arrived(&self) {
+        while !self.arrived.load(Ordering::Acquire) {
+            let notified = self.reached.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.arrived.load(Ordering::Acquire) {
+                break;
+            }
+            notified.await;
+        }
+    }
+
+    fn release(&self) {
+        self.released.store(true, Ordering::Release);
+        self.release.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+struct WorkerTestHooks {
+    idle_timeout: Duration,
+    usage_retry_every: Duration,
+    before_idle_close: StdMutex<Option<Arc<TestBarrier>>>,
+}
+
+#[cfg(test)]
+impl Default for WorkerTestHooks {
+    fn default() -> Self {
+        Self {
+            idle_timeout: CHAT_TASK_IDLE_TIMEOUT,
+            usage_retry_every: usage_pause::RETRY_EVERY,
+            before_idle_close: StdMutex::new(None),
+        }
+    }
+}
+
+#[cfg(test)]
+impl WorkerTestHooks {
+    fn with_timeouts(idle_timeout: Duration, usage_retry_every: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            idle_timeout,
+            usage_retry_every,
+            before_idle_close: StdMutex::new(None),
+        })
+    }
+
+    fn arm_before_idle_close(&self, barrier: Arc<TestBarrier>) {
+        *self.before_idle_close.lock().unwrap() = Some(barrier);
+    }
+
+    fn take_before_idle_close(&self) -> Option<Arc<TestBarrier>> {
+        self.before_idle_close.lock().unwrap().take()
+    }
 }
 
 /// Each scope's command list as tellm last set it: (name, description).
@@ -152,30 +241,173 @@ impl RuntimeHandles {
     }
 }
 
+#[derive(Clone)]
+struct ChatInbox {
+    state: Arc<StdMutex<ChatInboxState>>,
+    notify: Arc<Notify>,
+}
+
+struct ChatInboxState {
+    queue: VecDeque<IncomingMessage>,
+    /// Messages queued for the worker that it hasn't started handling yet,
+    /// including one read ahead while gathering an album or a split text.
+    waiting: usize,
+    /// `true` while this inbox's worker owns the chat. Cleared atomically
+    /// under this mutex when the worker retires on an empty queue or exits.
+    worker_active: bool,
+}
+
+#[derive(Debug)]
+enum EnqueueError {
+    Full,
+    Closed(Box<IncomingMessage>),
+}
+
+impl ChatInbox {
+    fn new(initial: Option<IncomingMessage>) -> Self {
+        let mut queue = VecDeque::new();
+        let mut waiting = 0;
+        if let Some(message) = initial {
+            queue.push_back(message);
+            waiting = 1;
+        }
+        Self {
+            state: Arc::new(StdMutex::new(ChatInboxState {
+                queue,
+                waiting,
+                worker_active: true,
+            })),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    fn try_enqueue(&self, message: IncomingMessage) -> Result<(), EnqueueError> {
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !state.worker_active {
+                return Err(EnqueueError::Closed(Box::new(message)));
+            }
+            if state.queue.len() >= CHAT_QUEUE_SIZE {
+                return Err(EnqueueError::Full);
+            }
+            state.queue.push_back(message);
+            state.waiting = state.waiting.saturating_add(1);
+        }
+        self.notify.notify_one();
+        Ok(())
+    }
+
+    /// Atomically retires the worker if and only if no message is queued.
+    fn try_retire_if_empty(&self) -> bool {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.queue.is_empty() {
+            state.worker_active = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn close(&self) {
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.worker_active = false;
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn consume_waiting(&self, parts: usize) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.waiting = state.waiting.saturating_sub(parts);
+    }
+
+    fn waiting_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .waiting
+    }
+
+    async fn recv(&self) -> Option<IncomingMessage> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            // Register before inspecting the queue so a concurrent enqueue
+            // cannot miss this waiter.
+            notified.as_mut().enable();
+            {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(message) = state.queue.pop_front() {
+                    return Some(message);
+                }
+                if !state.worker_active {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+struct ChatInboxCloseGuard(ChatInbox);
+
+impl Drop for ChatInboxCloseGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+trait MessageQueue {
+    async fn recv_message(&mut self) -> Option<IncomingMessage>;
+}
+
+impl MessageQueue for mpsc::Receiver<IncomingMessage> {
+    async fn recv_message(&mut self) -> Option<IncomingMessage> {
+        self.recv().await
+    }
+}
+
+impl MessageQueue for ChatInbox {
+    async fn recv_message(&mut self) -> Option<IncomingMessage> {
+        self.recv().await
+    }
+}
+
 struct ChatDispatcher {
-    sender: mpsc::Sender<IncomingMessage>,
+    inbox: ChatInbox,
     handle: JoinHandle<()>,
     worker_id: u64,
     cancelled: Arc<AtomicBool>,
     /// Resolves when this worker's task ends, however it ends. A worker
     /// that replaces this one waits for it.
     done: Option<oneshot::Receiver<()>>,
-    /// The worker this one replaced, which may still be finishing messages
-    /// it had queued. Kept so shutdown aborts and joins it too.
-    previous: Option<JoinHandle<()>>,
-    /// Messages queued for the worker that it hasn't started handling.
-    waiting: Arc<AtomicUsize>,
+    /// Any earlier workers replaced for this chat that had not yet finished.
+    /// Kept so shutdown aborts and joins every live worker task.
+    previous: Vec<JoinHandle<()>>,
 }
 
-type WorkerRegistry = Arc<StdMutex<BTreeMap<i64, WorkerRegistration>>>;
+type WorkerRegistry = Arc<StdMutex<BTreeMap<i64, Vec<WorkerRegistration>>>>;
 
 struct WorkerRegistration {
     worker_id: u64,
     cancelled: Arc<AtomicBool>,
     abort_handle: tokio::task::AbortHandle,
-    /// Messages queued for the worker that it hasn't started handling,
-    /// including one read ahead while gathering an album or a split text.
-    waiting: Arc<AtomicUsize>,
+    inbox: ChatInbox,
 }
 
 struct WorkerRegistryGuard {
@@ -186,16 +418,7 @@ struct WorkerRegistryGuard {
 
 impl Drop for WorkerRegistryGuard {
     fn drop(&mut self) {
-        let mut workers = self
-            .workers
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if workers
-            .get(&self.chat_id)
-            .is_some_and(|worker| worker.worker_id == self.worker_id)
-        {
-            workers.remove(&self.chat_id);
-        }
+        remove_worker_registration(&self.workers, self.chat_id, self.worker_id);
     }
 }
 
@@ -437,6 +660,8 @@ impl Runtime {
             queue_full_notices: Arc::new(StdMutex::new(BTreeSet::new())),
             menus: Arc::default(),
             dispatch: provider_dispatcher(),
+            #[cfg(test)]
+            worker_hooks: Arc::default(),
         };
         tokio::spawn(sync_all_menus(handles.clone()));
         let mut dispatchers = BTreeMap::new();
@@ -541,18 +766,11 @@ impl Runtime {
             // finishing queued messages; keep it until it ends, so the next
             // message's worker can wait for it and shutdown can join it.
             dispatchers.retain(|chat_id, dispatcher| {
-                if dispatcher
-                    .previous
-                    .as_ref()
-                    .is_some_and(JoinHandle::is_finished)
-                {
-                    dispatcher.previous = None;
-                }
-                let keep = !dispatcher.handle.is_finished();
-                if !keep {
+                dispatcher.previous.retain(|handle| !handle.is_finished());
+                if dispatcher.handle.is_finished() {
                     remove_worker_registration(&workers, *chat_id, dispatcher.worker_id);
                 }
-                keep
+                !dispatcher.handle.is_finished() || !dispatcher.previous.is_empty()
             });
         }
 
@@ -890,7 +1108,7 @@ fn dispatchable_message(update: &mut tellm_telegram::Update) -> Option<IncomingM
 /// read, so the caller handles it next.
 async fn gather_album(
     first: IncomingMessage,
-    receiver: &mut mpsc::Receiver<IncomingMessage>,
+    receiver: &mut impl MessageQueue,
     settle: Duration,
 ) -> (IncomingMessage, Option<IncomingMessage>) {
     let Some(group) = first.media_group_id.clone() else {
@@ -901,7 +1119,7 @@ async fn gather_album(
         if items.len() >= MAX_ALBUM_ITEMS {
             break None;
         }
-        match timeout(settle, receiver.recv()).await {
+        match timeout(settle, receiver.recv_message()).await {
             Ok(Some(next)) if next.media_group_id.as_deref() == Some(group.as_str()) => {
                 items.push(next);
             }
@@ -948,7 +1166,7 @@ fn merge_album(mut items: Vec<IncomingMessage>) -> IncomingMessage {
 /// next.
 async fn gather_split_text(
     first: IncomingMessage,
-    receiver: &mut mpsc::Receiver<IncomingMessage>,
+    receiver: &mut impl MessageQueue,
     settle: Duration,
 ) -> (IncomingMessage, Option<IncomingMessage>) {
     let mut parts = vec![first];
@@ -956,7 +1174,7 @@ async fn gather_split_text(
         let Some(last) = parts.last().filter(|last| is_long_text(last)) else {
             break None;
         };
-        match timeout(settle, receiver.recv()).await {
+        match timeout(settle, receiver.recv_message()).await {
             Ok(Some(next)) if continues_split_text(last, &next) => parts.push(next),
             Ok(Some(next)) => break Some(next),
             Ok(None) | Err(_) => break None,
@@ -1022,66 +1240,77 @@ fn send_to_chat_worker(
     handles: &RuntimeHandles,
     dispatchers: &mut BTreeMap<i64, ChatDispatcher>,
 ) {
-    let dispatcher = dispatchers
-        .entry(chat_id)
-        .or_insert_with(|| spawn_chat_worker(chat_id, handles.clone(), None));
-
-    let message = match dispatcher.sender.try_send(message) {
-        Ok(()) => {
-            dispatcher.waiting.fetch_add(1, Ordering::AcqRel);
-            if let Some(secret_name) =
-                reserve_prompt_wait_notice(&handles.terminal_prompts, chat_id)
-            {
-                let telegram = handles.telegram.clone();
-                tokio::spawn(async move {
-                    let _ = telegram
-                        .send_message(chat_id, &prompt_wait_notice(&secret_name))
-                        .await;
-                });
+    let message = match dispatchers.get(&chat_id) {
+        Some(dispatcher) if !dispatcher.cancelled.load(Ordering::Acquire) => {
+            match dispatcher.inbox.try_enqueue(message) {
+                Ok(()) => {
+                    maybe_send_prompt_wait_notice(handles, chat_id);
+                    return;
+                }
+                Err(EnqueueError::Full) => {
+                    log::warn!(
+                        target: "tellm::dispatcher",
+                        "chat queue full; dropping message chat_id={chat_id}"
+                    );
+                    let should_send_notice =
+                        reserve_queue_full_notice(&handles.queue_full_notices, chat_id);
+                    if should_send_notice {
+                        let telegram = handles.telegram.clone();
+                        let pending = Arc::clone(&handles.queue_full_notices);
+                        tokio::spawn(async move {
+                            let _guard = QueueFullNoticeGuard { chat_id, pending };
+                            let _ = telegram
+                                .send_message(
+                                    chat_id,
+                                    "Too many queued messages in this chat; this one was dropped. \
+                                     Resend it after the current reply.",
+                                )
+                                .await;
+                        });
+                    }
+                    return;
+                }
+                // The worker retired on an empty queue; respawn below.
+                Err(EnqueueError::Closed(message)) => *message,
             }
-            return;
         }
-        Err(TrySendError::Full(_)) => {
-            log::warn!(
-                target: "tellm::dispatcher",
-                "chat queue full; dropping message chat_id={chat_id}"
-            );
-            let should_send_notice =
-                reserve_queue_full_notice(&handles.queue_full_notices, chat_id);
-            if should_send_notice {
-                let telegram = handles.telegram.clone();
-                let pending = Arc::clone(&handles.queue_full_notices);
-                tokio::spawn(async move {
-                    let _guard = QueueFullNoticeGuard { chat_id, pending };
-                    let _ = telegram
-                        .send_message(
-                            chat_id,
-                            "Too many queued messages in this chat; this one was dropped. \
-                             Resend it after the current reply.",
-                        )
-                        .await;
-                });
-            }
-            return;
-        }
-        // The worker reaped itself after idling; respawn and retry.
-        Err(TrySendError::Closed(message)) => message,
+        _ => message,
     };
 
-    // The old worker may still be finishing messages that reached its queue
-    // before it closed; the new one starts after it, so order holds.
-    let previous = dispatchers.remove(&chat_id).map(|mut old| {
-        let done = old.done.take();
-        (old.handle, done)
-    });
-    let dispatcher = spawn_chat_worker(chat_id, handles.clone(), previous);
-    if dispatcher.sender.try_send(message).is_err() {
-        log::error!(
-            target: "tellm::dispatcher",
-            "fresh worker rejected message chat_id={chat_id}"
-        );
-    }
+    let (previous_handles, previous_done) = match dispatchers.remove(&chat_id) {
+        Some(mut old) => {
+            let mut handles_vec: Vec<JoinHandle<()>> = old
+                .previous
+                .into_iter()
+                .filter(|handle| !handle.is_finished())
+                .collect();
+            if !old.handle.is_finished() {
+                handles_vec.push(old.handle);
+            }
+            (handles_vec, old.done.take())
+        }
+        None => (Vec::new(), None),
+    };
+    let dispatcher = spawn_chat_worker(
+        chat_id,
+        handles.clone(),
+        Some(message),
+        previous_handles,
+        previous_done,
+    );
+    maybe_send_prompt_wait_notice(handles, chat_id);
     dispatchers.insert(chat_id, dispatcher);
+}
+
+fn maybe_send_prompt_wait_notice(handles: &RuntimeHandles, chat_id: i64) {
+    if let Some(secret_name) = reserve_prompt_wait_notice(&handles.terminal_prompts, chat_id) {
+        let telegram = handles.telegram.clone();
+        tokio::spawn(async move {
+            let _ = telegram
+                .send_message(chat_id, &prompt_wait_notice(&secret_name))
+                .await;
+        });
+    }
 }
 
 /// Claims the one notice for a message that reaches the room whose worker is
@@ -1120,32 +1349,37 @@ fn reserve_queue_full_notice(pending: &Arc<StdMutex<BTreeSet<i64>>>, chat_id: i6
 fn spawn_chat_worker(
     chat_id: i64,
     handles: RuntimeHandles,
-    previous: Option<(JoinHandle<()>, Option<oneshot::Receiver<()>>)>,
+    initial_message: Option<IncomingMessage>,
+    previous: Vec<JoinHandle<()>>,
+    previous_done: Option<oneshot::Receiver<()>>,
 ) -> ChatDispatcher {
-    let (sender, mut receiver) = mpsc::channel::<IncomingMessage>(CHAT_QUEUE_SIZE);
+    let inbox = ChatInbox::new(initial_message);
+    let mut worker_inbox = inbox.clone();
     let (done_tx, done_rx) = oneshot::channel::<()>();
-    let (previous, previous_done) = match previous {
-        Some((handle, done)) => (Some(handle), done),
-        None => (None, None),
-    };
     let worker_id = NEXT_CHAT_WORKER_ID.fetch_add(1, Ordering::Relaxed);
-    let waiting = Arc::new(AtomicUsize::new(0));
-    let worker_waiting = Arc::clone(&waiting);
     let cancelled = Arc::new(AtomicBool::new(false));
     let worker_cancelled = Arc::clone(&cancelled);
     let workers = Arc::clone(&handles.workers);
     let worker_guard_registry = Arc::clone(&workers);
+    // Register under the workers lock around tokio::spawn so the entry is
+    // visible before the worker can check `messages_waiting` or run its Drop
+    // guard, and so cancellation reaches it immediately.
+    let mut workers_guard = workers
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let handle = tokio::spawn(async move {
-        // Dropped when this task ends, even by abort, which resolves `done`.
+        // Dropped when this task ends, even by abort, which resolves `done`,
+        // closes the inbox, and removes this worker from the registry.
         let _done = done_tx;
-        if let Some(previous_done) = previous_done {
-            let _ = previous_done.await;
-        }
+        let _close_guard = ChatInboxCloseGuard(worker_inbox.clone());
         let _registry_guard = WorkerRegistryGuard {
             chat_id,
             worker_id,
             workers: worker_guard_registry,
         };
+        if let Some(previous_done) = previous_done {
+            let _ = previous_done.await;
+        }
         // A message read while gathering an album that isn't part of it; it
         // is handled next, so the room's order holds.
         let mut read_ahead: Option<IncomingMessage> = None;
@@ -1169,7 +1403,7 @@ fn spawn_chat_worker(
                 let received = match (read_ahead.take(), next_try) {
                     (Some(message), _) => Ok(Some(message)),
                     (None, Some(next_try)) => {
-                        match tokio::time::timeout_at(next_try, receiver.recv()).await {
+                        match tokio::time::timeout_at(next_try, worker_inbox.recv()).await {
                             Ok(received) => Ok(received),
                             Err(_) => {
                                 let paused = pause.take().expect("a pause set next_try");
@@ -1185,7 +1419,13 @@ fn spawn_chat_worker(
                             }
                         }
                     }
-                    (None, None) => timeout(CHAT_TASK_IDLE_TIMEOUT, receiver.recv()).await,
+                    (None, None) => {
+                        #[cfg(test)]
+                        let idle_timeout = handles.worker_hooks.idle_timeout;
+                        #[cfg(not(test))]
+                        let idle_timeout = CHAT_TASK_IDLE_TIMEOUT;
+                        timeout(idle_timeout, worker_inbox.recv()).await
+                    }
                 };
                 match received {
                     Ok(Some(message)) => {
@@ -1195,28 +1435,33 @@ fn spawn_chat_worker(
                             break;
                         }
                         let (message, next) = if message.media_group_id.is_some() {
-                            gather_album(message, &mut receiver, ALBUM_SETTLE).await
+                            gather_album(message, &mut worker_inbox, ALBUM_SETTLE).await
                         } else {
                             let settle = Duration::from_secs(SPLIT_TEXT_GAP_S);
-                            gather_split_text(message, &mut receiver, settle).await
+                            gather_split_text(message, &mut worker_inbox, settle).await
                         };
                         read_ahead = next;
                         let parts = message_parts(&message);
-                        saturating_sub(&worker_waiting, parts);
+                        worker_inbox.consume_waiting(parts);
                         message
                     }
                     Ok(None) => break,
                     Err(_) => {
-                        // Close, then finish what is queued: the poll loop can
-                        // send between the timeout and the close, and dropping
-                        // the receiver would lose that message. From the close
-                        // on, sends fail and the poll loop starts a new worker,
-                        // which waits for this one; `recv` ends with `None`.
-                        log::debug!(
-                            target: "tellm::dispatcher",
-                            "idle task reaped chat_id={chat_id}"
-                        );
-                        receiver.close();
+                        #[cfg(test)]
+                        if let Some(barrier) = handles.worker_hooks.take_before_idle_close() {
+                            barrier.arrive_and_wait().await;
+                        }
+                        // Retire atomically only if no message arrived since
+                        // the idle timeout fired. If a message arrived, keep
+                        // owning the chat so in-flight turns, queued messages,
+                        // cancellation handles, and usage pauses stay intact.
+                        if worker_inbox.try_retire_if_empty() {
+                            log::debug!(
+                                target: "tellm::dispatcher",
+                                "idle task reaped chat_id={chat_id}"
+                            );
+                            break;
+                        }
                         continue;
                     }
                 }
@@ -1249,27 +1494,24 @@ fn spawn_chat_worker(
         }
     });
 
-    workers
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(
-            chat_id,
-            WorkerRegistration {
-                worker_id,
-                cancelled: Arc::clone(&cancelled),
-                abort_handle: handle.abort_handle(),
-                waiting: Arc::clone(&waiting),
-            },
-        );
+    workers_guard
+        .entry(chat_id)
+        .or_default()
+        .push(WorkerRegistration {
+            worker_id,
+            cancelled: Arc::clone(&cancelled),
+            abort_handle: handle.abort_handle(),
+            inbox: inbox.clone(),
+        });
+    drop(workers_guard);
 
     ChatDispatcher {
-        sender,
+        inbox,
         handle,
         worker_id,
         cancelled,
         done: Some(done_rx),
         previous,
-        waiting,
     }
 }
 
@@ -1368,12 +1610,11 @@ async fn process_message(
                 &usage_pause::paused_notice(&error.message),
             )
             .await;
-            return Some(usage_pause::Pause::new(
-                message,
-                std::mem::take(ready),
-                model_key,
-                generation,
-            ));
+            let pause =
+                usage_pause::Pause::new(message, std::mem::take(ready), model_key, generation);
+            #[cfg(test)]
+            let pause = pause.with_retry_every(handles.worker_hooks.usage_retry_every);
+            return Some(pause);
         }
         notify(
             chat_id,
@@ -1460,13 +1701,6 @@ async fn try_paused_message(
     None
 }
 
-/// Lowers the counter by `n`, stopping at zero.
-fn saturating_sub(counter: &AtomicUsize, n: usize) {
-    let _ = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-        Some(count.saturating_sub(n))
-    });
-}
-
 /// How many queued messages one handled message stands for: an album's
 /// items, or the parts of a text a Telegram app split.
 fn message_parts(message: &IncomingMessage) -> usize {
@@ -1480,33 +1714,40 @@ fn messages_waiting(handles: &RuntimeHandles, chat_id: i64) -> bool {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .get(&chat_id)
-        .is_some_and(|worker| worker.waiting.load(Ordering::Acquire) > 0)
+        .is_some_and(|list| list.iter().any(|worker| worker.inbox.waiting_count() > 0))
 }
 
 fn remove_worker_registration(workers: &WorkerRegistry, chat_id: i64, worker_id: u64) {
     let mut workers = workers
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if workers
-        .get(&chat_id)
-        .is_some_and(|worker| worker.worker_id == worker_id)
-    {
-        workers.remove(&chat_id);
+    if let Some(list) = workers.get_mut(&chat_id) {
+        list.retain(|worker| worker.worker_id != worker_id);
+        if list.is_empty() {
+            workers.remove(&chat_id);
+        }
     }
 }
 
 fn cancel_chat_worker(workers: &WorkerRegistry, chat_id: i64, abort: bool) {
-    let abort_handle = {
+    let abort_handles: Vec<_> = {
         let workers = workers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        workers.get(&chat_id).map(|worker| {
-            worker.cancelled.store(true, Ordering::Release);
-            worker.abort_handle.clone()
-        })
+        workers
+            .get(&chat_id)
+            .into_iter()
+            .flatten()
+            .map(|worker| {
+                worker.cancelled.store(true, Ordering::Release);
+                worker.abort_handle.clone()
+            })
+            .collect()
     };
-    if abort && let Some(abort_handle) = abort_handle {
-        abort_handle.abort();
+    if abort {
+        for abort_handle in abort_handles {
+            abort_handle.abort();
+        }
     }
 }
 
@@ -1514,7 +1755,7 @@ fn reactivate_chat_worker(workers: &WorkerRegistry, chat_id: i64) {
     let workers = workers
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(worker) = workers.get(&chat_id) {
+    for worker in workers.get(&chat_id).into_iter().flatten() {
         worker.cancelled.store(false, Ordering::Release);
     }
 }
@@ -1523,10 +1764,11 @@ async fn stop_chat_workers(dispatchers: BTreeMap<i64, ChatDispatcher>, workers: 
     let mut handles = Vec::with_capacity(dispatchers.len());
     for (chat_id, dispatcher) in dispatchers {
         dispatcher.cancelled.store(true, Ordering::Release);
+        dispatcher.inbox.close();
         dispatcher.handle.abort();
         remove_worker_registration(workers, chat_id, dispatcher.worker_id);
         handles.push((chat_id, dispatcher.handle));
-        if let Some(previous) = dispatcher.previous {
+        for previous in dispatcher.previous {
             previous.abort();
             handles.push((chat_id, previous));
         }
@@ -4515,6 +4757,8 @@ mod tests {
             queue_full_notices: Arc::new(StdMutex::new(BTreeSet::new())),
             menus: Arc::default(),
             dispatch: provider_dispatcher(),
+            #[cfg(test)]
+            worker_hooks: Arc::default(),
         };
 
         assert!(persist_paired_chat(42, Some(7), &handles).await.unwrap());
@@ -4596,6 +4840,8 @@ mod tests {
             queue_full_notices: Arc::new(StdMutex::new(BTreeSet::new())),
             menus: Arc::default(),
             dispatch: provider_dispatcher(),
+            #[cfg(test)]
+            worker_hooks: Arc::default(),
         };
 
         let error = persist_provisional_pair(42, Some(7), &handles)
@@ -4648,12 +4894,12 @@ mod tests {
         let handle = tokio::spawn(std::future::pending::<()>());
         workers.lock().unwrap().insert(
             42,
-            WorkerRegistration {
+            vec![WorkerRegistration {
                 worker_id: 1,
                 cancelled: Arc::clone(&cancelled),
                 abort_handle: handle.abort_handle(),
-                waiting: Arc::default(),
-            },
+                inbox: ChatInbox::new(None),
+            }],
         );
 
         cancel_chat_worker(&workers, 42, true);
@@ -4692,12 +4938,12 @@ mod tests {
         let target_worker = tokio::spawn(std::future::pending::<()>());
         workers.lock().unwrap().insert(
             42,
-            WorkerRegistration {
+            vec![WorkerRegistration {
                 worker_id: 1,
                 cancelled: Arc::clone(&cancelled),
                 abort_handle: target_worker.abort_handle(),
-                waiting: Arc::default(),
-            },
+                inbox: ChatInbox::new(None),
+            }],
         );
         let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
         let handles = RuntimeHandles {
@@ -4715,6 +4961,8 @@ mod tests {
             queue_full_notices: Arc::new(StdMutex::new(BTreeSet::new())),
             menus: Arc::default(),
             dispatch: provider_dispatcher(),
+            #[cfg(test)]
+            worker_hooks: Arc::default(),
         };
 
         let task_handles = handles.clone();
@@ -5404,15 +5652,14 @@ mod tests {
         let handles = mock_handles(&telegram, &provider);
         let first = "a".repeat(SPLIT_TEXT_MIN_PART);
 
-        let dispatcher = spawn_chat_worker(42, handles.clone(), None);
-        dispatcher
-            .sender
-            .try_send(text_part(1, 1000, &first))
-            .unwrap();
-        dispatcher
-            .sender
-            .try_send(text_part(2, 1000, "the rest"))
-            .unwrap();
+        let mut dispatchers = BTreeMap::new();
+        send_to_chat_worker(42, text_part(1, 1000, &first), &handles, &mut dispatchers);
+        send_to_chat_worker(
+            42,
+            text_part(2, 1000, "the rest"),
+            &handles,
+            &mut dispatchers,
+        );
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         while sent_texts(&telegram).is_empty() {
             assert!(tokio::time::Instant::now() < deadline, "no reply sent");
@@ -5429,7 +5676,7 @@ mod tests {
         assert_eq!(sent_texts(&telegram).len(), 1);
         tokio::time::timeout(
             Duration::from_secs(3),
-            stop_chat_workers(BTreeMap::from([(42, dispatcher)]), &handles.workers),
+            stop_chat_workers(dispatchers, &handles.workers),
         )
         .await
         .expect("the worker is joined");
@@ -5733,12 +5980,12 @@ mod tests {
         let worker = tokio::spawn(std::future::pending::<()>());
         handles.workers.lock().unwrap().insert(
             GROUP,
-            WorkerRegistration {
+            vec![WorkerRegistration {
                 worker_id: 1,
                 cancelled: Arc::default(),
                 abort_handle: worker.abort_handle(),
-                waiting: Arc::new(AtomicUsize::new(1)),
-            },
+                inbox: ChatInbox::new(Some(text_message("waiting"))),
+            }],
         );
         let mut question = group_message(8, "and where?");
         question.message_id = 5;
@@ -6271,11 +6518,14 @@ mod tests {
 
     #[test]
     fn the_waiting_count_stops_at_zero() {
-        let waiting = AtomicUsize::new(3);
-        saturating_sub(&waiting, 2);
-        assert_eq!(waiting.load(Ordering::Acquire), 1);
-        saturating_sub(&waiting, 2);
-        assert_eq!(waiting.load(Ordering::Acquire), 0);
+        let inbox = ChatInbox::new(Some(text_message("1")));
+        inbox.try_enqueue(text_message("2")).unwrap();
+        inbox.try_enqueue(text_message("3")).unwrap();
+        assert_eq!(inbox.waiting_count(), 3);
+        inbox.consume_waiting(2);
+        assert_eq!(inbox.waiting_count(), 1);
+        inbox.consume_waiting(2);
+        assert_eq!(inbox.waiting_count(), 0);
     }
 
     /// A press of a button under message 30, as the worker gets it.
@@ -6869,8 +7119,13 @@ mod tests {
         let (old_done_tx, old_done_rx) = oneshot::channel::<()>();
         let old = tokio::spawn(std::future::pending::<()>());
 
-        let dispatcher = spawn_chat_worker(42, handles.clone(), Some((old, Some(old_done_rx))));
-        dispatcher.sender.try_send(text_message("/id")).unwrap();
+        let dispatcher = spawn_chat_worker(
+            42,
+            handles.clone(),
+            Some(text_message("/id")),
+            vec![old],
+            Some(old_done_rx),
+        );
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(
             sent_texts(&telegram).is_empty(),
@@ -6986,6 +7241,8 @@ mod tests {
             queue_full_notices: Arc::new(StdMutex::new(BTreeSet::new())),
             menus: Arc::default(),
             dispatch: provider_dispatcher(),
+            #[cfg(test)]
+            worker_hooks: Arc::default(),
         }
     }
 
@@ -8785,12 +9042,12 @@ mod tests {
         let telegram = telegram_mock();
         let provider = MockHttpServer::start(Vec::new());
         let (handles, limited, sent) = plan_handles(&telegram, &provider).await;
-        let worker = spawn_chat_worker(42, handles.clone(), None);
+        let worker = spawn_chat_worker(42, handles.clone(), None, Vec::new(), None);
         let send_and_wait = |text, replies| {
-            let sender = &worker.sender;
+            let inbox = &worker.inbox;
             let telegram = &telegram;
             async move {
-                sender.send(text_message(text)).await.unwrap();
+                inbox.try_enqueue(text_message(text)).ok().unwrap();
                 timeout(Duration::from_secs(3), async {
                     while sent_texts(telegram).len() < replies {
                         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -9098,6 +9355,385 @@ mod tests {
                 "Web search set to on (research by sol).".to_string(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn reaping_handoff_preserves_usage_pause_order_and_no_early_retry() {
+        let telegram = telegram_mock_with_offer_ids(30);
+        let provider = MockHttpServer::start(Vec::new());
+        let (mut handles, limited, sent) = plan_handles(&telegram, &provider).await;
+        handles.worker_hooks =
+            WorkerTestHooks::with_timeouts(Duration::from_millis(20), Duration::from_millis(200));
+
+        let dispatch_barrier = TestBarrier::new();
+        let dispatch_barrier_clone = Arc::clone(&dispatch_barrier);
+        let base_dispatch = handles.dispatch.clone();
+        let first_old = Arc::new(AtomicBool::new(true));
+        handles.dispatch = Arc::new(move |model, request| {
+            let is_old = request
+                .input
+                .iter()
+                .any(|part| matches!(part, ContentPart::Text { text } if text == "old"));
+            let block = is_old && first_old.swap(false, Ordering::AcqRel);
+            let barrier = Arc::clone(&dispatch_barrier_clone);
+            let base = base_dispatch.clone();
+            Box::pin(async move {
+                if block {
+                    barrier.arrive_and_wait().await;
+                }
+                base(model, request).await
+            })
+        });
+
+        let mut dispatchers = BTreeMap::new();
+        // Start the worker with an immediate command so it goes idle afterward.
+        let idle_barrier = TestBarrier::new();
+        handles
+            .worker_hooks
+            .arm_before_idle_close(Arc::clone(&idle_barrier));
+        send_to_chat_worker(42, text_message("/id"), &handles, &mut dispatchers);
+        timeout(Duration::from_secs(2), idle_barrier.wait_until_arrived())
+            .await
+            .expect("worker should reach idle close barrier");
+
+        // Enqueue "old" at the barrier between idle timeout and close, then allow retirement.
+        send_to_chat_worker(42, text_message("old"), &handles, &mut dispatchers);
+        idle_barrier.release();
+
+        // Hold "old"'s mock dispatch open and enqueue two more messages.
+        timeout(
+            Duration::from_secs(2),
+            dispatch_barrier.wait_until_arrived(),
+        )
+        .await
+        .expect("old message should enter dispatch");
+        send_to_chat_worker(42, text_message("later-1"), &handles, &mut dispatchers);
+        send_to_chat_worker(42, text_message("later-2"), &handles, &mut dispatchers);
+
+        // Let "old" fail with ChatGPT UsageLimit.
+        dispatch_barrier.release();
+
+        // Wait until the pause + waiting notices are delivered, staying well
+        // before the 200ms retry timer: there must be NO early provider retry!
+        timeout(Duration::from_secs(2), async {
+            while sent_texts(&telegram).len() < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("paused and waiting notices should be sent");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            asked(&sent),
+            vec![("gpt-6.3-astra".to_string(), "old".to_string())],
+            "later messages must not trigger an early provider dispatch while paused"
+        );
+
+        // Now clear the limit so the scheduled retry recovers and drains in order.
+        limited.store(false, Ordering::Release);
+        timeout(Duration::from_secs(3), async {
+            while asked(&sent).len() < 4 || sent_texts(&telegram).len() < 7 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("stopped turn and both later messages should finish in order");
+
+        assert_eq!(
+            asked(&sent),
+            vec![
+                ("gpt-6.3-astra".to_string(), "old".to_string()),
+                ("gpt-6.3-astra".to_string(), "old".to_string()),
+                ("gpt-6.3-astra".to_string(), "later-1".to_string()),
+                ("gpt-6.3-astra".to_string(), "later-2".to_string()),
+            ]
+        );
+        stop_chat_workers(dispatchers, &handles.workers).await;
+    }
+
+    #[tokio::test]
+    async fn reaping_handoff_usage_pause_handles_reset_cleanly() {
+        let telegram = telegram_mock_with_offer_ids(30);
+        let provider = MockHttpServer::start(Vec::new());
+        let (mut handles, _limited, sent) = plan_handles(&telegram, &provider).await;
+        handles.worker_hooks =
+            WorkerTestHooks::with_timeouts(Duration::from_millis(20), Duration::from_secs(60));
+
+        let dispatch_barrier = TestBarrier::new();
+        let dispatch_barrier_clone = Arc::clone(&dispatch_barrier);
+        let base_dispatch = handles.dispatch.clone();
+        handles.dispatch = Arc::new(move |model, request| {
+            let barrier = Arc::clone(&dispatch_barrier_clone);
+            let base = base_dispatch.clone();
+            Box::pin(async move {
+                barrier.arrive_and_wait().await;
+                base(model, request).await
+            })
+        });
+
+        let mut dispatchers = BTreeMap::new();
+        let idle_barrier = TestBarrier::new();
+        handles
+            .worker_hooks
+            .arm_before_idle_close(Arc::clone(&idle_barrier));
+        send_to_chat_worker(42, text_message("/id"), &handles, &mut dispatchers);
+        timeout(Duration::from_secs(2), idle_barrier.wait_until_arrived())
+            .await
+            .expect("worker should reach idle close barrier");
+
+        send_to_chat_worker(42, text_message("old"), &handles, &mut dispatchers);
+        idle_barrier.release();
+
+        timeout(
+            Duration::from_secs(2),
+            dispatch_barrier.wait_until_arrived(),
+        )
+        .await
+        .expect("old should enter dispatch");
+        send_to_chat_worker(42, text_message("later-1"), &handles, &mut dispatchers);
+        send_to_chat_worker(42, text_message("later-2"), &handles, &mut dispatchers);
+        dispatch_barrier.release();
+
+        timeout(Duration::from_secs(2), async {
+            while sent_texts(&telegram).len() < 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("paused and waiting notices should be sent");
+
+        send_to_chat_worker(42, text_message("/new"), &handles, &mut dispatchers);
+        timeout(Duration::from_secs(2), async {
+            while !sent_texts(&telegram)
+                .iter()
+                .any(|text| text.contains("and 2 later messages were dropped"))
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("reset should drop the stopped turn and both held messages");
+        assert_eq!(asked(&sent).len(), 1);
+        stop_chat_workers(dispatchers, &handles.workers).await;
+    }
+
+    #[tokio::test]
+    async fn reaping_handoff_cancels_draining_work_on_deny_removal_and_migration() {
+        let telegram = telegram_mock_with_offer_ids(30);
+        let provider = MockHttpServer::start(Vec::new());
+        let mut handles = mock_handles(&telegram, &provider);
+        handles.worker_hooks =
+            WorkerTestHooks::with_timeouts(Duration::from_millis(20), Duration::from_secs(60));
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let entered = TestBarrier::new();
+        let entered_clone = Arc::clone(&entered);
+        let aborted_flag = Arc::new(AtomicBool::new(false));
+        let aborted_clone = Arc::clone(&aborted_flag);
+        let dispatched = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let dispatched_clone = Arc::clone(&dispatched);
+        handles.dispatch = Arc::new(move |_, request| {
+            let text = request
+                .input
+                .iter()
+                .find_map(|part| match part {
+                    ContentPart::Text { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            dispatched_clone.lock().unwrap().push(text);
+            let entered = Arc::clone(&entered_clone);
+            let aborted = Arc::clone(&aborted_clone);
+            Box::pin(async move {
+                let _guard = DropFlag(aborted);
+                entered.arrive_and_wait().await;
+                Ok(ChatResponse {
+                    text: "should never finish".to_string(),
+                    ..ChatResponse::default()
+                })
+            })
+        });
+
+        let mut dispatchers = BTreeMap::new();
+        let idle_barrier = TestBarrier::new();
+        handles
+            .worker_hooks
+            .arm_before_idle_close(Arc::clone(&idle_barrier));
+        send_to_chat_worker(42, text_message("/id"), &handles, &mut dispatchers);
+        timeout(Duration::from_secs(2), idle_barrier.wait_until_arrived())
+            .await
+            .expect("worker should reach idle close barrier");
+
+        send_to_chat_worker(42, text_message("old"), &handles, &mut dispatchers);
+        idle_barrier.release();
+
+        timeout(Duration::from_secs(2), entered.wait_until_arrived())
+            .await
+            .expect("old dispatch should start");
+        send_to_chat_worker(42, text_message("later-1"), &handles, &mut dispatchers);
+        send_to_chat_worker(42, text_message("later-2"), &handles, &mut dispatchers);
+
+        // External deny / bot removal / migration all cancel via cancel_chat_worker(..., true).
+        cancel_chat_worker(&handles.workers, 42, true);
+
+        timeout(Duration::from_secs(2), async {
+            while !aborted_flag.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("in-flight dispatch on draining worker must be aborted immediately");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            *dispatched.lock().unwrap(),
+            vec!["old".to_string()],
+            "later messages must never run after cancellation"
+        );
+        stop_chat_workers(dispatchers, &handles.workers).await;
+    }
+
+    #[tokio::test]
+    async fn enqueue_waiting_accounting_counts_exactly_once_for_fresh_normal_and_replacement_sends()
+    {
+        let telegram = telegram_mock_with_offer_ids(30);
+        let provider = MockHttpServer::start(Vec::new());
+        let mut handles = mock_handles(&telegram, &provider);
+        handles
+            .rooms
+            .lock()
+            .await
+            .get_or_default(42)
+            .settings
+            .show_cost = Some(false);
+        handles.worker_hooks =
+            WorkerTestHooks::with_timeouts(Duration::from_millis(25), Duration::from_secs(60));
+
+        let gate = Arc::new(StdMutex::new(None::<Arc<TestBarrier>>));
+        let gate_clone = Arc::clone(&gate);
+        handles.dispatch = Arc::new(move |_, request| {
+            let asked = request
+                .input
+                .iter()
+                .find_map(|part| match part {
+                    ContentPart::Text { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let barrier = gate_clone.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some(barrier) = barrier {
+                    barrier.arrive_and_wait().await;
+                }
+                Ok(ChatResponse {
+                    text: format!("ans:{asked}"),
+                    ..ChatResponse::default()
+                })
+            })
+        });
+
+        let mut dispatchers = BTreeMap::new();
+
+        // 1. Fresh send: waiting is visible before consumption and drops to 0.
+        let mut m1 = text_message("first");
+        m1.message_id = 101;
+        send_to_chat_worker(42, m1, &handles, &mut dispatchers);
+        timeout(Duration::from_secs(2), async {
+            while sent_message_bodies(&telegram).is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("first reply");
+        assert!(
+            sent_message_bodies(&telegram)[0]
+                .get("reply_parameters")
+                .is_none(),
+            "single fresh message must not quote"
+        );
+        assert!(!messages_waiting(&handles, 42));
+
+        // 2. Normal enqueue consumed immediately: waiting must never drift to 1.
+        for (i, label) in ["n1", "n2", "n3"].into_iter().enumerate() {
+            let mut m = text_message(label);
+            m.message_id = 200 + i as i64;
+            send_to_chat_worker(42, m, &handles, &mut dispatchers);
+            let expected = i + 2;
+            timeout(Duration::from_secs(2), async {
+                while sent_message_bodies(&telegram).len() < expected {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("normal reply");
+            assert!(
+                sent_message_bodies(&telegram)[expected - 1]
+                    .get("reply_parameters")
+                    .is_none(),
+                "normal message {label} must not quote when consumed immediately"
+            );
+            assert!(!messages_waiting(&handles, 42));
+        }
+
+        // 3. Let the worker genuinely retire on idle timeout, then send two messages
+        //    to the replacement worker: the first must quote, the second must not.
+        timeout(Duration::from_secs(2), async {
+            while !dispatchers.get(&42).unwrap().handle.is_finished() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("idle worker should retire");
+
+        let repl_barrier = TestBarrier::new();
+        *gate.lock().unwrap() = Some(Arc::clone(&repl_barrier));
+        let mut r1 = text_message("r1");
+        r1.message_id = 301;
+        let mut r2 = text_message("r2");
+        r2.message_id = 302;
+        // Enqueue both r1 (replacement send) and r2 before yielding so r1's
+        // consumption subtracts 1 while r2 is already queued: if r1 skipped
+        // incrementing waiting, waiting drops to 0 and r1 fails to quote.
+        send_to_chat_worker(42, r1, &handles, &mut dispatchers);
+        assert!(
+            messages_waiting(&handles, 42),
+            "replacement send must make waiting visible before consumption"
+        );
+        send_to_chat_worker(42, r2, &handles, &mut dispatchers);
+        timeout(Duration::from_secs(2), repl_barrier.wait_until_arrived())
+            .await
+            .expect("replacement message r1 should enter dispatch");
+        assert!(
+            messages_waiting(&handles, 42),
+            "r2 waiting behind r1 must remain visible after r1 is consumed"
+        );
+        repl_barrier.release();
+
+        timeout(Duration::from_secs(2), async {
+            while sent_message_bodies(&telegram).len() < 6 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("both replacement replies");
+
+        let bodies = sent_message_bodies(&telegram);
+        assert_eq!(
+            bodies[4]["reply_parameters"]["message_id"],
+            serde_json::json!(301),
+            "r1 must quote because r2 waited behind it"
+        );
+        assert!(
+            bodies[5].get("reply_parameters").is_none(),
+            "r2 must not quote once queue is empty"
+        );
+        assert!(!messages_waiting(&handles, 42));
+        stop_chat_workers(dispatchers, &handles.workers).await;
     }
 
     fn test_model(wire_format: WireFormat) -> ModelConfig {

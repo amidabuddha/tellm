@@ -30,6 +30,7 @@ pub(crate) struct Pause {
     pub(crate) model_key: String,
     pub(crate) generation: u64,
     pub(crate) next_try: Instant,
+    retry_every: Duration,
     tries: u32,
     held_notice_sent: bool,
     overflow_notice_sent: bool,
@@ -55,10 +56,18 @@ impl Pause {
             model_key,
             generation,
             next_try: Instant::now() + RETRY_EVERY,
+            retry_every: RETRY_EVERY,
             tries: 0,
             held_notice_sent: false,
             overflow_notice_sent: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_retry_every(mut self, retry_every: Duration) -> Self {
+        self.retry_every = retry_every;
+        self.next_try = Instant::now() + retry_every;
+        self
     }
 
     /// Keeps a message until the pause ends. Returns the notice to send:
@@ -93,7 +102,7 @@ impl Pause {
         if self.tries >= MAX_TRIES {
             return AfterTry::GiveUp;
         }
-        self.next_try = Instant::now() + RETRY_EVERY;
+        self.next_try = Instant::now() + self.retry_every;
         AfterTry::Wait
     }
 
