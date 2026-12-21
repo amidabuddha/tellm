@@ -59,6 +59,22 @@
 //!   API reference); [`cited_sources`] reads them. Gemini does not take
 //!   tellm's research function: it serves as a research model, never as the
 //!   model that calls it.
+//! - Statuses and safety blocks (checked 2026-12-21 against
+//!   aistudio.google.com, Interactions API reference, API errors, and safety
+//!   settings): `completed` returns the reply as usual; `incomplete` keeps
+//!   safe partial text/images and `usage` with [`INCOMPLETE_NOTE`] on the
+//!   user-facing text only (never inside opaque `turn_items`), and fails
+//!   without storing anything when empty or when a safety error is reported;
+//!   `failed` returns [`ProviderError::Refusal`] on documented safety block
+//!   codes and [`ProviderError::Api`] otherwise; `cancelled` returns
+//!   [`ProviderError::Api`]; follow-up states (`in_progress`,
+//!   `requires_action`, `requires_continuation`, `queued`, or unknown) return
+//!   [`ProviderError::Unsupported`]. On the HTTP 400 error path, documented
+//!   safety blocks (`safety`, `jailbreak`, `prohibited_content`, `blocklist`,
+//!   `recitation`, `spii`, `image_safety`, `image_prohibited_content`,
+//!   `image_recitation`, or the documented `Input blocked:` prefix without a
+//!   non-safety string error code) map to [`ProviderError::Refusal`]; all
+//!   other HTTP 400 errors stay [`ProviderError::Api`].
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -79,6 +95,14 @@ pub const PROVIDER_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 /// Gemini 4 Carbon and Argon; Gemini 4 Neon and Hydrogen also take "xhigh"
 /// (checked 2026-11-27), which their config sets as `max_effort`.
 pub const DEFAULT_MAX_EFFORT: &str = "high";
+/// Appended to a partial `status: "incomplete"` reply. Like
+/// `tellm_core::CUT_OFF_NOTE`, only the user sees it: stored `turn_items`
+/// keep the provider's raw `steps` verbatim.
+pub const INCOMPLETE_NOTE: &str = "\n\n(Reply cut off before it finished.)";
+/// Error message for a `status: "incomplete"` reply that returned neither
+/// usable text nor an image and no more specific error detail.
+pub const INCOMPLETE_BEFORE_TEXT: &str =
+    "the reply stopped before any answer text (Gemini interaction was incomplete)";
 
 #[derive(Clone)]
 pub struct Gemini {
@@ -188,14 +212,63 @@ impl Provider for Gemini {
             .unwrap_or_default();
 
         let status = response_body.get("status").and_then(Value::as_str);
-        if status.is_some_and(|status| status != "completed") {
-            return Err(ProviderError::Unsupported(format!(
-                "Gemini interaction status {status:?} requires unsupported follow-up handling"
-            )));
+        let mut text = extract_text(&steps);
+        let images = extract_images(&steps);
+
+        match status {
+            None | Some("completed") => {}
+            Some("incomplete") => {
+                if let Some(refusal) = interaction_safety_refusal(&response_body) {
+                    return Err(ProviderError::Refusal(refusal));
+                }
+                if text.trim().is_empty() && images.is_empty() {
+                    let message = match interaction_error_summary(&response_body) {
+                        Some(detail) => format!(
+                            "the reply stopped before any answer text (Gemini interaction incomplete: {detail})"
+                        ),
+                        None => INCOMPLETE_BEFORE_TEXT.to_string(),
+                    };
+                    return Err(ProviderError::Api {
+                        status: 200,
+                        message,
+                    });
+                }
+                if text.trim().is_empty() {
+                    text = INCOMPLETE_NOTE.trim_start().to_string();
+                } else {
+                    text.push_str(INCOMPLETE_NOTE);
+                }
+            }
+            Some("failed") => {
+                if let Some(refusal) = interaction_safety_refusal(&response_body) {
+                    return Err(ProviderError::Refusal(refusal));
+                }
+                let message = match interaction_error_summary(&response_body) {
+                    Some(detail) => format!("Gemini interaction failed: {detail}"),
+                    None => "Gemini interaction failed".to_string(),
+                };
+                return Err(ProviderError::Api {
+                    status: 200,
+                    message,
+                });
+            }
+            Some("cancelled") => {
+                let message = match interaction_error_summary(&response_body) {
+                    Some(detail) => format!("Gemini interaction was cancelled: {detail}"),
+                    None => "Gemini interaction was cancelled".to_string(),
+                };
+                return Err(ProviderError::Api {
+                    status: 200,
+                    message,
+                });
+            }
+            Some(other) => {
+                return Err(ProviderError::Unsupported(format!(
+                    "Gemini interaction status {other:?} requires unsupported follow-up handling"
+                )));
+            }
         }
 
-        let text = extract_text(&steps);
-        let images = extract_images(&steps);
         let usage = usage_from_response(&response_body);
         let mut turn_items = Vec::with_capacity(1 + steps.len());
         turn_items.push(user_step);
@@ -276,10 +349,7 @@ impl Gemini {
 
         match read_provider_response(response).await? {
             ProviderReply::Success(body) => Ok(body),
-            ProviderReply::Error { status, body } => Err(ProviderError::Api {
-                status,
-                message: api_error_message(&body),
-            }),
+            ProviderReply::Error { status, body } => Err(api_error(status, &body)),
         }
     }
 }
@@ -447,17 +517,173 @@ fn extract_images(steps: &[Value]) -> Vec<GeneratedImage> {
         .collect()
 }
 
-/// Error messages pass through as [`ProviderError::Api`]. Google's API
-/// error codes include none for input over the model's context window
-/// (checked 2026-11-19 against ai.google.dev, API errors), so tellm does not
-/// guess one from the message.
+/// Turns an HTTP error response into a [`ProviderError`]. Documented Gemini
+/// safety blocks on HTTP 400 become [`ProviderError::Refusal`] (checked
+/// 2026-12-21 against aistudio.google.com, safety settings and API errors).
+/// Other HTTP 400s (such as `invalid_request`, `failed_precondition`, or
+/// generic `INVALID_ARGUMENT`) and all non-400 errors stay
+/// [`ProviderError::Api`]. Google's API error codes include none for input
+/// over the model's context window (checked 2026-11-19 against ai.google.dev,
+/// API errors), so tellm does not guess one from the message.
+fn api_error(status: u16, body: &Value) -> ProviderError {
+    if status == 400 {
+        let error_object = body.get("error").unwrap_or(body);
+        if let Some(refusal) = safety_refusal_from_error_object(error_object) {
+            return ProviderError::Refusal(refusal);
+        }
+    }
+    ProviderError::Api {
+        status,
+        message: api_error_message(body),
+    }
+}
+
 fn api_error_message(body: &Value) -> String {
     body.get("error")
         .and_then(|error| error.get("message"))
         .and_then(Value::as_str)
-        .or_else(|| body.get("message").and_then(Value::as_str))
+        .filter(|message| !message.trim().is_empty())
+        .or_else(|| {
+            body.get("message")
+                .and_then(Value::as_str)
+                .filter(|message| !message.trim().is_empty())
+        })
+        .or_else(|| {
+            body.get("error")
+                .and_then(|error| error.get("code"))
+                .and_then(Value::as_str)
+                .filter(|code| !code.trim().is_empty())
+        })
         .unwrap_or("unknown Gemini API error")
         .to_string()
+}
+
+/// Collects structured error objects attached to an Interaction response
+/// (`errors: [...]` per the Interactions API reference, plus singular `error`
+/// if present).
+fn interaction_errors(body: &Value) -> Vec<&Value> {
+    let mut errors = Vec::new();
+    if let Some(list) = body.get("errors").and_then(Value::as_array) {
+        errors.extend(list.iter().filter(|entry| entry.is_object()));
+    }
+    match body.get("error") {
+        Some(entry) if entry.is_object() => errors.push(entry),
+        Some(list) if list.is_array() => {
+            if let Some(items) = list.as_array() {
+                errors.extend(items.iter().filter(|entry| entry.is_object()));
+            }
+        }
+        _ => {}
+    }
+    errors
+}
+
+fn interaction_safety_refusal(body: &Value) -> Option<String> {
+    interaction_errors(body)
+        .into_iter()
+        .find_map(safety_refusal_from_error_object)
+}
+
+fn interaction_error_summary(body: &Value) -> Option<String> {
+    let parts: Vec<String> = interaction_errors(body)
+        .into_iter()
+        .filter_map(|entry| {
+            let message = entry
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|message| !message.is_empty());
+            let code = entry
+                .get("code")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|code| !code.is_empty());
+            match (message, code) {
+                (Some(message), Some(code)) if !message.contains(code) => {
+                    Some(format!("{message} ({code})"))
+                }
+                (Some(message), _) => Some(message.to_string()),
+                (None, Some(code)) => Some(code.to_string()),
+                (None, None) => None,
+            }
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+/// Matches a Gemini error object against documented safety/policy block
+/// signals (checked 2026-12-21 against aistudio.google.com, safety settings
+/// and API errors):
+/// - string `error.code` in the documented safety block code set
+/// - `error.details[].reason` (Google RPC `ErrorInfo`) in that same set
+/// - when `error.code` is absent or numeric (not an explicit non-safety string
+///   code like `invalid_request`), the documented `Input blocked:` message
+///   prefix
+fn safety_refusal_from_error_object(error: &Value) -> Option<String> {
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|message| !message.is_empty());
+
+    if let Some(code) = error.get("code").and_then(Value::as_str) {
+        if is_safety_block_code(code) {
+            return Some(
+                message
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("blocked by Gemini safety filter ({code})")),
+            );
+        }
+        return None;
+    }
+
+    if let Some(reason) = error
+        .get("details")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|detail| detail.get("reason").and_then(Value::as_str))
+        .find(|reason| is_safety_block_code(reason))
+    {
+        return Some(
+            message
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("blocked by Gemini safety filter ({reason})")),
+        );
+    }
+
+    if let Some(message) = message
+        && starts_with_ignore_ascii_case(message, "input blocked:")
+    {
+        return Some(message.to_string());
+    }
+
+    None
+}
+
+/// Documented Gemini Interactions safety and content-policy block codes
+/// (checked 2026-12-21 against aistudio.google.com, safety settings and API
+/// errors). Accepts either bare codes or URI-form codes whose final segment
+/// names one of these codes.
+fn is_safety_block_code(code: &str) -> bool {
+    let token = code.rsplit('/').next().unwrap_or(code).trim();
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "safety"
+            | "jailbreak"
+            | "prohibited_content"
+            | "blocklist"
+            | "recitation"
+            | "spii"
+            | "image_safety"
+            | "image_prohibited_content"
+            | "image_recitation"
+    )
+}
+
+fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 fn is_supported_image(media_type: &str) -> bool {

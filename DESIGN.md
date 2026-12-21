@@ -435,11 +435,24 @@ Notes:
   Gemini 4 Neon, whose Interactions thinking levels are lowercase (checked
   2026-11-27 against Google Cloud's Gemini 4 Neon developer's guide).
   Requests omit deprecated sampling parameters and end in a `user_input`
-  step, never a prefilled model turn. Long decode past 64K output tokens on
-  Gemini 4 Carbon, Neon, and Argon needs background execution or a
-  continuation token; tellm uses
-  neither, so a reply that stops early comes back with a non-completed status
-  and is reported as unsupported follow-up handling.
+  step, never a prefilled model turn. Interaction statuses and safety blocks
+  are handled by state (checked 2026-12-21 against aistudio.google.com,
+  Interactions API reference, API errors, and safety settings): `completed`
+  returns the reply as usual; `incomplete` preserves safe partial text or
+  images and `usage` with a closing cutoff note on the user-facing text only
+  (kept out of opaque `turn_items`), fails without storing anything when
+  empty, and refuses when a safety error is reported; `failed` becomes a
+  refusal on documented safety block codes and an API error otherwise;
+  `cancelled` becomes an API error; follow-up states that need polling,
+  tool actions, or a continuation token (`in_progress`, `requires_action`,
+  `requires_continuation`, `queued`, or unknown, including long decode past
+  64K output tokens on Gemini 4 Carbon, Neon, and Argon) are reported as
+  unsupported follow-up handling. On the HTTP 400 error path, documented
+  safety blocks (`safety`, `jailbreak`, `prohibited_content`, `blocklist`,
+  `recitation`, `spii`, `image_safety`, `image_prohibited_content`,
+  `image_recitation`, or the documented `Input blocked:` prefix without a
+  non-safety string error code) become `ProviderError::Refusal`; arbitrary
+  HTTP 400 errors stay ordinary API errors.
   Raw response `steps` are replayed through `turn_items`
   verbatim, including `thought` and Google Search call/result signatures.
   Web search is `tools: [{type:"google_search",
