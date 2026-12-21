@@ -174,6 +174,7 @@ impl Provider for Compat {
         }
 
         let mut text = extract_text(&message);
+        let mut incomplete = false;
         // Checked 2026-11-27 against developers.openai.com (chat completions
         // reference): `finish_reason: "length"` means the token limit was
         // reached. tellm sends no limit, so it is the server's own or the
@@ -185,6 +186,7 @@ impl Provider for Compat {
                     message: OUTPUT_LIMIT_BEFORE_TEXT.to_string(),
                 });
             }
+            incomplete = true;
             text.push_str(CUT_OFF_NOTE);
         }
         let usage = usage_from_response(
@@ -197,6 +199,7 @@ impl Provider for Compat {
             turn_items: vec![user_message, message],
             usage,
             research_calls: Vec::new(),
+            incomplete,
         })
     }
 }

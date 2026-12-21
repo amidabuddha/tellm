@@ -947,6 +947,7 @@ mod tests {
             turn_items: vec![serde_json::json!({ "type": "reasoning", "id": "rs_1" })],
             usage: None,
             research_calls: Vec::new(),
+            incomplete: false,
         };
         let image = || GeneratedImage {
             media_type: "image/png".to_string(),

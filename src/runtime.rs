@@ -3482,7 +3482,9 @@ where
     let mut sent = turns.len();
     loop {
         let result = send(request.clone()).await.and_then(|response| {
-            if response.text.trim().is_empty() {
+            if response.incomplete {
+                Err(summary::INCOMPLETE_SUMMARY_ERROR.to_string().into())
+            } else if response.text.trim().is_empty() {
                 Err(summary::EMPTY_SUMMARY_ERROR.to_string().into())
             } else {
                 Ok(response)
@@ -7776,6 +7778,7 @@ mod tests {
             turn_items: Vec::new(),
             usage: None,
             research_calls: Vec::new(),
+            incomplete: false,
         }
     }
 
@@ -10039,6 +10042,7 @@ mod tests {
                         ..Default::default()
                     }),
                     research_calls: Vec::new(),
+                    incomplete: false,
                 })
             })
         });
@@ -10106,6 +10110,7 @@ mod tests {
                         ..Default::default()
                     }),
                     research_calls: Vec::new(),
+                    incomplete: false,
                 })
             })
         });
@@ -10726,6 +10731,266 @@ mod tests {
             body["provider"],
             serde_json::json!({ "order": ["Anthropic"] })
         );
+    }
+
+    #[tokio::test]
+    async fn incomplete_summary_keeps_conversation_intact_across_providers() {
+        // 1. Gemini incomplete image-only summary, incomplete text summary, then
+        //    a completed summary whose text legitimately mentions the cutoff note.
+        let gemini_incomplete_image = MockResponse::json(
+            200,
+            serde_json::json!({
+                "status": "incomplete",
+                "steps": [{
+                    "type": "model_output",
+                    "content": [{ "type": "image", "mime_type": "image/png", "data": "PARTIALPNG" }]
+                }],
+                "usage": { "total_input_tokens": 50, "total_output_tokens": 20 }
+            }),
+        );
+        let gemini_incomplete_text = MockResponse::json(
+            200,
+            serde_json::json!({
+                "status": "incomplete",
+                "steps": [{
+                    "type": "model_output",
+                    "content": [{ "type": "text", "text": "The first half of the summary" }]
+                }],
+                "usage": { "total_input_tokens": 60, "total_output_tokens": 25 }
+            }),
+        );
+        let gemini_followup_after_incomplete = MockResponse::json(
+            200,
+            serde_json::json!({
+                "status": "completed",
+                "steps": [{
+                    "type": "model_output",
+                    "content": [{ "type": "text", "text": "Still in original chat." }]
+                }]
+            }),
+        );
+        let gemini_completed_summary = MockResponse::json(
+            200,
+            serde_json::json!({
+                "status": "completed",
+                "steps": [{
+                    "type": "model_output",
+                    "content": [{
+                        "type": "text",
+                        "text": "- Discussed the note (Reply cut off before it finished.)"
+                    }]
+                }]
+            }),
+        );
+        let gemini_after_completed_summary = MockResponse::json(
+            200,
+            serde_json::json!({
+                "status": "completed",
+                "steps": [{
+                    "type": "model_output",
+                    "content": [{ "type": "text", "text": "Carried over." }]
+                }]
+            }),
+        );
+        let telegram = telegram_mock();
+        let provider = MockHttpServer::start(vec![
+            gemini_incomplete_image,
+            gemini_incomplete_text,
+            gemini_followup_after_incomplete,
+            gemini_completed_summary,
+            gemini_after_completed_summary,
+        ]);
+        let handles = mock_handles(&telegram, &provider);
+        let env_secret = "TELLM_TEST_GEMINI_SUMMARY_KEY";
+        // Safe test-local env secret override for Gemini API key lookup.
+        unsafe { std::env::set_var(env_secret, "test-gemini-key") };
+        {
+            let mut config = handles.config.lock().await;
+            let mut model = test_model(WireFormat::Gemini);
+            model.model_name = "gemini-4-carbon".to_string();
+            model.base_url = Some(provider.base_url().to_string());
+            model.api_key_secret = Some("test_gemini_summary_key".to_string());
+            config.models.insert("local".to_string(), model);
+        }
+        let existing_turn = vec![
+            serde_json::json!({
+                "type": "user_input",
+                "content": [{ "type": "text", "text": "Keep this important fact." }]
+            }),
+            serde_json::json!({
+                "type": "model_output",
+                "content": [{ "type": "text", "text": "Remembered." }]
+            }),
+        ];
+        handles
+            .rooms
+            .lock()
+            .await
+            .get_or_default(42)
+            .append_turn(WireFormat::Gemini, existing_turn.clone());
+        let cancelled = AtomicBool::new(false);
+
+        // Incomplete image-only summary: must keep history and carry no summary.
+        handle_allowed_message(42, text_message("/summary"), &handles, &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(provider.requests().len(), 1);
+        {
+            let rooms = handles.rooms.lock().await;
+            let room = rooms.get(42).unwrap();
+            assert_eq!(
+                room.history, existing_turn,
+                "incomplete image summary must not clear original history"
+            );
+            assert_eq!(
+                room.summary, None,
+                "cutoff notice must not become room summary"
+            );
+        }
+        assert_eq!(
+            sent_texts(&telegram).last().unwrap(),
+            &summary::failed_reply(summary::INCOMPLETE_SUMMARY_ERROR),
+            "user must be told the summary was cut off and the conversation continues unchanged"
+        );
+
+        // Incomplete text summary: must keep history and carry no summary.
+        handle_allowed_message(42, text_message("/summary"), &handles, &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(provider.requests().len(), 2);
+        {
+            let rooms = handles.rooms.lock().await;
+            let room = rooms.get(42).unwrap();
+            assert_eq!(
+                room.history, existing_turn,
+                "incomplete text summary must not clear original history"
+            );
+            assert_eq!(room.summary, None);
+        }
+
+        // Next ordinary turn must still carry the original history and NO carried summary.
+        handle_model_message(42, text_message("Follow up"), &handles, &cancelled)
+            .await
+            .unwrap();
+        let followup_req = provider.requests()[2].json_body();
+        assert!(
+            followup_req.get("system_instruction").is_none(),
+            "no summary system_instruction should exist after incomplete summaries: {followup_req}"
+        );
+        assert_eq!(followup_req["input"][0], existing_turn[0]);
+        assert_eq!(followup_req["input"][1], existing_turn[1]);
+
+        // Completed summary (even when text mentions the cutoff phrase) must succeed.
+        handle_allowed_message(42, text_message("/summary"), &handles, &cancelled)
+            .await
+            .unwrap();
+        handle_model_message(42, text_message("Next chat"), &handles, &cancelled)
+            .await
+            .unwrap();
+        let next_chat_req = provider.requests()[4].json_body();
+        assert_eq!(
+            next_chat_req["system_instruction"],
+            summary::prompt_block("- Discussed the note (Reply cut off before it finished.)")
+        );
+        assert_eq!(next_chat_req["input"].as_array().unwrap().len(), 1);
+        unsafe { std::env::remove_var(env_secret) };
+
+        // 2. Same protection on Responses, Anthropic, and Compat.
+        let other_cases = [
+            (
+                "responses",
+                WireFormat::Responses,
+                MockResponse::json(
+                    200,
+                    serde_json::json!({
+                        "status": "incomplete",
+                        "incomplete_details": { "reason": "max_output_tokens" },
+                        "output": [{
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{ "type": "output_text", "text": "Partial Responses summary" }]
+                        }]
+                    }),
+                ),
+            ),
+            (
+                "anthropic",
+                WireFormat::Anthropic,
+                MockResponse::json(
+                    200,
+                    serde_json::json!({
+                        "stop_reason": "max_tokens",
+                        "content": [{ "type": "text", "text": "Partial Anthropic summary" }]
+                    }),
+                ),
+            ),
+            (
+                "compat",
+                WireFormat::Compat,
+                MockResponse::json(
+                    200,
+                    serde_json::json!({
+                        "choices": [{
+                            "finish_reason": "length",
+                            "message": { "role": "assistant", "content": "Partial Compat summary" }
+                        }]
+                    }),
+                ),
+            ),
+        ];
+
+        for (label, wire_format, mock_reply) in other_cases {
+            let tg = telegram_mock();
+            let srv = MockHttpServer::start(vec![mock_reply]);
+            let h = mock_handles(&tg, &srv);
+            let env_var = format!(
+                "TELLM_TEST_INCOMPLETE_SUMMARY_{}",
+                label.to_ascii_uppercase()
+            );
+            unsafe { std::env::set_var(&env_var, "test-key") };
+            {
+                let mut config = h.config.lock().await;
+                let mut model = test_model(wire_format);
+                model.model_name = "test-model".to_string();
+                model.base_url = Some(if wire_format == WireFormat::Anthropic {
+                    srv.base_url().to_string()
+                } else {
+                    format!("{}/v1", srv.base_url())
+                });
+                model.api_key_secret = if wire_format == WireFormat::Compat {
+                    None
+                } else {
+                    Some(format!("test_incomplete_summary_{label}"))
+                };
+                config.models.insert("local".to_string(), model);
+            }
+            let turn = compat_turn("Original question", "Original answer");
+            h.rooms
+                .lock()
+                .await
+                .get_or_default(42)
+                .append_turn(wire_format, turn.clone());
+
+            handle_allowed_message(42, text_message("/summary"), &h, &cancelled)
+                .await
+                .unwrap();
+            unsafe { std::env::remove_var(&env_var) };
+
+            let rooms = h.rooms.lock().await;
+            let room = rooms.get(42).unwrap();
+            assert_eq!(
+                room.history, turn,
+                "{label}: incomplete summary must leave original history intact"
+            );
+            assert_eq!(
+                room.summary, None,
+                "{label}: incomplete summary must not set room.summary"
+            );
+            assert_eq!(
+                room.cost.replies, 0,
+                "{label}: failed incomplete summary must not count toward chat cost"
+            );
+        }
     }
 
     fn test_model(wire_format: WireFormat) -> ModelConfig {

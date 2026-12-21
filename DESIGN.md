@@ -88,8 +88,12 @@ The core model is deliberately minimal — only what is common across providers:
   before; a request that only answers calls has no `input` (§ Research)
 
 Each `ChatResponse` also carries the reply's `usage`, normalized as described
-in § Usage and cost, and its `research_calls`: a reply with any is not
-finished, and the runtime answers them and continues the turn.
+in § Usage and cost, its `research_calls` (a reply with any is not finished,
+and the runtime answers them and continues the turn), and an `incomplete`
+flag set by the provider crate whenever the reply was cut off before
+finishing. Ordinary turns still deliver partial content with a closing note;
+callers that require a complete result (such as `/summary`) reject
+`incomplete` responses without relying on display-text matching.
 
 ### Opaque provider state
 
@@ -823,6 +827,11 @@ calls a billing API and never fetches prices.
   model's maximum context length rather than what Ollama loads into memory;
   check the actual loaded context window (`ollama ps` / `GET /api/ps`)
   before choosing a `summary_tokens` value.
+- A summary that fails — including one the provider returned empty or
+  marked `incomplete` (cut off before finishing on any wire format) —
+  leaves the original conversation, history, and cost intact and tells the
+  user so, without making extra provider calls or storing a local cutoff
+  notice as the next conversation's summary; `/summary` tries again.
 - When the provider says a summary request is over the model's context
   window (see Notes in § Unified parameter set), the request is sent again
   with the older half of the turns left out, until it fits or a single turn

@@ -208,6 +208,7 @@ where
                     turn_items,
                     usage: usage.filter(|_| usage_known),
                     research_calls: Vec::new(),
+                    incomplete: response.incomplete,
                 },
                 research: spend,
             }));

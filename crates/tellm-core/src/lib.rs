@@ -259,6 +259,12 @@ pub struct ChatResponse {
     /// turn can be stored, because a call without its answer makes every
     /// later request of the conversation fail.
     pub research_calls: Vec<research::ResearchCall>,
+    /// Whether the provider stopped the reply before it finished (such as
+    /// hitting an output limit, context window, or `status: "incomplete"`).
+    /// Ordinary replies still show their partial content with a closing note;
+    /// callers that require a finished result (such as `/summary`) check this
+    /// flag rather than inspecting display text.
+    pub incomplete: bool,
 }
 
 /// The one function tellm offers a model (DESIGN.md § Research): a request

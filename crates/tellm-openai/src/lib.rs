@@ -299,9 +299,11 @@ impl Provider for Responses {
 
         let mut text = extract_text(&output);
         let images = extract_images(&output);
+        let mut incomplete = false;
         if research_calls.is_empty()
             && let Some(note) = incomplete_note(&response_body, &text, &images)?
         {
+            incomplete = true;
             text.push_str(note);
         }
         let usage = responses_usage(&response_body, &output, !is_xai && !is_meta);
@@ -316,6 +318,7 @@ impl Provider for Responses {
             turn_items,
             usage,
             research_calls,
+            incomplete,
         })
     }
 }

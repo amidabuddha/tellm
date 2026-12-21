@@ -226,6 +226,7 @@ impl Provider for Gemini {
         let status = response_body.get("status").and_then(Value::as_str);
         let mut text = extract_text(&steps);
         let images = extract_images(&steps);
+        let mut incomplete = false;
 
         match status {
             None | Some("completed") => {}
@@ -245,6 +246,7 @@ impl Provider for Gemini {
                         message,
                     });
                 }
+                incomplete = true;
                 if text.trim().is_empty() {
                     text = INCOMPLETE_NOTE.trim_start().to_string();
                 } else {
@@ -292,6 +294,7 @@ impl Provider for Gemini {
             turn_items,
             usage,
             research_calls: Vec::new(),
+            incomplete,
         })
     }
 }

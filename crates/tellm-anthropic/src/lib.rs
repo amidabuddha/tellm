@@ -386,6 +386,7 @@ impl Provider for Anthropic {
                     turn_items,
                     usage,
                     research_calls: calls,
+                    incomplete: false,
                 });
             }
 
@@ -419,6 +420,7 @@ impl Provider for Anthropic {
                 turn_items,
                 usage,
                 research_calls: Vec::new(),
+                incomplete: cut_off || context_full,
             });
         }
 

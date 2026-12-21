@@ -147,6 +147,8 @@ pub const NOTHING_TO_SUMMARIZE_IN_MESSAGE_MODE: &str = "Nothing to summarize: in
 
 /// Error text for a summary reply without text.
 pub const EMPTY_SUMMARY_ERROR: &str = "the model returned no summary text";
+/// Error text for a summary reply the provider stopped before finishing.
+pub const INCOMPLETE_SUMMARY_ERROR: &str = "the summary was cut off before it finished";
 
 /// The system-prompt block of a conversation that continues from a summary.
 pub fn prompt_block(summary: &str) -> String {

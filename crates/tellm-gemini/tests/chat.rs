@@ -680,6 +680,7 @@ async fn completed_reply_replays_verbatim_steps_into_the_next_request() {
     };
     let first_res = client(&mock).chat(&first_req).await.unwrap();
     assert_eq!(first_res.text, "Completed answer.");
+    assert!(!first_res.incomplete);
     let usage = first_res.usage.unwrap();
     assert_eq!(usage.input_tokens, 60);
     assert_eq!(usage.cached_input_tokens, 20);
@@ -787,6 +788,7 @@ async fn incomplete_reply_with_partial_text_preserves_output_usage_and_clean_rep
     };
     let first_res = client(&mock).chat(&first_req).await.unwrap();
 
+    assert!(first_res.incomplete);
     assert_eq!(
         first_res.text,
         format!("The first half of the answer{INCOMPLETE_NOTE}")
@@ -879,6 +881,7 @@ async fn incomplete_reply_with_partial_image_preserves_image_usage_and_clean_rep
     };
     let first_res = client(&mock).chat(&first_req).await.unwrap();
 
+    assert!(first_res.incomplete);
     assert_eq!(first_res.text, INCOMPLETE_NOTE.trim_start());
     assert_eq!(first_res.images.len(), 1);
     assert_eq!(first_res.images[0].media_type, "image/png");
