@@ -1144,23 +1144,33 @@ calls a billing API and never fetches prices.
   implementation's error-marker list apply only on explicit 4xx formatting
   or method rejections (never on rate limits, timeouts, or 5xx). Choices
   (the model picker, a group's private or shared marking, the summary
-  offer) are buttons under the message (see Buttons below), falling back
-  to text only on explicit 400 markup rejection. Non-2xx Telegram HTTP
-  responses are parsed for structured `error_code`, `description`, and
-  `parameters.retry_after` (checked 2026-12-21 against
+  offer) and reply prompts fall back to plainer text only on explicit HTTP
+  400 Bad Request descriptions naming the keyboard, button, markup, or
+  prompt fields (checked 2026-12-21 against core.telegram.org/bots/api),
+  never on unrelated 400s, rate limits, timeouts, or 5xx. Non-2xx Telegram
+  HTTP responses are parsed for structured `error_code`, `description`,
+  and `parameters.retry_after` (checked 2026-12-21 against
   core.telegram.org/bots/api#making-requests and #responseparameters). On
   explicit HTTP 429 flood control with a bounded `retry_after` (up to
   30s, at most 3 retries), tellm honors the server wait with cancellable
   retries of only the rejected part, preserving topic routing, reply
-  metadata, and attachment order; longer waits fail immediately. Timeout,
-  5xx, and malformed-body failures are reported as uncertain delivery
-  without replaying earlier parts, falling back, or re-running the model,
-  while committed history and cost remain recorded once. A post-reply
-  summary offer failure is logged without turning an already-delivered
-  reply into a delivery error. Generated images preserve their
-  provider MIME type when uploaded. Telegram transport and API errors strip
-  token-bearing request URLs and redact any echoed bot token before the error can
-  reach logs or operator-facing output.
+  metadata, and attachment order; longer waits fail immediately. Terminal
+  `reset` clears all in-memory histories and suppresses unstarted send
+  attempts and sleeping 429 retries for pre-reset replies, summaries, and
+  summary offers without aborting chat workers or disturbing queued
+  Telegram command order. Timeout, 5xx, and malformed-body failures are
+  reported as uncertain delivery without replaying earlier parts, falling
+  back, or re-running the model, while committed history and cost remain
+  recorded once. Partial delivery failures across text chunks or media
+  parts report that part of the reply had already been sent without
+  claiming an exact part count, and shared-group standalone delivery
+  errors state that the reply is not saved to chat history rather than
+  claiming saved history. A post-reply summary offer failure is logged
+  without turning an already-delivered reply into a delivery error.
+  Generated images preserve their provider MIME type when uploaded.
+  Telegram transport and API errors strip token-bearing request URLs and
+  redact any echoed bot token before the error can reach logs or
+  operator-facing output.
 - Shutdown (terminal `exit`/`quit`, Telegram `/shutdown`, SIGINT/SIGTERM)
   stops polling, marks every room worker cancelled, aborts and joins them, and
   only then performs Ollama unload/child cleanup. Draining provider turns could

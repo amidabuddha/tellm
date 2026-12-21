@@ -102,6 +102,10 @@ struct RuntimeHandles {
     dispatch: Dispatcher,
     /// Reads and writes secrets through the secret facade (mockable in tests).
     secrets: RuntimeSecrets,
+    /// Monotonic counter incremented under the `rooms` lock on terminal
+    /// `reset`, suppressing unstarted retries for pre-reset sends without
+    /// cancelling chat workers or reordering queued Telegram commands.
+    reset_epoch: Arc<tokio::sync::watch::Sender<u64>>,
     #[cfg(test)]
     worker_hooks: Arc<WorkerTestHooks>,
 }
@@ -264,6 +268,16 @@ impl RuntimeHandles {
             user_id: self.bot_user_id,
             username: self.bot_username.as_deref(),
         }
+    }
+
+    /// Clears every room's in-memory history and bumps `reset_epoch` while
+    /// holding the `rooms` lock so any pre-reset delivery subscribed under
+    /// that lock immediately suppresses unstarted retries.
+    async fn reset_all_histories(&self) {
+        let mut rooms = self.rooms.lock().await;
+        rooms.reset_all_history();
+        self.reset_epoch
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     }
 }
 
@@ -786,6 +800,7 @@ impl Runtime {
             menus: Arc::default(),
             dispatch: provider_dispatcher(),
             secrets: RuntimeSecrets::default(),
+            reset_epoch: Arc::new(tokio::sync::watch::channel(0).0),
             #[cfg(test)]
             worker_hooks: Arc::default(),
         };
@@ -842,7 +857,7 @@ impl Runtime {
                 command = self.terminal_rx.recv(), if terminal_controls_open => {
                     match command {
                         Some(TerminalCommand::Reset) => {
-                            self.rooms.lock().await.reset_all_history();
+                            handles.reset_all_histories().await;
                             log::info!(target: "tellm::terminal", "all in-memory chat histories cleared; room settings kept");
                         }
                         Some(TerminalCommand::Shutdown) => {
@@ -3075,9 +3090,9 @@ async fn run_model_turn(
             }
             // The cost joins the room's total only with the turn it paid for,
             // so a reply dropped by a reset never counts toward the new chat.
-            let committed = {
+            let (committed, reset_rx) = {
                 let mut rooms = handles.rooms.lock().await;
-                rooms.get_mut(chat_id).and_then(|room| match kind {
+                let committed = rooms.get_mut(chat_id).and_then(|room| match kind {
                     TurnKind::Conversation => room
                         .append_turn_if_generation(
                             prepared.generation,
@@ -3107,10 +3122,14 @@ async fn run_model_turn(
                             None,
                         )
                     }),
-                })
+                });
+                let reset_rx = committed.is_some().then(|| handles.reset_epoch.subscribe());
+                (committed, reset_rx)
             };
-            match committed {
-                Some(cost_line) if worker_can_reply(chat_id, handles, cancelled).await => {
+            match (committed, reset_rx) {
+                (Some(cost_line), Some(reset_rx))
+                    if worker_can_reply(chat_id, handles, cancelled).await =>
+                {
                     // In a shared group the answer shows whose question it
                     // answers; elsewhere only when newer messages wait, so
                     // it is clear which one it answers.
@@ -3123,9 +3142,26 @@ async fn run_model_turn(
                     } else {
                         Target::from(chat_id)
                     };
-                    let delivered =
-                        model_turn::send_response(&handles.telegram, target, response, cost_line)
-                            .await;
+                    let storage = match kind {
+                        TurnKind::Conversation => model_turn::ReplyStorage::Saved,
+                        TurnKind::Standalone => model_turn::ReplyStorage::Standalone,
+                    };
+                    let delivery_telegram = handles.telegram.with_retry_cancel(reset_rx);
+                    let delivered = model_turn::send_response(
+                        &delivery_telegram,
+                        target,
+                        response,
+                        cost_line,
+                        storage,
+                    )
+                    .await;
+                    if matches!(delivered, Err(model_turn::DeliveryError::Suppressed)) {
+                        return Ok(MessageOutcome::Superseded);
+                    }
+                    let delivered = delivered.map_err(|error| match error {
+                        model_turn::DeliveryError::Failed(message) => message,
+                        model_turn::DeliveryError::Suppressed => unreachable!(),
+                    });
                     if kind == TurnKind::Standalone {
                         return delivered.map(|()| MessageOutcome::Answered);
                     }
@@ -3242,18 +3278,21 @@ async fn offer_summary_when_due(
     if !worker_can_reply(chat_id, handles, cancelled).await {
         return Ok(());
     }
-    let due = {
+    let (due, reset_rx) = {
         let rooms = handles.rooms.lock().await;
-        rooms.get(chat_id).and_then(|room| {
+        let due = rooms.get(chat_id).and_then(|room| {
             room.summary_offer_due(auth, summary_tokens)
                 .map(|trigger| (trigger, room.generation()))
-        })
+        });
+        let reset_rx = due.is_some().then(|| handles.reset_epoch.subscribe());
+        (due, reset_rx)
     };
-    let Some((trigger, generation)) = due else {
+    let (Some((trigger, generation)), Some(reset_rx)) = (due, reset_rx) else {
         return Ok(());
     };
-    let message_id = handles
+    let message_id = match handles
         .telegram
+        .with_retry_cancel(reset_rx)
         .send_buttons_with_fallback(
             chat_id,
             &trigger.offer(),
@@ -3261,7 +3300,11 @@ async fn offer_summary_when_due(
             &trigger.offer_fallback(),
         )
         .await
-        .map_err(|error| error.to_string())?;
+    {
+        Ok(message_id) => message_id,
+        Err(error) if error.is_retry_suppressed() => return Ok(()),
+        Err(error) => return Err(error.to_string()),
+    };
     let still_current = if cancelled.load(Ordering::Acquire) {
         false
     } else {
@@ -3462,9 +3505,9 @@ async fn summarize_into_new_chat(
 
     let summary = response.text.trim().to_string();
     let reply_cost = cost::ReplyCost::for_model(response.usage, &prepared.model_config);
-    let committed = {
+    let (committed, reset_rx) = {
         let mut rooms = handles.rooms.lock().await;
-        rooms.get_mut(chat_id).and_then(|room| {
+        let committed = rooms.get_mut(chat_id).and_then(|room| {
             (room.generation() == prepared.generation).then(|| {
                 room.record_context(prepared.model_config.wire_format, reply_cost.usage.as_ref());
                 let cost_line = room.cost.record_reply(
@@ -3476,9 +3519,11 @@ async fn summarize_into_new_chat(
                 room.continue_from_summary(summary.clone());
                 cost_line
             })
-        })
+        });
+        let reset_rx = committed.is_some().then(|| handles.reset_epoch.subscribe());
+        (committed, reset_rx)
     };
-    let Some(cost_line) = committed else {
+    let (Some(cost_line), Some(reset_rx)) = (committed, reset_rx) else {
         return Ok(false);
     };
     if worker_can_reply(chat_id, handles, cancelled).await {
@@ -3486,7 +3531,16 @@ async fn summarize_into_new_chat(
         if let Some(line) = cost_line {
             reply = model_turn::with_cost_line(&reply, &line);
         }
-        send_command_reply(handles, chat_id, &reply).await?;
+        match handles
+            .telegram
+            .with_retry_cancel(reset_rx)
+            .send_message(chat_id, &reply)
+            .await
+        {
+            Ok(()) => {}
+            Err(error) if error.is_retry_suppressed() => return Ok(false),
+            Err(error) => return Err(error.to_string()),
+        }
     }
     Ok(true)
 }
@@ -5026,6 +5080,7 @@ mod tests {
             menus: Arc::default(),
             dispatch: provider_dispatcher(),
             secrets: RuntimeSecrets::default(),
+            reset_epoch: Arc::new(tokio::sync::watch::channel(0).0),
             #[cfg(test)]
             worker_hooks: Arc::default(),
         };
@@ -5110,6 +5165,7 @@ mod tests {
             menus: Arc::default(),
             dispatch: provider_dispatcher(),
             secrets: RuntimeSecrets::default(),
+            reset_epoch: Arc::new(tokio::sync::watch::channel(0).0),
             #[cfg(test)]
             worker_hooks: Arc::default(),
         };
@@ -5234,6 +5290,7 @@ mod tests {
             menus: Arc::default(),
             dispatch: provider_dispatcher(),
             secrets: RuntimeSecrets::default(),
+            reset_epoch: Arc::new(tokio::sync::watch::channel(0).0),
             #[cfg(test)]
             worker_hooks: Arc::default(),
         };
@@ -7516,6 +7573,7 @@ mod tests {
             menus: Arc::default(),
             dispatch: provider_dispatcher(),
             secrets: RuntimeSecrets::default(),
+            reset_epoch: Arc::new(tokio::sync::watch::channel(0).0),
             #[cfg(test)]
             worker_hooks: Arc::default(),
         }
@@ -10148,7 +10206,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            error.contains("uncertain") && error.contains("1 part(s)"),
+            error.contains("uncertain") && error.contains("part of") && !error.contains("part(s)"),
             "{error}"
         );
         assert_eq!(
@@ -11099,6 +11157,266 @@ mod tests {
         assert!(
             handles.workers.lock().unwrap().is_empty(),
             "registry must be empty after shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_group_delivery_failure_does_not_claim_reply_was_saved() {
+        let telegram = MockHttpServer::start_with(|request| {
+            if request.path.ends_with("/sendRichMessage") {
+                MockResponse::bytes(502, "text/html", b"Bad Gateway")
+            } else {
+                MockResponse::json(
+                    200,
+                    serde_json::json!({ "ok": true, "result": { "message_id": 10 } }),
+                )
+            }
+        });
+        let provider = MockHttpServer::start(vec![completion("Shared answer.", 10, 5)]);
+        let mut handles = mock_handles(&telegram, &provider);
+        handles.bot_username = Some("tellm_bot".to_string());
+        {
+            let mut config = handles.config.lock().await;
+            config.telegram.allow(-900);
+            handles.access.lock().await.allow_chat(-900);
+        }
+        let cancelled = AtomicBool::new(false);
+        let msg = IncomingMessage {
+            message_id: 7,
+            chat: tellm_telegram::Chat {
+                id: -900,
+                title: Some("Team".to_string()),
+            },
+            from: Some(tellm_telegram::User {
+                id: 99,
+                is_bot: false,
+                first_name: "Alice".to_string(),
+                username: Some("alice".to_string()),
+                can_read_all_group_messages: None,
+            }),
+            ..text_message("@tellm_bot hello")
+        };
+
+        let error = handle_allowed_message(-900, msg, &handles, &cancelled)
+            .await
+            .unwrap_err();
+
+        assert!(error.contains("uncertain"), "{error}");
+        assert!(
+            !error.contains("saved to this chat's history"),
+            "shared-group delivery error must not falsely claim the reply was saved: {error}"
+        );
+        assert!(
+            error.contains("not saved"),
+            "shared-group delivery error should reflect standalone storage mode: {error}"
+        );
+        assert_eq!(provider.requests().len(), 1, "model called once");
+        assert!(
+            handles
+                .rooms
+                .lock()
+                .await
+                .get(-900)
+                .is_none_or(|room| room.history.is_empty()),
+            "shared group room must have zero stored history items"
+        );
+        let delivery_paths: Vec<String> = telegram
+            .requests()
+            .into_iter()
+            .filter(|req| !req.path.ends_with("/sendChatAction"))
+            .map(|req| req.path)
+            .collect();
+        assert_eq!(delivery_paths, vec!["/bottest-token/sendRichMessage"]);
+    }
+
+    #[tokio::test]
+    async fn multipart_chunk_failure_reports_partial_delivery_without_inaccurate_part_count() {
+        let legacy_send_count = Arc::new(AtomicU64::new(0));
+        let legacy_send_count_clone = Arc::clone(&legacy_send_count);
+        let telegram = MockHttpServer::start_with(move |request| {
+            if request.path.ends_with("/sendRichMessage") {
+                MockResponse::json(
+                    404,
+                    serde_json::json!({
+                        "ok": false,
+                        "error_code": 404,
+                        "description": "Not Found: method not found"
+                    }),
+                )
+            } else if request.path.ends_with("/sendMessage") {
+                let n = legacy_send_count_clone.fetch_add(1, Ordering::AcqRel);
+                if n == 0 {
+                    MockResponse::json(
+                        200,
+                        serde_json::json!({ "ok": true, "result": { "message_id": 20 } }),
+                    )
+                } else {
+                    MockResponse::bytes(502, "text/html", b"Bad Gateway")
+                }
+            } else {
+                MockResponse::json(200, serde_json::json!({ "ok": true, "result": true }))
+            }
+        });
+        let long_reply = format!(
+            "{}\n{}",
+            "A".repeat(tellm_telegram::TEXT_CHUNK_SIZE - 10),
+            "B".repeat(200)
+        );
+        let provider = MockHttpServer::start(vec![completion(&long_reply, 100, 50)]);
+        let handles = mock_handles(&telegram, &provider);
+        let cancelled = AtomicBool::new(false);
+
+        let error = handle_model_message(42, text_message("write long"), &handles, &cancelled)
+            .await
+            .unwrap_err();
+
+        assert!(error.contains("uncertain"), "{error}");
+        assert!(
+            error.contains("part of"),
+            "later-chunk failure must report partial delivery: {error}"
+        );
+        assert!(
+            !error.contains("part(s)"),
+            "delivery error must avoid inaccurate coarse part counts: {error}"
+        );
+        assert_eq!(provider.requests().len(), 1, "model called once");
+        let delivery_paths: Vec<String> = telegram
+            .requests()
+            .into_iter()
+            .filter(|req| !req.path.ends_with("/sendChatAction"))
+            .map(|req| req.path)
+            .collect();
+        assert_eq!(
+            delivery_paths,
+            vec![
+                "/bottest-token/sendRichMessage",
+                "/bottest-token/sendMessage",
+                "/bottest-token/sendMessage",
+            ],
+            "chunk 1 must not be replayed when chunk 2 fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_reset_suppresses_pending_flood_retry_and_preserves_command_order() {
+        let poll_count = Arc::new(AtomicU64::new(0));
+        let poll_count_clone = Arc::clone(&poll_count);
+        let answer_sends = Arc::new(AtomicU64::new(0));
+        let answer_sends_clone = Arc::clone(&answer_sends);
+        let first_429_seen = Arc::new(tokio::sync::Notify::new());
+        let first_429_seen_clone = Arc::clone(&first_429_seen);
+        let id_reply_seen = Arc::new(tokio::sync::Notify::new());
+        let id_reply_seen_clone = Arc::clone(&id_reply_seen);
+
+        let telegram = MockHttpServer::start_with(move |request| {
+            if request.path.ends_with("/getUpdates") {
+                let n = poll_count_clone.fetch_add(1, Ordering::AcqRel);
+                if n == 0 {
+                    MockResponse::json(
+                        200,
+                        serde_json::json!({
+                            "ok": true,
+                            "result": [
+                                {
+                                    "update_id": 1,
+                                    "message": {
+                                        "message_id": 10,
+                                        "chat": { "id": 42 },
+                                        "date": 1000,
+                                        "text": "old question"
+                                    }
+                                },
+                                {
+                                    "update_id": 2,
+                                    "message": {
+                                        "message_id": 11,
+                                        "chat": { "id": 42 },
+                                        "date": 1001,
+                                        "text": "/id"
+                                    }
+                                }
+                            ]
+                        }),
+                    )
+                } else {
+                    MockResponse::json(200, serde_json::json!({ "ok": true, "result": [] }))
+                }
+            } else if request.path.ends_with("/sendRichMessage") {
+                let body = request.json_body();
+                let text = body["rich_message"]["markdown"].as_str().unwrap_or("");
+                if text.contains("Old answer.") {
+                    let attempt = answer_sends_clone.fetch_add(1, Ordering::AcqRel);
+                    if attempt == 0 {
+                        first_429_seen_clone.notify_waiters();
+                        MockResponse::json(
+                            429,
+                            serde_json::json!({
+                                "ok": false,
+                                "error_code": 429,
+                                "description": "Too Many Requests: retry after 10",
+                                "parameters": { "retry_after": 10 }
+                            }),
+                        )
+                    } else {
+                        MockResponse::json(
+                            200,
+                            serde_json::json!({ "ok": true, "result": { "message_id": 21 } }),
+                        )
+                    }
+                } else {
+                    if text.contains("Chat id: 42.") {
+                        id_reply_seen_clone.notify_waiters();
+                    }
+                    MockResponse::json(
+                        200,
+                        serde_json::json!({ "ok": true, "result": { "message_id": 22 } }),
+                    )
+                }
+            } else {
+                MockResponse::json(200, serde_json::json!({ "ok": true, "result": true }))
+            }
+        });
+
+        let provider = MockHttpServer::start(vec![completion("Old answer.", 10, 5)]);
+        let (mut runtime, handles, terminal_tx, shutdown_tx) =
+            poll_test_runtime(&telegram, &provider);
+        let mut dispatchers = BTreeMap::new();
+        let mut backoff = PollBackoff::new(Duration::from_millis(20), Duration::from_millis(80));
+
+        let poll_task = tokio::spawn(async move {
+            let result = runtime
+                .run_poll_loop(&handles, &mut dispatchers, 1, &mut backoff)
+                .await;
+            stop_chat_workers(dispatchers, &handles.workers).await;
+            result
+        });
+
+        // Wait until the model reply hits its first 429 and enters flood sleep.
+        timeout(Duration::from_secs(2), first_429_seen.notified())
+            .await
+            .expect("first delivery attempt should hit 429");
+        // Reset all histories while the retry is sleeping.
+        terminal_tx.send(TerminalCommand::Reset).await.unwrap();
+        // Queued /id must still execute promptly in order without waiting 10s.
+        timeout(Duration::from_secs(2), id_reply_seen.notified())
+            .await
+            .expect("queued /id command should run promptly after reset suppresses retry");
+        shutdown_tx.send(ShutdownReason::Telegram).await.unwrap();
+        poll_task.await.unwrap().unwrap();
+
+        assert_eq!(
+            answer_sends.load(Ordering::Acquire),
+            1,
+            "pending retry after reset must not send the pre-reset answer"
+        );
+        let texts = sent_texts(&telegram);
+        assert!(
+            texts.iter().any(|text| text.contains("Chat id: 42.")),
+            "queued /id command must still be answered in order: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text.contains("tellm error:")),
+            "suppressed retry must not post an error into the reset chat: {texts:?}"
         );
     }
 

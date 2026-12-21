@@ -583,20 +583,45 @@ fn attachment_too_large_error(kind: &str, size: usize) -> String {
     )
 }
 
+/// Whether the reply being delivered was stored in the room's conversation
+/// history, so delivery failure messages accurately describe storage state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReplyStorage {
+    Saved,
+    Standalone,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DeliveryError {
+    Failed(String),
+    Suppressed,
+}
+
 /// Delivers a reply. `cost_line` closes the text when there is any; a reply
 /// that is only images gets it as its own message after them, so it still
-/// arrives last.
-/// Delivers a reply. Only its first message answers the target's message.
+/// arrives last. Only its first message answers the target's message.
 pub(crate) async fn send_response(
     telegram: &Telegram,
     target: Target,
     response: ChatResponse,
     cost_line: Option<String>,
-) -> Result<(), String> {
+    storage: ReplyStorage,
+) -> Result<(), DeliveryError> {
     let has_text = !response.text.trim().is_empty();
     let mut separate_cost_line = cost_line;
     let mut target = target;
-    let mut sent_parts = 0usize;
+    let mut sent_any = false;
+    let map_error = |error: TelegramError, sent_any: bool| {
+        if error.is_retry_suppressed() {
+            DeliveryError::Suppressed
+        } else {
+            DeliveryError::Failed(format_delivery_error(
+                &error,
+                sent_any || error.is_partial_delivery(),
+                storage,
+            ))
+        }
+    };
     if has_text || response.images.is_empty() {
         let text = match separate_cost_line.take() {
             Some(line) if has_text => with_cost_line(&response.text, &line),
@@ -606,18 +631,18 @@ pub(crate) async fn send_response(
         telegram
             .send_message(target, &text)
             .await
-            .map_err(|error| format_delivery_error(&error, sent_parts))?;
-        sent_parts += 1;
+            .map_err(|error| map_error(error, sent_any))?;
+        sent_any = true;
         target = target.without_reply();
     }
 
     for image in response.images {
-        let (media_type, bytes) = decode_image(image)?;
+        let (media_type, bytes) = decode_image(image).map_err(DeliveryError::Failed)?;
         telegram
             .send_photo(target, bytes, &media_type)
             .await
-            .map_err(|error| format_delivery_error(&error, sent_parts))?;
-        sent_parts += 1;
+            .map_err(|error| map_error(error, sent_any))?;
+        sent_any = true;
         target = target.without_reply();
     }
 
@@ -625,36 +650,49 @@ pub(crate) async fn send_response(
         telegram
             .send_message(target, &line)
             .await
-            .map_err(|error| format_delivery_error(&error, sent_parts))?;
+            .map_err(|error| map_error(error, sent_any))?;
     }
 
     Ok(())
 }
 
-fn format_delivery_error(error: &TelegramError, sent_parts: usize) -> String {
-    if error.is_uncertain_delivery() {
-        if sent_parts == 0 {
-            format!(
-                "Telegram delivery was uncertain ({error}); the reply was saved to this chat's \
-                 history and may still have arrived."
-            )
-        } else {
-            format!(
-                "Telegram delivery was uncertain after {sent_parts} part(s) arrived ({error}); \
-                 the full reply was saved to this chat's history and the remaining part may still \
-                 have arrived."
-            )
-        }
-    } else if sent_parts == 0 {
-        format!(
+fn format_delivery_error(error: &TelegramError, partial: bool, storage: ReplyStorage) -> String {
+    let uncertain = error.is_uncertain_delivery();
+    match (uncertain, partial, storage) {
+        (true, false, ReplyStorage::Saved) => format!(
+            "Telegram delivery was uncertain ({error}); the reply was saved to this chat's \
+             history and may still have arrived."
+        ),
+        (true, true, ReplyStorage::Saved) => format!(
+            "Telegram delivery was uncertain after part of the reply had already been sent \
+             ({error}); the full reply was saved to this chat's history and the rest may still \
+             have arrived."
+        ),
+        (false, false, ReplyStorage::Saved) => format!(
             "couldn't deliver the reply to Telegram ({error}); the reply was saved to this \
              chat's history."
-        )
-    } else {
-        format!(
-            "couldn't deliver the rest of the reply after {sent_parts} part(s) ({error}); the \
-             full reply was saved to this chat's history."
-        )
+        ),
+        (false, true, ReplyStorage::Saved) => format!(
+            "couldn't deliver the rest of the reply after part of it had already been sent \
+             ({error}); the full reply was saved to this chat's history."
+        ),
+        (true, false, ReplyStorage::Standalone) => format!(
+            "Telegram delivery was uncertain ({error}); this shared-group reply is not saved to \
+             chat history, and it may still have arrived."
+        ),
+        (true, true, ReplyStorage::Standalone) => format!(
+            "Telegram delivery was uncertain after part of the reply had already been sent \
+             ({error}); this shared-group reply is not saved to chat history, and the rest may \
+             still have arrived."
+        ),
+        (false, false, ReplyStorage::Standalone) => format!(
+            "couldn't deliver the reply to Telegram ({error}); this shared-group reply is not \
+             saved to chat history."
+        ),
+        (false, true, ReplyStorage::Standalone) => format!(
+            "couldn't deliver the rest of the reply after part of it had already been sent \
+             ({error}); this shared-group reply is not saved to chat history."
+        ),
     }
 }
 

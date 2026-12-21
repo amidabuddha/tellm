@@ -1087,3 +1087,160 @@ async fn get_updates_classifies_unauthorized_conflicts_and_flood_control() {
     assert!(err_429.is_rate_limited(), "{err_429}");
     assert_eq!(err_429.retry_after(), Some(Duration::from_secs(9)));
 }
+
+#[tokio::test]
+async fn markup_fallback_requires_explicit_markup_error_on_http_400() {
+    let rows = vec![vec![Button {
+        label: "A".to_string(),
+        data: "/new".to_string(),
+    }]];
+
+    // Non-markup HTTP 400 errors (including ones not on any denylist) must
+    // surface directly without falling back to a plain send.
+    for description in [
+        "Bad Request: PEER_ID_INVALID",
+        "Bad Request: topic is closed",
+        "Bad Request: BUSINESS_CONNECTION_INVALID",
+    ] {
+        let mock_buttons = MockTelegram::start(vec![
+            MockResponse::json(
+                400,
+                json!({
+                    "ok": false,
+                    "error_code": 400,
+                    "description": description,
+                }),
+            ),
+            // If fallback wrongly fires, this response would let it succeed.
+            MockResponse::json_ok(json!({ "message_id": 99 })),
+        ]);
+        let err = client(&mock_buttons)
+            .send_buttons_with_fallback(42, "Offer", &rows, "Fallback")
+            .await
+            .expect_err("non-markup 400 must not fall back on send_buttons");
+        assert!(err.to_string().contains(description), "{err}");
+        assert_eq!(
+            mock_buttons.requests().len(),
+            1,
+            "non-markup 400 ({description}) must not fall back on send_buttons"
+        );
+
+        let mock_prompt = MockTelegram::start(vec![
+            MockResponse::json(
+                400,
+                json!({
+                    "ok": false,
+                    "error_code": 400,
+                    "description": description,
+                }),
+            ),
+            MockResponse::json_ok(json!({ "message_id": 100 })),
+            MockResponse::json_ok(json!({ "message_id": 101 })),
+        ]);
+        let err = client(&mock_prompt)
+            .send_prompt(42, "Reply:", "placeholder", &rows)
+            .await
+            .expect_err("non-markup 400 must not fall back on send_prompt");
+        assert!(err.to_string().contains(description), "{err}");
+        assert_eq!(
+            mock_prompt.requests().len(),
+            1,
+            "non-markup 400 ({description}) must not fall back on send_prompt"
+        );
+    }
+
+    // Genuine markup HTTP 400 errors must still fall back cleanly.
+    for description in [
+        "Bad Request: BUTTON_DATA_INVALID",
+        "Bad Request: REPLY_MARKUP_INVALID",
+        "Bad Request: can't parse reply keyboard markup JSON object",
+    ] {
+        let mock = MockTelegram::start(vec![
+            MockResponse::json(
+                400,
+                json!({
+                    "ok": false,
+                    "error_code": 400,
+                    "description": description,
+                }),
+            ),
+            MockResponse::json_ok(json!({ "message_id": 50 })),
+        ]);
+        let res = client(&mock)
+            .send_buttons_with_fallback(42, "Offer", &rows, "Fallback")
+            .await
+            .unwrap();
+        assert_eq!(res, None, "genuine markup error ({description}) fell back");
+        assert_eq!(mock.requests().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn send_message_marks_later_chunk_failure_as_partial_delivery_without_replaying_earlier_chunk()
+ {
+    let long_text = format!("{}\n{}", "A".repeat(TEXT_CHUNK_SIZE - 10), "B".repeat(200));
+    let mock = MockTelegram::start(vec![
+        MockResponse::json_error(404, "Not Found: method not found"),
+        MockResponse::json_ok(json!({ "message_id": 1 })),
+        MockResponse::bytes(502, "text/html", b"Bad Gateway"),
+    ]);
+
+    let err = client(&mock)
+        .send_message(42, &long_text)
+        .await
+        .unwrap_err();
+
+    assert!(err.is_partial_delivery(), "{err}");
+    assert!(err.is_uncertain_delivery(), "{err}");
+    let requests = mock.requests();
+    let paths: Vec<&str> = requests.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            format!("/bot{TOKEN}/sendRichMessage"),
+            format!("/bot{TOKEN}/sendMessage"),
+            format!("/bot{TOKEN}/sendMessage"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn retry_cancel_suppresses_sleeping_flood_retry_immediately() {
+    let mock = MockTelegram::start(vec![
+        MockResponse::json(
+            429,
+            json!({
+                "ok": false,
+                "error_code": 429,
+                "description": "Too Many Requests: retry after 15",
+                "parameters": { "retry_after": 15 }
+            }),
+        ),
+        MockResponse::json_ok(json!({ "message_id": 2 })),
+    ]);
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(0_u64);
+    let tg = client(&mock).with_retry_cancel(cancel_rx);
+    let task = tokio::spawn(async move { tg.send_message(42, "hello").await });
+
+    timeout(Duration::from_secs(1), async {
+        while mock.requests().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("first attempt should arrive");
+
+    cancel_tx.send_modify(|epoch| *epoch += 1);
+
+    let err = timeout(Duration::from_secs(1), task)
+        .await
+        .expect("suppressed retry must wake immediately")
+        .unwrap()
+        .unwrap_err();
+    assert!(err.is_retry_suppressed(), "{err}");
+    assert_eq!(
+        mock.requests().len(),
+        1,
+        "retry must not be sent after suppression"
+    );
+}

@@ -55,6 +55,13 @@ pub enum TelegramError {
     UnsupportedPhotoMediaType,
     #[error("model picker requires at least one model")]
     EmptyModelPicker,
+    #[error("{source}")]
+    PartialDelivery {
+        #[source]
+        source: Box<TelegramError>,
+    },
+    #[error("telegram send retry suppressed")]
+    RetrySuppressed,
 }
 
 /// Classification of an HTTP 409 Conflict returned by `getUpdates`, when
@@ -79,20 +86,33 @@ impl TelegramError {
                 retry_after,
                 ..
             } => *retry_after,
+            Self::PartialDelivery { source } => source.retry_after(),
             _ => None,
         }
     }
 
     pub fn is_rate_limited(&self) -> bool {
-        matches!(self, Self::Api { code: 429, .. })
+        match self {
+            Self::Api { code: 429, .. } => true,
+            Self::PartialDelivery { source } => source.is_rate_limited(),
+            _ => false,
+        }
     }
 
     pub fn is_unauthorized(&self) -> bool {
-        matches!(self, Self::Api { code: 401, .. })
+        match self {
+            Self::Api { code: 401, .. } => true,
+            Self::PartialDelivery { source } => source.is_unauthorized(),
+            _ => false,
+        }
     }
 
     pub fn is_conflict(&self) -> bool {
-        matches!(self, Self::Api { code: 409, .. })
+        match self {
+            Self::Api { code: 409, .. } => true,
+            Self::PartialDelivery { source } => source.is_conflict(),
+            _ => false,
+        }
     }
 
     /// Distinguishes a competing `getUpdates` poller from a configured
@@ -115,6 +135,7 @@ impl TelegramError {
                     Some(PollConflict::Unknown)
                 }
             }
+            Self::PartialDelivery { source } => source.poll_conflict(),
             _ => None,
         }
     }
@@ -127,6 +148,23 @@ impl TelegramError {
         match self {
             Self::Http(_) | Self::InvalidResponse(_) => true,
             Self::Api { code, .. } => (500..=599).contains(code),
+            Self::PartialDelivery { source } => source.is_uncertain_delivery(),
+            _ => false,
+        }
+    }
+
+    /// Whether at least one earlier chunk of this multi-chunk send had
+    /// already been accepted by Telegram before this failure occurred.
+    pub fn is_partial_delivery(&self) -> bool {
+        matches!(self, Self::PartialDelivery { .. })
+    }
+
+    /// Whether an unstarted send or flood-control retry was suppressed by
+    /// the caller's cancellation watch (for example a terminal history reset).
+    pub fn is_retry_suppressed(&self) -> bool {
+        match self {
+            Self::RetrySuppressed => true,
+            Self::PartialDelivery { source } => source.is_retry_suppressed(),
             _ => false,
         }
     }
@@ -575,6 +613,9 @@ pub struct Telegram {
     /// (chat id, topic id): what this client sends to that chat goes to the
     /// topic.
     topic: Option<(i64, i64)>,
+    /// Optional watch channel whose change suppresses unstarted send attempts
+    /// and sleeping 429 flood-control retries (e.g. after a terminal reset).
+    retry_cancel: Option<tokio::sync::watch::Receiver<u64>>,
 }
 
 impl Telegram {
@@ -614,6 +655,7 @@ impl Telegram {
             max_flood_retries: MAX_FLOOD_RETRIES,
             max_flood_wait: MAX_FLOOD_RETRY_WAIT,
             topic: None,
+            retry_cancel: None,
         }
     }
 
@@ -622,6 +664,15 @@ impl Telegram {
         Self {
             max_flood_retries: max_retries,
             max_flood_wait: max_wait,
+            ..self.clone()
+        }
+    }
+
+    /// Suppress unstarted send attempts and pending flood-control retries
+    /// once `cancel` observes a new value.
+    pub fn with_retry_cancel(&self, cancel: tokio::sync::watch::Receiver<u64>) -> Self {
+        Self {
+            retry_cancel: Some(cancel),
             ..self.clone()
         }
     }
@@ -702,6 +753,7 @@ impl Telegram {
             text
         };
 
+        let mut sent_any_chunk = false;
         for part in chunk_text(text, RICH_CHUNK_SIZE) {
             // Checked 2026-07-04 against core.telegram.org/bots/api#sendrichmessage;
             // reply_parameters checked 2026-11-28 on the same page.
@@ -713,14 +765,21 @@ impl Telegram {
                 .await;
 
             match result {
-                Ok(_) => {}
+                Ok(_) => {
+                    sent_any_chunk = true;
+                }
                 Err(error) if should_fallback_from_rich_message_error(&error) => {
                     for legacy_part in chunk_text(&part, TEXT_CHUNK_SIZE) {
-                        self.send_legacy_message_part(target, &legacy_part).await?;
+                        if let Err(legacy_error) =
+                            self.send_legacy_message_part(target, &legacy_part).await
+                        {
+                            return Err(wrap_partial_delivery(legacy_error, sent_any_chunk));
+                        }
+                        sent_any_chunk = true;
                         target = target.without_reply();
                     }
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(wrap_partial_delivery(error, sent_any_chunk)),
             }
             target = target.without_reply();
         }
@@ -1077,10 +1136,42 @@ impl Telegram {
         }
     }
 
+    fn is_retry_suppressed(&self) -> bool {
+        self.retry_cancel
+            .as_ref()
+            .is_some_and(|rx| matches!(rx.has_changed(), Ok(true)))
+    }
+
+    async fn sleep_unless_suppressed(&self, wait: Duration) -> bool {
+        let Some(mut cancel_rx) = self.retry_cancel.clone() else {
+            tokio::time::sleep(wait).await;
+            return true;
+        };
+        if matches!(cancel_rx.has_changed(), Ok(true)) {
+            return false;
+        }
+        tokio::select! {
+            biased;
+            changed = cancel_rx.changed() => {
+                match changed {
+                    Ok(()) => false,
+                    // Sender dropped without signalling a reset: finish the wait.
+                    Err(_) => {
+                        tokio::time::sleep(wait).await;
+                        true
+                    }
+                }
+            }
+            _ = tokio::time::sleep(wait) => !matches!(cancel_rx.has_changed(), Ok(true)),
+        }
+    }
+
     /// Retries a single rejected send part when Telegram replies with explicit
     /// HTTP 429 flood control and a bounded `parameters.retry_after`. Sleeps
     /// with `tokio::time::sleep`, so cancelling or aborting the caller drops
-    /// the retry immediately.
+    /// the retry immediately; an optional `retry_cancel` watch also suppresses
+    /// unstarted attempts and sleeping retries promptly (for example on a
+    /// terminal history reset).
     async fn retry_on_flood<T, F, Fut>(&self, method: &str, mut send: F) -> Result<T, TelegramError>
     where
         F: FnMut() -> Fut,
@@ -1088,6 +1179,9 @@ impl Telegram {
     {
         let mut attempt = 0;
         loop {
+            if self.is_retry_suppressed() {
+                return Err(TelegramError::RetrySuppressed);
+            }
             match send().await {
                 Ok(value) => return Ok(value),
                 Err(error) => {
@@ -1102,7 +1196,14 @@ impl Telegram {
                             self.max_flood_retries,
                             wait.as_secs()
                         );
-                        tokio::time::sleep(wait).await;
+                        if !self.sleep_unless_suppressed(wait).await {
+                            log::info!(
+                                target: "tellm::telegram",
+                                "flood control retry suppressed method={method} attempt={attempt}/{}",
+                                self.max_flood_retries
+                            );
+                            return Err(TelegramError::RetrySuppressed);
+                        }
                         continue;
                     }
                     return Err(error);
@@ -1384,9 +1485,24 @@ fn should_fallback_from_html_message_error(error: &TelegramError) -> bool {
         && should_fallback_from_html_message_error_text(&error.to_string())
 }
 
-/// Only an explicit HTTP 400 Bad Request rejecting the keyboard/prompt markup
-/// should fall back to plainer text; rate limits (429), ambiguous timeouts,
-/// 5xx errors, and non-markup rejections (e.g. chat not found) must not.
+fn wrap_partial_delivery(error: TelegramError, sent_any_chunk: bool) -> TelegramError {
+    if !sent_any_chunk || error.is_partial_delivery() || error.is_retry_suppressed() {
+        error
+    } else {
+        TelegramError::PartialDelivery {
+            source: Box::new(error),
+        }
+    }
+}
+
+/// Only an explicit HTTP 400 Bad Request whose description names the
+/// keyboard/prompt markup should fall back to plainer text; rate limits
+/// (429), ambiguous timeouts, 5xx errors, and unrelated 400s (e.g.
+/// `PEER_ID_INVALID`, `topic is closed`, `chat not found`) must not.
+/// Checked 2026-12-21 against core.telegram.org/bots/api#sendmessage,
+/// #inlinekeyboardmarkup, #forcereply, and Bot API markup error shapes
+/// (`REPLY_MARKUP_*`, `BUTTON_*`, keyboard parse errors, `force_reply`,
+/// `input_field_placeholder`).
 fn should_fallback_from_markup_error(error: &TelegramError) -> bool {
     match error {
         TelegramError::Api {
@@ -1395,17 +1511,14 @@ fn should_fallback_from_markup_error(error: &TelegramError) -> bool {
             ..
         } => {
             let lower = description.to_ascii_lowercase();
-            ![
-                "chat not found",
-                "message thread not found",
-                "chat was upgraded",
-                "group chat was upgraded",
-                "have no rights",
-                "not enough rights",
-                "bot was blocked",
-                "bot was kicked",
-                "user is deactivated",
-                "message is too long",
+            [
+                "reply_markup",
+                "reply markup",
+                "keyboard",
+                "button",
+                "force_reply",
+                "force reply",
+                "input_field_placeholder",
             ]
             .iter()
             .any(|marker| lower.contains(marker))
