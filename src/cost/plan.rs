@@ -59,8 +59,13 @@ fn append_other_actions(text: &mut String, count: u64) {
     }
 }
 
+const FOOTER_START: &str = "ChatGPT plan · ";
+const NO_USAGE: &str = "No usage reported for this reply";
+const CHAT_LINE_START: &str = "This chat · ";
+const API_LINE_START: &str = "API equivalent";
+
 pub(super) fn footer(chat: &ChatCost, usage: Option<Usage>, estimate: Option<f64>) -> String {
-    let mut text = String::from("ChatGPT plan · ");
+    let mut text = String::from(FOOTER_START);
     if let Some(usage) = usage {
         text.push_str(&format!(
             "{} in ({}) · {} out",
@@ -77,11 +82,11 @@ pub(super) fn footer(chat: &ChatCost, usage: Option<Usage>, estimate: Option<f64
         }
         append_other_actions(&mut text, usage.other_web_actions);
     } else {
-        text.push_str("No usage reported for this reply");
+        text.push_str(NO_USAGE);
     }
     if chat.plan.reported > 0 {
         text.push_str(&format!(
-            "\nThis chat · {} in · {} out",
+            "\n{CHAT_LINE_START}{} in · {} out",
             format_tokens(chat.input_total()),
             format_tokens(chat.output_tokens),
         ));
@@ -93,7 +98,8 @@ pub(super) fn footer(chat: &ChatCost, usage: Option<Usage>, estimate: Option<f64
         }
     }
     if let Some(total) = chat.plan.total() {
-        text.push_str("\nAPI equivalent");
+        text.push('\n');
+        text.push_str(API_LINE_START);
         if let Some(usd) = estimate {
             text.push_str(&format!(" ≈ {} this reply ·", format_usd(usd)));
         }
@@ -103,6 +109,21 @@ pub(super) fn footer(chat: &ChatCost, usage: Option<Usage>, estimate: Option<f64
         }
     }
     text
+}
+
+/// Whether a paragraph has the shape of every form [`footer`] writes. The
+/// lines after the first need not be lines: a rich message may show its
+/// line breaks as spaces, so only the first line's opening is required.
+pub(super) fn is_footer(paragraph: &str) -> bool {
+    let mut lines = paragraph.lines().map(str::trim);
+    let Some(usage) = lines
+        .next()
+        .and_then(|line| line.strip_prefix(FOOTER_START))
+    else {
+        return false;
+    };
+    (usage.starts_with(NO_USAGE) || (usage.contains(" in (") && usage.contains(" out")))
+        && lines.all(|line| line.starts_with(CHAT_LINE_START) || line.starts_with(API_LINE_START))
 }
 
 pub(super) fn summary(

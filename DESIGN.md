@@ -924,10 +924,10 @@ calls a billing API and never fetches prices.
   the bot's, "Replying to my earlier message:" for the sender's own,
   otherwise "Replying to NAME:"), then its photo or file, downloaded again
   under the same limits, then the reply. A quoted message of the bot's
-  loses its cost line, so the model never sees its own bill. With no photo
-  or file between them, quote and reply are one text. A reply with no text
-  of its own but a photo or file puts "My reply:" before its own, so the
-  two don't run together. The quote is part of the turn: chat mode keeps it
+  loses its cost line or ChatGPT plan footer, so the model never sees its
+  own bill. With no photo or file between them, quote and reply are one
+  text. A reply with no text of its own but a photo or file puts "My
+  reply:" before its own, so the two don't run together. The quote is part of the turn: chat mode keeps it
   in the history like the rest of the message, and a quoted photo costs its
   image tokens again. A quoted file that is too large fails the turn
   ("quoted photo is too large …"). Telegram sends only the one replied-to

@@ -344,11 +344,16 @@ pub(crate) fn cost_line(reply: &ReplyCost, chat: &ChatCost, context: Option<Chat
     line
 }
 
-/// The text of one of the bot's messages without the cost line it closes
-/// with, if any, so a quoted reply never shows the model its own bill. A
-/// cost line sent on its own, after a reply of images only, leaves nothing.
+/// The text of one of the bot's messages without the cost line or ChatGPT
+/// plan footer it closes with, if any, so a quoted reply never shows the
+/// model its own bill. A footer sent on its own, after a reply of images
+/// only, leaves nothing.
 pub(crate) fn without_cost_line(text: &str) -> &str {
     let text = text.trim_end();
+    let (body, last) = text.rsplit_once("\n\n").unwrap_or(("", text));
+    if plan::is_footer(last.trim()) {
+        return body.trim_end();
+    }
     let (body, last) = text.rsplit_once('\n').unwrap_or(("", text));
     if is_cost_line(last.trim()) {
         body.trim_end()
@@ -764,6 +769,52 @@ mod tests {
             "Plain answer.\n",
         ] {
             assert_eq!(without_cost_line(text), text.trim_end());
+        }
+    }
+
+    #[test]
+    fn a_quoted_plan_reply_loses_every_form_of_its_footer_and_nothing_else() {
+        let model = |price: &str| -> ModelConfig {
+            toml::from_str(&format!(
+                "wire_format = \"responses\"\nmodel_name = \"any-model\"\nauth = \"chatgpt\"\n{price}"
+            ))
+            .unwrap()
+        };
+        let priced = model("[price]\ninput = 8\noutput = 40\nweb_search = 10");
+        let unpriced = model("");
+        let mut footers = Vec::new();
+        for model in [&priced, &unpriced] {
+            let mut chat = ChatCost::default();
+            let mut footer = |usage: Option<Usage>| {
+                let reply = ReplyCost::for_model(usage, model);
+                footers.push(chat.record_reply(&reply, model, true, None).unwrap());
+            };
+            footer(None);
+            footer(Some(usage(1_200, 0, 300, 0)));
+            let mut busy = usage(210_300, 17_100, 7_100, 22);
+            busy.other_web_actions = 2;
+            footer(Some(busy));
+        }
+        assert!(
+            footers.iter().any(|footer| footer.lines().count() == 3),
+            "{footers:#?}"
+        );
+        for footer in &footers {
+            // A rich message may show the footer's line breaks as spaces.
+            for footer in [footer.clone(), footer.replace('\n', " ")] {
+                assert_eq!(
+                    without_cost_line(&format!("Option B.\nSecond line.\n\n{footer}")),
+                    "Option B.\nSecond line.",
+                    "{footer}"
+                );
+                assert_eq!(without_cost_line(&footer), "", "a footer sent on its own");
+            }
+        }
+        for text in [
+            "Use it.\n\nChatGPT plan · is what I use.",
+            "ChatGPT plan · 1k in (no cache reads reported) · 300 out\nThat was the footer.",
+        ] {
+            assert_eq!(without_cost_line(text), text);
         }
     }
 
