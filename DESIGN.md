@@ -815,18 +815,19 @@ calls a billing API and never fetches prices.
   usage limits still apply.
 - Other routes use each model's optional positive `summary_tokens` setting
   in `config.toml`, retaining 150,000 when unset (checked 2026-12-21).
-  Anthropic's server-side compaction starts at 150,000 input tokens by
-  default, so the Claude preset inherits 150,000. OpenAI's compaction
-  examples use `compact_threshold: 200000`, below GPT-6.3 Astra's 272K
-  long-context price step, so the OpenAI preset sets `summary_tokens =
-  200000`. Grok 4.7's long-context price step starts at 200K prompt tokens
-  (500K window), so inheriting 150,000 leaves headroom before the rate
-  doubles. Gemini 4 Carbon and Neon (1M window) and Muse Wonder 1.0 (1M
-  window) have flat pricing and no documented compaction threshold, so they
-  inherit 150,000. For local Ollama models, `ollama show` reports the
-  model's maximum context length rather than what Ollama loads into memory;
-  check the actual loaded context window (`ollama ps` / `GET /api/ps`)
-  before choosing a `summary_tokens` value.
+  All five built-in API presets inherit 150,000 unless the owner sets a
+  different value: Anthropic's server-side compaction defaults to 150,000
+  input tokens; OpenAI's `compact_threshold: 200000` example configures
+  server-side compaction rather than tellm's manual warning, while the
+  OpenAI preset separately models GPT-6.3 Astra's 272K long-context price
+  step in `[models.openai.price.long_context]`; Grok 4.7's long-context
+  price step starts at 200K prompt tokens (500K window), leaving headroom
+  at 150,000; and Gemini 4 Carbon and Neon (1M window) and Muse Wonder 1.0
+  (1M window) have flat pricing and no documented compaction threshold.
+  For local Ollama models, `ollama show` reports the model's maximum
+  context length rather than what Ollama loads into memory; check the
+  actual loaded context window (`ollama ps` / `GET /api/ps`) before
+  choosing a `summary_tokens` value.
 - A summary that fails — including one the provider returned empty or
   marked `incomplete` (cut off before finishing on any wire format) —
   leaves the original conversation, history, and cost intact and tells the
@@ -1730,9 +1731,10 @@ only, so a restart drops a pause and what it held.
   ordinary API key can call (rechecked 2026-12-12: Claude Fable 5.2, GPT-6.3
   Astra, Grok 4.7, Muse Wonder 1.0 in preview, Gemini 4 Carbon), each with the
   list prices that could be checked against the provider's pricing page
-  (Claude Fable 5.2 checked 2026-11-18, GPT-6.3 Astra 2026-12-12, Muse Wonder
-  1.0 and Gemini 4 Carbon 2026-11-27; Grok needs none because xAI reports its
-  billed cost). Gemini 4 Carbon gets the price Google charges from 2026-12-01,
+  (Claude Fable 5.2 checked 2026-11-18, GPT-6.3 Astra checked 2026-12-12 and
+  rechecked 2026-12-21 including its `> 272,000` input-token long-context
+  multipliers `2.0x` input / `1.5x` output, Muse Wonder 1.0 and Gemini 4
+  Carbon 2026-11-27; Grok needs none because xAI reports its billed cost). Gemini 4 Carbon gets the price Google charges from 2026-12-01,
   twice its launch price, and no search price, because Google's first 5,000
   searches a month (at most 1,500 a day) are free and a missing search price
   counts searches as free (rechecked 2026-12-12). A secret whose `TELLM_*`

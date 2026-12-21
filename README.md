@@ -273,7 +273,6 @@ api_key_secret = "openai_api_key"
 thinking = "high"
 max_effort = "max"
 off_effort = "low"
-summary_tokens = 200000
 
 [models.xai]
 wire_format = "responses"
@@ -336,11 +335,10 @@ Model fields:
 - **`summary_tokens`** (optional, positive; not used on `auth = "chatgpt"`):
   context size in tokens at which tellm offers to summarize a chat into a
   fresh one, shown in the cost line and `/cost`. Defaults to 150000 when
-  unset (the OpenAI preset writes `200000`). For local Ollama models, check
-  the actually loaded context window with `ollama ps` before choosing a
-  value, because Ollama often allocates less than the model's maximum. The
-  check runs after each reply, so it cannot guarantee that a large next
-  message will fit.
+  unset. For local Ollama models, check the actually loaded context window
+  with `ollama ps` before choosing a value, because Ollama often allocates
+  less than the model's maximum. The check runs after each reply, so it
+  cannot guarantee that a large next message will fit.
 - **`researcher`** (`responses` and `anthropic`): the key of another model
   that does the web searches. See [Research model](#research-model).
 - **`[models.KEY.request]`** (optional; not used on `auth = "chatgpt"`):
@@ -476,7 +474,8 @@ A `≥` means some replies had no known cost. With a
 `(2 searches, research ≈ $0.033)`, and the searches count both models'.
 `/cost` shows the totals in detail.
 
-The built-in Claude, OpenAI, Meta and Gemini entries include a price table.
+The built-in Claude, OpenAI, Meta and Gemini entries include a price table
+(including GPT-6.3 Astra's `long_context` tier above 272,000 input tokens).
 Add one for any other model (US dollars; only `input` and `output` are
 required):
 

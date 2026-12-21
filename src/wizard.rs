@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 
 use tellm_config::{
-    Config, ModelConfig, ModelPrice, TelegramConfig, WireFormat, config_path, secrets,
+    Config, LongContextPrice, ModelConfig, ModelPrice, TelegramConfig, WireFormat, config_path,
+    secrets,
 };
 use tellm_core::ThinkingLevel;
 use tellm_telegram::Telegram;
@@ -114,10 +115,14 @@ pub(crate) fn model_config_from_preset(preset: &ProviderPreset) -> ModelConfig {
 // - platform.claude.com pricing: Claude Fable 5.2 is $8 input, $10 5-minute
 //   cache writes (tellm's `ephemeral` cache uses the 5-minute TTL), $0.20
 //   cache hits and $40 output per MTok; web search is $10 per 1,000.
-// - developers.openai.com model page and pricing (2026-12-12): gpt-6.3-astra
-//   is $8 input, $0.40 cached input, $10 30-minute cache writes (the default
-//   TTL, which tellm keeps) and $40 output per MTok, rising to $16, $0.80,
-//   $20 and $60 above 272K input tokens; web search is $10 per 1,000 calls.
+// - developers.openai.com model page and pricing (2026-12-12, rechecked
+//   2026-12-21 against developers.openai.com/api/docs/models/gpt-6.3-astra):
+//   gpt-6.3-astra is $8 input, $0.40 cached input, $10 30-minute cache writes
+//   (the default TTL, which tellm keeps) and $40 output per MTok up to 272K
+//   input tokens, stepping up to $16 (2.0x), $0.80 (2.0x), $20 (2.0x), and
+//   $60 (1.5x) across the entire request above 272,000 input tokens; web
+//   search stays flat at $10 per 1,000 calls. The preset writes this
+//   long-context tier so estimates above 272K match published rates.
 // - xAI reports each response's billed cost, so the Grok preset needs none.
 // - dev.meta.ai pricing and rate limits (2026-11-27): muse-wonder-1.0 is $4
 //   input, $0.20 cached input and $20 output per MTok in Standard mode, with
@@ -137,20 +142,21 @@ pub(crate) fn model_config_from_preset(preset: &ProviderPreset) -> ModelConfig {
 //   The Interactions usage reports no cache-write count, so the preset
 //   still writes no cache-write price.
 // Summary warning thresholds (`summary_tokens`, checked 2026-12-21 against
-// live provider docs): tellm defaults to 150,000 when unset.
+// live provider docs): tellm defaults to 150,000 when unset, and all five
+// built-in presets inherit that default unless the owner sets a custom value
+// in config.toml. No automatic summary occurs at any threshold; tellm only
+// offers one.
 // - platform.claude.com compaction docs: server-side compaction defaults to
-//   150,000 input tokens on Claude Fable 5.2 (1M flat-priced window), so the
-//   preset leaves `summary_tokens` unset to inherit 150,000.
-// - developers.openai.com compaction and GPT-6.3 Astra docs: compaction
-//   examples use `compact_threshold: 200000`, which leaves 72K headroom
-//   before GPT-6.3 Astra's 272K long-context price cliff (1.05M window), so
-//   the OpenAI preset writes `summary_tokens = 200000`.
+//   150,000 input tokens on Claude Fable 5.2 (1M flat-priced window).
+// - developers.openai.com compaction guide: `compact_threshold: 200000`
+//   configures server-side compaction, which is separate from tellm's manual
+//   spending warning, so the OpenAI preset inherits 150,000 while pricing
+//   GPT-6.3 Astra's 272K long-context step via `price.long_context`.
 // - docs.grok.com Grok 4.7 docs: pricing steps up at 200K prompt tokens
-//   (500K window), so leaving `summary_tokens` unset keeps 50K headroom at
-//   the 150,000 default.
+//   (500K window), so inheriting 150,000 leaves 50K headroom.
 // - dev.meta.ai (Muse Wonder 1.0, 1M flat) and aistudio.google.com (Gemini 4
 //   Carbon, 1M flat) document no compaction threshold or long-context price
-//   cliff, so both keep the 150,000 default.
+//   cliff, so both inherit 150,000.
 const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         key: "anthropic",
@@ -182,14 +188,18 @@ const PROVIDER_PRESETS: &[ProviderPreset] = &[
         max_effort: Some("max"),
         off_effort: Some("low"),
         max_output_tokens: None,
-        summary_tokens: Some(200_000),
+        summary_tokens: None,
         price: Some(ModelPrice {
             input: 8.0,
             cached_input: Some(0.40),
             cache_write: Some(10.0),
             output: 40.0,
             web_search: Some(10.0),
-            long_context: None,
+            long_context: Some(LongContextPrice {
+                above_input_tokens: 272_000,
+                input_multiplier: 2.0,
+                output_multiplier: 1.5,
+            }),
         }),
     },
     ProviderPreset {
@@ -523,7 +533,11 @@ mod tests {
                 cache_write: Some(10.0),
                 output: 40.0,
                 web_search: Some(10.0),
-                long_context: None,
+                long_context: Some(LongContextPrice {
+                    above_input_tokens: 272_000,
+                    input_multiplier: 2.0,
+                    output_multiplier: 1.5,
+                }),
             })
         );
 
@@ -637,15 +651,8 @@ mod tests {
     }
 
     #[test]
-    fn presets_write_vendor_evidenced_summary_tokens_only() {
-        let openai = model_config_from_preset(preset_by_key("openai").unwrap());
-        let openai_toml = toml::to_string_pretty(&openai).unwrap();
-        assert!(
-            openai_toml.contains("summary_tokens = 200000"),
-            "openai preset should write OpenAI's documented 200k compact_threshold:\n{openai_toml}"
-        );
-
-        for key in ["anthropic", "xai", "meta", "gemini"] {
+    fn presets_inherit_default_summary_tokens() {
+        for key in ["anthropic", "openai", "xai", "meta", "gemini"] {
             let model = model_config_from_preset(preset_by_key(key).unwrap());
             let text = toml::to_string_pretty(&model).unwrap();
             assert!(
@@ -653,6 +660,62 @@ mod tests {
                 "{key} preset should inherit the 150k default:\n{text}"
             );
         }
+    }
+
+    #[test]
+    fn openai_preset_inherits_default_summary_threshold_and_prices_long_context_tier() {
+        let openai = model_config_from_preset(preset_by_key("openai").unwrap());
+        assert_eq!(openai.summary_tokens, None);
+        assert_eq!(openai.summary_token_threshold(), 150_000);
+        let openai_toml = toml::to_string_pretty(&openai).unwrap();
+        assert!(
+            !openai_toml.contains("summary_tokens"),
+            "openai preset should inherit the 150k default:\n{openai_toml}"
+        );
+
+        let price = openai.price.expect("openai preset has list prices");
+        assert_eq!(
+            price.long_context,
+            Some(tellm_config::LongContextPrice {
+                above_input_tokens: 272_000,
+                input_multiplier: 2.0,
+                output_multiplier: 1.5,
+            })
+        );
+
+        let at_threshold = tellm_core::Usage {
+            input_tokens: 272_000,
+            output_tokens: 1_000,
+            ..Default::default()
+        };
+        let just_above = tellm_core::Usage {
+            input_tokens: 272_001,
+            output_tokens: 1_000,
+            ..Default::default()
+        };
+        let long_request = tellm_core::Usage {
+            input_tokens: 300_000,
+            output_tokens: 1_000,
+            ..Default::default()
+        };
+        let with_cache_and_search = tellm_core::Usage {
+            input_tokens: 200_000,
+            cached_input_tokens: 50_000,
+            cache_write_tokens: 22_001,
+            output_tokens: 1_000,
+            web_searches: 2,
+            ..Default::default()
+        };
+
+        assert!((price.cost_usd(&at_threshold) - 2.216).abs() < 1e-9);
+        assert!((price.cost_usd(&just_above) - 4.412_016).abs() < 1e-9);
+        assert!((price.cost_usd(&long_request) - 4.86).abs() < 1e-9);
+        // 272,001 total input across buckets triggers 2x input/cache and 1.5x output;
+        // web searches stay flat ($0.02 for 2 searches).
+        let expected_mixed = (0.200 * 8.0 + 0.050 * 0.40 + 0.022_001 * 10.0) * 2.0
+            + (0.001 * 40.0) * 1.5
+            + 2.0 * 10.0 / 1_000.0;
+        assert!((price.cost_usd(&with_cache_and_search) - expected_mixed).abs() < 1e-9);
     }
 
     #[test]
