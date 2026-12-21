@@ -719,11 +719,14 @@ calls a billing API and never fetches prices.
   three buttons. "Summarize" runs `/summary`, "New chat" runs `/new`, and
   "Keep going" runs `/summary later`, which keeps the conversation and
   closes the offer. Nothing goes to the model until "Summarize" is pressed.
-  The buttons work only while the offer is open: a press closes it and
-  removes them, and a new conversation (a summary, `/new`, or anything else
-  that resets the chat) makes its own offer when it reaches the budget, so
-  an old "New chat" never throws away a newer conversation; a stale press
-  answers that the button no longer works. An offer that Telegram didn't
+  The buttons work only while the offer is open and only on the keyboard
+  message that made that offer (matched by chat and message id): a press
+  closes it atomically before acting and removes the buttons, a reset
+  across the send never opens stale buttons, a text-only fallback closes
+  the offer with no active keyboard, and a new conversation (a summary,
+  `/new`, or anything else that resets the chat) or a restarted process
+  never lets an earlier offer's buttons act on a newer conversation; a
+  stale press answers that the button no longer works. An offer that Telegram didn't
   take is made again after the next reply. A pressed summary that fails
   leaves the conversation unchanged and says so; `/summary` tries again. At
   the byte cap, the offer says that files and pictures carry over only as

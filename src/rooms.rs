@@ -117,11 +117,11 @@ pub enum SummaryOffer {
     /// Not made in this conversation yet.
     #[default]
     NotMade,
-    /// Made, and its buttons work until one is pressed or the conversation
-    /// ends.
-    Open,
-    /// Answered, or turned down with `/summary later`: not made again in
-    /// this conversation.
+    /// Made with an inline keyboard on `(chat_id, message_id)`: only a press
+    /// on that message works, until one is pressed or the conversation ends.
+    Open { chat_id: i64, message_id: i64 },
+    /// Answered, delivered only as text without buttons, or turned down
+    /// with `/summary later`: not made again in this conversation.
     Closed,
 }
 
@@ -1058,7 +1058,10 @@ mod tests {
             Some(summary::Trigger::HistoryBytes)
         );
 
-        room.summary_offer = SummaryOffer::Open;
+        room.summary_offer = SummaryOffer::Open {
+            chat_id: 42,
+            message_id: 30,
+        };
         assert_eq!(room.summary_offer_due(ModelAuth::ApiKey), None, "only once");
         room.summary_offer = SummaryOffer::Closed;
         assert_eq!(room.summary_offer_due(ModelAuth::ApiKey), None);

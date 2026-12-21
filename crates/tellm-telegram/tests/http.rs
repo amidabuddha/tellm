@@ -534,6 +534,34 @@ async fn rejected_model_keyboard_falls_back_to_text_commands() {
 }
 
 #[tokio::test]
+async fn send_buttons_returns_the_sent_message_id_and_none_on_text_fallback() {
+    let mock = MockTelegram::start(vec![
+        MockResponse::json_ok(json!({ "message_id": 30 })),
+        MockResponse::json_error(400, "keyboard rejected"),
+        MockResponse::json_ok(json!({ "message_id": 31 })),
+    ]);
+    let rows = vec![vec![Button {
+        label: "Chat".to_string(),
+        data: "/mode chat".to_string(),
+    }]];
+
+    let message_id = client(&mock)
+        .send_buttons(42, "Pick a mode:", &rows)
+        .await
+        .unwrap();
+    assert_eq!(message_id, Some(30));
+
+    let fallback = client(&mock)
+        .send_buttons(42, "Pick a mode:", &rows)
+        .await
+        .unwrap();
+    assert_eq!(
+        fallback, None,
+        "a text-only fallback has no active keyboard"
+    );
+}
+
+#[tokio::test]
 async fn stalled_api_request_times_out_instead_of_hanging() {
     let mock = MockTelegram::start_stalled();
 

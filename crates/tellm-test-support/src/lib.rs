@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -75,6 +76,16 @@ impl MockResponse {
 pub struct MockHttpServer {
     base_url: String,
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    shutdown: Option<(Arc<AtomicBool>, SocketAddr)>,
+}
+
+impl Drop for MockHttpServer {
+    fn drop(&mut self) {
+        if let Some((stop, addr)) = &self.shutdown {
+            stop.store(true, Ordering::Release);
+            let _ = TcpStream::connect(addr);
+        }
+    }
 }
 
 impl MockHttpServer {
@@ -109,6 +120,48 @@ impl MockHttpServer {
         Self {
             base_url: format!("http://{addr}"),
             requests,
+            shutdown: None,
+        }
+    }
+
+    /// Serves requests using `handler` until this server is dropped.
+    pub fn start_with(
+        mut handler: impl FnMut(&RecordedRequest) -> MockResponse + Send + 'static,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("mock server must bind");
+        let addr = listener.local_addr().expect("mock server must have addr");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let thread_requests = Arc::clone(&requests);
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+
+        thread::spawn(move || {
+            while !thread_stop.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                if thread_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("mock server read timeout failed");
+                let Some(request) = read_request(&mut stream) else {
+                    continue;
+                };
+                thread_requests
+                    .lock()
+                    .expect("mock request lock poisoned")
+                    .push(request.clone());
+                let response = handler(&request);
+                write_response(&mut stream, response);
+            }
+        });
+
+        Self {
+            base_url: format!("http://{addr}"),
+            requests,
+            shutdown: Some((stop, addr)),
         }
     }
 
@@ -135,6 +188,7 @@ impl MockHttpServer {
         Self {
             base_url: format!("http://{addr}"),
             requests,
+            shutdown: None,
         }
     }
 

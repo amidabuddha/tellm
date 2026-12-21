@@ -631,18 +631,21 @@ impl Telegram {
     }
 
     /// Send text with rows of buttons under it, as a plain `sendMessage` so
-    /// normal rich-message delivery keeps its fallback semantics. If the
-    /// buttons are refused, the text goes out with each button's command on
-    /// its own line instead.
+    /// normal rich-message delivery keeps its fallback semantics. Returns
+    /// `Ok(Some(message_id))` when the inline keyboard message was accepted,
+    /// or `Ok(None)` when Telegram refused the buttons and the text fallback
+    /// was sent instead (with each button's command on its own line).
     pub async fn send_buttons(
         &self,
         target: impl Into<Target>,
         text: &str,
         rows: &[Vec<Button>],
-    ) -> Result<(), TelegramError> {
+    ) -> Result<Option<i64>, TelegramError> {
         let target = target.into();
         // Checked 2026-11-28 against core.telegram.org/bots/api#sendmessage,
-        // #inlinekeyboardmarkup and #inlinekeyboardbutton.
+        // #inlinekeyboardmarkup and #inlinekeyboardbutton; rechecked
+        // 2026-12-21 that sendMessage returns a Message with integer
+        // message_id.
         let sent = self
             .post_json::<Value>(
                 "sendMessage",
@@ -656,14 +659,15 @@ impl Telegram {
             )
             .await;
         match sent {
-            Ok(_) => Ok(()),
+            Ok(message) => Ok(message.get("message_id").and_then(Value::as_i64)),
             Err(error) => {
                 log::warn!(
                     target: "tellm::telegram",
                     "buttons failed; sending text fallback error=\"{error}\""
                 );
                 self.send_message(target, &buttons_fallback_text(text, rows))
-                    .await
+                    .await?;
+                Ok(None)
             }
         }
     }
@@ -739,7 +743,8 @@ impl Telegram {
         if rows.is_empty() {
             return Err(TelegramError::EmptyModelPicker);
         }
-        self.send_buttons(target, text, &rows).await
+        self.send_buttons(target, text, &rows).await?;
+        Ok(())
     }
 
     /// Replace the buttons under one of the bot's messages; no rows removes

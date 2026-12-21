@@ -1668,7 +1668,9 @@ async fn handle_button(
     let no_longer = || ("This button no longer works.".to_string(), false);
     let (answer, alert) = match route {
         Route::Command(action) => {
-            if answers_summary_offer(&action) && !close_summary_offer(chat_id, handles).await {
+            if answers_summary_offer(&action)
+                && !close_summary_offer(chat_id, message.chat.id, message.message_id, handles).await
+            {
                 no_longer()
             } else if let Some(note) = kept_choice(chat_id, &action, handles).await {
                 remove_buttons(chat_id, message.message_id, handles).await;
@@ -1705,16 +1707,31 @@ fn answers_summary_offer(action: &CommandAction) -> bool {
     )
 }
 
-/// Closes the room's open offer to summarize, for a press of one of its
-/// buttons. `false` when no offer is open: it was answered already, or the
-/// conversation it was made for has ended, so an old "New chat" never
-/// throws away a newer conversation.
-async fn close_summary_offer(chat_id: i64, handles: &RuntimeHandles) -> bool {
+/// Closes the room's open offer to summarize, for a press on the message
+/// that carries that offer's buttons. `false` when no offer is open for
+/// `(chat_id, message_id)`: it was answered already, delivered without
+/// buttons, belongs to an earlier conversation or another chat, or came
+/// from before a restart, so an old button never acts on a newer
+/// conversation.
+async fn close_summary_offer(
+    chat_id: i64,
+    message_chat_id: i64,
+    message_id: i64,
+    handles: &RuntimeHandles,
+) -> bool {
+    if message_chat_id != chat_id {
+        return false;
+    }
     let mut rooms = handles.rooms.lock().await;
     let Some(room) = rooms.get_mut(chat_id) else {
         return false;
     };
-    if room.summary_offer != SummaryOffer::Open {
+    if room.summary_offer
+        != (SummaryOffer::Open {
+            chat_id,
+            message_id,
+        })
+    {
         return false;
     }
     room.summary_offer = SummaryOffer::Closed;
@@ -2765,43 +2782,50 @@ async fn offer_summary_when_due(
     cancelled: &AtomicBool,
     auth: tellm_config::ModelAuth,
 ) -> Result<(), String> {
-    let due = {
-        let rooms = handles.rooms.lock().await;
-        rooms
-            .get(chat_id)
-            .and_then(|room| room.summary_offer_due(auth))
-    };
-    let Some(trigger) = due else {
-        return Ok(());
-    };
     if !worker_can_reply(chat_id, handles, cancelled).await {
         return Ok(());
     }
-    let generation = {
-        let mut rooms = handles.rooms.lock().await;
-        let Some(room) = rooms.get_mut(chat_id) else {
-            return Ok(());
-        };
-        room.summary_offer = SummaryOffer::Open;
-        room.generation()
+    let due = {
+        let rooms = handles.rooms.lock().await;
+        rooms.get(chat_id).and_then(|room| {
+            room.summary_offer_due(auth)
+                .map(|trigger| (trigger, room.generation()))
+        })
     };
-    let sent = send_choices(
-        handles,
-        chat_id,
-        &trigger.offer(),
-        &buttons::summary_offer(),
-    )
-    .await;
-    if sent.is_err() {
+    let Some((trigger, generation)) = due else {
+        return Ok(());
+    };
+    let message_id = handles
+        .telegram
+        .send_buttons(chat_id, &trigger.offer(), &buttons::summary_offer())
+        .await
+        .map_err(|error| error.to_string())?;
+    let still_current = if cancelled.load(Ordering::Acquire) {
+        false
+    } else {
         let mut rooms = handles.rooms.lock().await;
-        if let Some(room) = rooms
-            .get_mut(chat_id)
-            .filter(|room| room.generation() == generation)
-        {
-            room.summary_offer = SummaryOffer::NotMade;
+        if let Some(room) = rooms.get_mut(chat_id).filter(|room| {
+            room.generation() == generation && room.summary_offer == SummaryOffer::NotMade
+        }) {
+            room.summary_offer = match message_id {
+                Some(message_id) => SummaryOffer::Open {
+                    chat_id,
+                    message_id,
+                },
+                None => SummaryOffer::Closed,
+            };
+            true
+        } else {
+            false
         }
+    };
+    if !still_current
+        && let Some(message_id) = message_id
+        && worker_can_reply(chat_id, handles, cancelled).await
+    {
+        remove_buttons(chat_id, message_id, handles).await;
     }
-    sent
+    Ok(())
 }
 
 /// Runs before each turn of a room's conversation. A history over the byte
@@ -3873,6 +3897,7 @@ async fn send_choices(
         .telegram
         .send_buttons(chat_id, text, rows)
         .await
+        .map(|_| ())
         .map_err(|error| error.to_string())
 }
 
@@ -6947,7 +6972,12 @@ mod tests {
     fn telegram_mock() -> MockHttpServer {
         MockHttpServer::start(
             (0..12)
-                .map(|_| MockResponse::json(200, serde_json::json!({ "ok": true, "result": true })))
+                .map(|_| {
+                    MockResponse::json(
+                        200,
+                        serde_json::json!({ "ok": true, "result": { "message_id": 30 } }),
+                    )
+                })
                 .collect(),
         )
     }
@@ -7289,10 +7319,439 @@ mod tests {
 
     /// A press of one of the buttons under the offer to summarize.
     fn offer_press(command: &str) -> IncomingMessage {
+        offer_press_on(30, command)
+    }
+
+    fn offer_press_on(message_id: i64, command: &str) -> IncomingMessage {
         let mut press = text_message(command);
-        press.message_id = 30;
-        press.button_press = Some("query".to_string());
+        press.message_id = message_id;
+        press.button_press = Some(format!("query-{message_id}-{command}"));
         press
+    }
+
+    /// Telegram mock that assigns sequential `message_id`s starting at
+    /// `first_offer_id` to `sendMessage` requests and succeeds on every
+    /// other Telegram method.
+    fn telegram_mock_with_offer_ids(first_offer_id: i64) -> MockHttpServer {
+        let next_id = std::sync::atomic::AtomicI64::new(first_offer_id);
+        MockHttpServer::start_with(move |request| {
+            if request.path.ends_with("/sendMessage") {
+                let id = next_id.fetch_add(1, Ordering::AcqRel);
+                MockResponse::json(
+                    200,
+                    serde_json::json!({ "ok": true, "result": { "message_id": id } }),
+                )
+            } else {
+                MockResponse::json(
+                    200,
+                    serde_json::json!({ "ok": true, "result": { "message_id": 1 } }),
+                )
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn an_earlier_offers_buttons_cannot_affect_a_newer_conversations_offer() {
+        for stale_button in ["/new", "/summary", "/summary later"] {
+            let telegram = telegram_mock_with_offer_ids(30);
+            let provider = MockHttpServer::start(vec![
+                completion("Reply A.", 148_000, 2_000),
+                completion("Reply B.", 148_000, 2_000),
+                completion("- Notes B.", 151_000, 200),
+            ]);
+            let handles = mock_handles(&telegram, &provider);
+            let cancelled = AtomicBool::new(false);
+
+            // Conversation A hits 150k tokens -> offer A (message ID 30).
+            handle_model_message(42, text_message("First chat"), &handles, &cancelled)
+                .await
+                .unwrap();
+            // Start conversation B without answering offer A.
+            handle_allowed_message(42, text_message("/new"), &handles, &cancelled)
+                .await
+                .unwrap();
+            // Conversation B hits 150k tokens -> offer B (message ID 31).
+            handle_model_message(42, text_message("Second chat"), &handles, &cancelled)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                provider.requests().len(),
+                2,
+                "exactly two ordinary provider calls ({stale_button})"
+            );
+            assert_eq!(request_bodies(&telegram, "sendMessage").len(), 2);
+
+            let snapshot = {
+                let rooms = handles.rooms.lock().await;
+                let room = rooms.get(42).unwrap();
+                (
+                    room.history.clone(),
+                    room.cost,
+                    room.generation(),
+                    room.summary.clone(),
+                    room.summary_offer,
+                )
+            };
+
+            // Press a button from old offer A (30) while offer B (31) is open.
+            handle_allowed_message(42, offer_press_on(30, stale_button), &handles, &cancelled)
+                .await
+                .unwrap();
+
+            let answers = request_bodies(&telegram, "answerCallbackQuery");
+            assert_eq!(
+                answers.last().unwrap()["text"],
+                "This button no longer works.",
+                "stale button {stale_button} must be rejected"
+            );
+            assert_eq!(
+                provider.requests().len(),
+                2,
+                "stale button {stale_button} must not dispatch a provider call"
+            );
+            {
+                let rooms = handles.rooms.lock().await;
+                let room = rooms.get(42).unwrap();
+                assert_eq!(
+                    room.history, snapshot.0,
+                    "history changed on {stale_button}"
+                );
+                assert_eq!(room.cost, snapshot.1, "cost changed on {stale_button}");
+                assert_eq!(
+                    room.generation(),
+                    snapshot.2,
+                    "generation changed on {stale_button}"
+                );
+                assert_eq!(
+                    room.summary, snapshot.3,
+                    "summary changed on {stale_button}"
+                );
+                assert_eq!(
+                    room.summary_offer, snapshot.4,
+                    "open offer changed on {stale_button}"
+                );
+            }
+
+            // The current offer (31) must still work exactly once.
+            handle_allowed_message(42, offer_press_on(31, stale_button), &handles, &cancelled)
+                .await
+                .unwrap();
+            match stale_button {
+                "/new" => {
+                    let rooms = handles.rooms.lock().await;
+                    let room = rooms.get(42).unwrap();
+                    assert!(room.history.is_empty());
+                    assert_eq!(room.summary_offer, SummaryOffer::NotMade);
+                    assert_eq!(provider.requests().len(), 2);
+                }
+                "/summary" => {
+                    let rooms = handles.rooms.lock().await;
+                    let room = rooms.get(42).unwrap();
+                    assert!(room.history.is_empty());
+                    assert_eq!(room.summary.as_deref(), Some("- Notes B."));
+                    assert_eq!(room.summary_offer, SummaryOffer::NotMade);
+                    assert_eq!(provider.requests().len(), 3);
+                }
+                "/summary later" => {
+                    let rooms = handles.rooms.lock().await;
+                    let room = rooms.get(42).unwrap();
+                    assert_eq!(room.history, snapshot.0);
+                    assert_eq!(room.summary_offer, SummaryOffer::Closed);
+                    assert_eq!(provider.requests().len(), 2);
+                }
+                _ => unreachable!(),
+            }
+
+            // A duplicate callback on offer 31 must be rejected without acting again.
+            let gen_after_use = handles.rooms.lock().await.get(42).unwrap().generation();
+            let calls_after_use = provider.requests().len();
+            handle_allowed_message(42, offer_press_on(31, stale_button), &handles, &cancelled)
+                .await
+                .unwrap();
+            let answers = request_bodies(&telegram, "answerCallbackQuery");
+            assert_eq!(
+                answers.last().unwrap()["text"],
+                "This button no longer works.",
+                "duplicate callback on 31 ({stale_button}) must be rejected"
+            );
+            assert_eq!(provider.requests().len(), calls_after_use);
+            assert_eq!(
+                handles.rooms.lock().await.get(42).unwrap().generation(),
+                gen_after_use
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reset_while_sending_the_offer_does_not_open_stale_buttons() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let next_id = std::sync::atomic::AtomicI64::new(30);
+        let telegram = MockHttpServer::start_with(move |request| {
+            if request.path.ends_with("/sendMessage") {
+                let id = next_id.fetch_add(1, Ordering::AcqRel);
+                if id == 30 {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.lock().unwrap().recv();
+                }
+                MockResponse::json(
+                    200,
+                    serde_json::json!({ "ok": true, "result": { "message_id": id } }),
+                )
+            } else {
+                MockResponse::json(
+                    200,
+                    serde_json::json!({ "ok": true, "result": { "message_id": 1 } }),
+                )
+            }
+        });
+        let provider = MockHttpServer::start(vec![
+            completion("Reply A.", 148_000, 2_000),
+            completion("Reply B.", 148_000, 2_000),
+        ]);
+        let handles = mock_handles(&telegram, &provider);
+        let cancelled = Arc::new(AtomicBool::new(false));
+
+        let turn_handles = handles.clone();
+        let turn_cancelled = Arc::clone(&cancelled);
+        let turn = tokio::spawn(async move {
+            handle_model_message(42, text_message("First"), &turn_handles, &turn_cancelled).await
+        });
+
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("offer sendMessage should arrive");
+        })
+        .await
+        .unwrap();
+
+        // Reset the room while the offer send is in flight.
+        handles.rooms.lock().await.reset_all_history();
+        release_tx.send(()).unwrap();
+        turn.await.unwrap().unwrap();
+
+        assert_eq!(
+            handles.rooms.lock().await.get(42).unwrap().summary_offer,
+            SummaryOffer::NotMade,
+            "an offer sent across a reset must not open on the new conversation"
+        );
+
+        handle_allowed_message(42, offer_press_on(30, "/new"), &handles, &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(
+            request_bodies(&telegram, "answerCallbackQuery")
+                .last()
+                .unwrap()["text"],
+            "This button no longer works."
+        );
+
+        // Even after a later conversation opens offer 31, offer 30 stays stale.
+        handle_model_message(42, text_message("Second"), &handles, &cancelled)
+            .await
+            .unwrap();
+        let history_before = handles.rooms.lock().await.get(42).unwrap().history.clone();
+        handle_allowed_message(42, offer_press_on(30, "/new"), &handles, &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(
+            handles.rooms.lock().await.get(42).unwrap().history,
+            history_before
+        );
+        assert_eq!(
+            request_bodies(&telegram, "answerCallbackQuery")
+                .last()
+                .unwrap()["text"],
+            "This button no longer works."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reset_through_another_command_invalidates_the_previous_offer() {
+        let telegram = telegram_mock_with_offer_ids(30);
+        let provider = MockHttpServer::start(vec![
+            completion("Reply A.", 148_000, 2_000),
+            completion("Reply B.", 148_000, 2_000),
+        ]);
+        let handles = mock_handles(&telegram, &provider);
+        let cancelled = AtomicBool::new(false);
+
+        handle_model_message(42, text_message("First"), &handles, &cancelled)
+            .await
+            .unwrap();
+        // Reset through /role instead of /new.
+        handle_allowed_message(42, text_message("/role Be brief."), &handles, &cancelled)
+            .await
+            .unwrap();
+        handle_allowed_message(42, offer_press_on(30, "/new"), &handles, &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(
+            request_bodies(&telegram, "answerCallbackQuery")
+                .last()
+                .unwrap()["text"],
+            "This button no longer works."
+        );
+
+        // Conversation B reaches 150k -> offer 31. Old offer 30 must still fail.
+        handle_model_message(42, text_message("Second"), &handles, &cancelled)
+            .await
+            .unwrap();
+        let history_before = handles.rooms.lock().await.get(42).unwrap().history.clone();
+        handle_allowed_message(42, offer_press_on(30, "/new"), &handles, &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(
+            handles.rooms.lock().await.get(42).unwrap().history,
+            history_before
+        );
+        assert_eq!(
+            request_bodies(&telegram, "answerCallbackQuery")
+                .last()
+                .unwrap()["text"],
+            "This button no longer works."
+        );
+    }
+
+    #[tokio::test]
+    async fn an_old_offer_button_from_before_restart_cannot_act_on_a_new_conversation() {
+        let telegram = telegram_mock_with_offer_ids(30);
+        let provider = MockHttpServer::start(vec![
+            completion("Before restart.", 148_000, 2_000),
+            completion("After restart.", 148_000, 2_000),
+        ]);
+        let cancelled = AtomicBool::new(false);
+
+        // First process: conversation reaches 150k -> offer 30.
+        let before_restart = mock_handles(&telegram, &provider);
+        handle_model_message(42, text_message("Before"), &before_restart, &cancelled)
+            .await
+            .unwrap();
+        let pre_restart_gen = before_restart
+            .rooms
+            .lock()
+            .await
+            .get(42)
+            .unwrap()
+            .generation();
+
+        // Restart: fresh in-memory RoomStates; local generation starts over at 0.
+        let after_restart = mock_handles(&telegram, &provider);
+        handle_allowed_message(42, offer_press_on(30, "/new"), &after_restart, &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(
+            request_bodies(&telegram, "answerCallbackQuery")
+                .last()
+                .unwrap()["text"],
+            "This button no longer works."
+        );
+
+        // New conversation reaches 150k (same local generation as pre-restart!) -> offer 31.
+        handle_model_message(42, text_message("After"), &after_restart, &cancelled)
+            .await
+            .unwrap();
+        let (post_restart_gen, history_before) = {
+            let rooms = after_restart.rooms.lock().await;
+            let room = rooms.get(42).unwrap();
+            (room.generation(), room.history.clone())
+        };
+        assert_eq!(
+            post_restart_gen, pre_restart_gen,
+            "process-local generation repeats across restart"
+        );
+
+        for stale_button in ["/new", "/summary", "/summary later"] {
+            handle_allowed_message(
+                42,
+                offer_press_on(30, stale_button),
+                &after_restart,
+                &cancelled,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                request_bodies(&telegram, "answerCallbackQuery")
+                    .last()
+                    .unwrap()["text"],
+                "This button no longer works.",
+                "pre-restart button {stale_button} must fail"
+            );
+            assert_eq!(
+                after_restart.rooms.lock().await.get(42).unwrap().history,
+                history_before
+            );
+        }
+        assert_eq!(provider.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn duplicate_summary_callback_after_failure_does_not_retry_and_chat_mismatch_is_rejected()
+    {
+        let telegram = telegram_mock_with_offer_ids(30);
+        let provider = MockHttpServer::start(vec![
+            completion("Reply A.", 148_000, 2_000),
+            MockResponse::json(500, serde_json::json!({ "error": { "message": "boom" } })),
+        ]);
+        let handles = mock_handles(&telegram, &provider);
+        let cancelled = AtomicBool::new(false);
+
+        handle_model_message(42, text_message("First"), &handles, &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(
+            handles.rooms.lock().await.get(42).unwrap().summary_offer,
+            SummaryOffer::Open {
+                chat_id: 42,
+                message_id: 30,
+            }
+        );
+
+        // Wrong chat id on the callback message must not match even with message_id 30.
+        let mut wrong_chat = offer_press_on(30, "/new");
+        wrong_chat.chat.id = 99;
+        handle_allowed_message(42, wrong_chat, &handles, &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(
+            request_bodies(&telegram, "answerCallbackQuery")
+                .last()
+                .unwrap()["text"],
+            "This button no longer works."
+        );
+        assert_eq!(
+            handles.rooms.lock().await.get(42).unwrap().summary_offer,
+            SummaryOffer::Open {
+                chat_id: 42,
+                message_id: 30,
+            }
+        );
+
+        // First Summarize press consumes the offer, then fails at the provider.
+        handle_allowed_message(42, offer_press_on(30, "/summary"), &handles, &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(provider.requests().len(), 2);
+        assert_eq!(
+            handles.rooms.lock().await.get(42).unwrap().summary_offer,
+            SummaryOffer::Closed
+        );
+        assert_eq!(handles.rooms.lock().await.get(42).unwrap().history.len(), 2);
+
+        // Duplicate callback on message 30 must not trigger another summary request.
+        handle_allowed_message(42, offer_press_on(30, "/summary"), &handles, &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(provider.requests().len(), 2);
+        assert_eq!(
+            request_bodies(&telegram, "answerCallbackQuery")
+                .last()
+                .unwrap()["text"],
+            "This button no longer works."
+        );
     }
 
     /// The label and command of each button under a sent message.
@@ -7345,7 +7804,13 @@ mod tests {
         {
             let rooms = handles.rooms.lock().await;
             let room = rooms.get(42).unwrap();
-            assert_eq!(room.summary_offer, SummaryOffer::Open);
+            assert_eq!(
+                room.summary_offer,
+                SummaryOffer::Open {
+                    chat_id: 42,
+                    message_id: 30,
+                }
+            );
             assert_eq!(room.history.len(), 4);
         }
 
