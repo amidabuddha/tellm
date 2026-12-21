@@ -982,7 +982,12 @@ calls a billing API and never fetches prices.
   (preserving in-flight work, queued messages, cancellation handles, and
   any usage-limit pause). Successful enqueues increment the room's
   waiting count atomically before the worker can consume them, once each
-  for fresh, normal, and replacement sends. When a worker has retired or
+  for fresh, normal, and replacement sends. Worker inbox-close and
+  registry-removal guards are constructed before spawning and moved into
+  the task future without holding the worker-registry lock across spawn,
+  so aborting a worker even before its first poll still releases its
+  queued messages, zeroes its waiting count, resolves its completion
+  signal, and removes its registration. When a worker has retired or
   been cancelled, the next message starts a replacement task that waits
   for the old one to end; cancellation reaches every live task for that
   chat, and shutdown aborts and joins all of them. When a room backs up

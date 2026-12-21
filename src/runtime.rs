@@ -347,6 +347,8 @@ impl ChatInbox {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.worker_active = false;
+            state.queue.clear();
+            state.waiting = 0;
         }
         self.notify.notify_waiters();
     }
@@ -432,7 +434,8 @@ type WorkerRegistry = Arc<StdMutex<BTreeMap<i64, Vec<WorkerRegistration>>>>;
 struct WorkerRegistration {
     worker_id: u64,
     cancelled: Arc<AtomicBool>,
-    abort_handle: tokio::task::AbortHandle,
+    abort_requested: bool,
+    abort_handle: Option<tokio::task::AbortHandle>,
     inbox: ChatInbox,
 }
 
@@ -1537,23 +1540,36 @@ fn spawn_chat_worker(
     let cancelled = Arc::new(AtomicBool::new(false));
     let worker_cancelled = Arc::clone(&cancelled);
     let workers = Arc::clone(&handles.workers);
-    let worker_guard_registry = Arc::clone(&workers);
-    // Register under the workers lock around tokio::spawn so the entry is
-    // visible before the worker can check `messages_waiting` or run its Drop
-    // guard, and so cancellation reaches it immediately.
-    let mut workers_guard = workers
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Construct the cleanup guards BEFORE tokio::spawn and move them into the
+    // future capture state so dropping the task before its first poll still
+    // resolves `done`, closes/clears the inbox, and removes the registration.
+    // Register before spawning without holding the workers lock across
+    // tokio::spawn so synchronous drop during runtime shutdown cannot deadlock.
+    let close_guard = ChatInboxCloseGuard(inbox.clone());
+    let registry_guard = WorkerRegistryGuard {
+        chat_id,
+        worker_id,
+        workers: Arc::clone(&workers),
+    };
+    {
+        let mut workers_guard = workers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        workers_guard
+            .entry(chat_id)
+            .or_default()
+            .push(WorkerRegistration {
+                worker_id,
+                cancelled: Arc::clone(&cancelled),
+                abort_requested: false,
+                abort_handle: None,
+                inbox: inbox.clone(),
+            });
+    }
     let handle = tokio::spawn(async move {
-        // Dropped when this task ends, even by abort, which resolves `done`,
-        // closes the inbox, and removes this worker from the registry.
         let _done = done_tx;
-        let _close_guard = ChatInboxCloseGuard(worker_inbox.clone());
-        let _registry_guard = WorkerRegistryGuard {
-            chat_id,
-            worker_id,
-            workers: worker_guard_registry,
-        };
+        let _close_guard = close_guard;
+        let _registry_guard = registry_guard;
         if let Some(previous_done) = previous_done {
             let _ = previous_done.await;
         }
@@ -1671,16 +1687,22 @@ fn spawn_chat_worker(
         }
     });
 
-    workers_guard
-        .entry(chat_id)
-        .or_default()
-        .push(WorkerRegistration {
-            worker_id,
-            cancelled: Arc::clone(&cancelled),
-            abort_handle: handle.abort_handle(),
-            inbox: inbox.clone(),
-        });
-    drop(workers_guard);
+    let should_abort = {
+        let mut workers_guard = workers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        workers_guard
+            .get_mut(&chat_id)
+            .and_then(|list| list.iter_mut().find(|reg| reg.worker_id == worker_id))
+            .map(|reg| {
+                reg.abort_handle = Some(handle.abort_handle());
+                reg.abort_requested
+            })
+            .unwrap_or(false)
+    };
+    if should_abort {
+        handle.abort();
+    }
 
     ChatDispatcher {
         inbox,
@@ -1908,23 +1930,26 @@ fn remove_worker_registration(workers: &WorkerRegistry, chat_id: i64, worker_id:
 
 fn cancel_chat_worker(workers: &WorkerRegistry, chat_id: i64, abort: bool) {
     let abort_handles: Vec<_> = {
-        let workers = workers
+        let mut workers = workers
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         workers
-            .get(&chat_id)
+            .get_mut(&chat_id)
             .into_iter()
             .flatten()
-            .map(|worker| {
+            .filter_map(|worker| {
                 worker.cancelled.store(true, Ordering::Release);
-                worker.abort_handle.clone()
+                if abort {
+                    worker.abort_requested = true;
+                    worker.abort_handle.clone()
+                } else {
+                    None
+                }
             })
             .collect()
     };
-    if abort {
-        for abort_handle in abort_handles {
-            abort_handle.abort();
-        }
+    for abort_handle in abort_handles {
+        abort_handle.abort();
     }
 }
 
@@ -5142,7 +5167,8 @@ mod tests {
             vec![WorkerRegistration {
                 worker_id: 1,
                 cancelled: Arc::clone(&cancelled),
-                abort_handle: handle.abort_handle(),
+                abort_requested: false,
+                abort_handle: Some(handle.abort_handle()),
                 inbox: ChatInbox::new(None),
             }],
         );
@@ -5186,7 +5212,8 @@ mod tests {
             vec![WorkerRegistration {
                 worker_id: 1,
                 cancelled: Arc::clone(&cancelled),
-                abort_handle: target_worker.abort_handle(),
+                abort_requested: false,
+                abort_handle: Some(target_worker.abort_handle()),
                 inbox: ChatInbox::new(None),
             }],
         );
@@ -6229,7 +6256,8 @@ mod tests {
             vec![WorkerRegistration {
                 worker_id: 1,
                 cancelled: Arc::default(),
-                abort_handle: worker.abort_handle(),
+                abort_requested: false,
+                abort_handle: Some(worker.abort_handle()),
                 inbox: ChatInbox::new(Some(text_message("waiting"))),
             }],
         );
@@ -10991,6 +11019,87 @@ mod tests {
                 "{label}: failed incomplete summary must not count toward chat cost"
             );
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelling_a_worker_before_its_first_poll_cleans_up_inbox_and_registry() {
+        let telegram = telegram_mock();
+        let provider = MockHttpServer::start(vec![completion("Replacement answer.", 10, 5)]);
+        let handles = mock_handles(&telegram, &provider);
+        let mut dispatchers = BTreeMap::new();
+
+        // Without yielding on a current-thread runtime, enqueue the first
+        // message, abort the worker before its first poll, then enqueue a
+        // replacement on the same allowed chat.
+        send_to_chat_worker(
+            42,
+            text_message("first-cancelled"),
+            &handles,
+            &mut dispatchers,
+        );
+        let old_inbox = dispatchers[&42].inbox.clone();
+        cancel_chat_worker(&handles.workers, 42, true);
+        send_to_chat_worker(
+            42,
+            text_message("second-replacement"),
+            &handles,
+            &mut dispatchers,
+        );
+
+        // Await the aborted first task and let the replacement drain.
+        let previous = std::mem::take(&mut dispatchers.get_mut(&42).unwrap().previous);
+        assert_eq!(previous.len(), 1);
+        for handle in previous {
+            let _ = handle.await;
+        }
+        // Wait until the replacement finishes sending its answer.
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if !sent_texts(&telegram).is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("replacement worker should answer");
+
+        // The aborted worker's queue must be released and have zero waiting items.
+        assert_eq!(
+            old_inbox.waiting_count(),
+            0,
+            "aborted worker inbox must not retain phantom waiting count"
+        );
+        assert!(
+            old_inbox.state.lock().unwrap().queue.is_empty(),
+            "aborted worker inbox must release its queued message"
+        );
+        assert!(
+            !messages_waiting(&handles, 42),
+            "drained replacement must have no phantom waiting items"
+        );
+        assert!(
+            request_bodies(&telegram, "sendRichMessage")[0]
+                .get("reply_parameters")
+                .is_none(),
+            "replacement reply must not quote due to phantom waiting items from aborted worker"
+        );
+        {
+            let workers = handles.workers.lock().unwrap();
+            let list = workers.get(&42).expect("replacement still active");
+            assert_eq!(
+                list.len(),
+                1,
+                "finished aborted worker must not remain registered beside replacement"
+            );
+        }
+
+        // Shutdown must empty the registry completely.
+        stop_chat_workers(dispatchers, &handles.workers).await;
+        assert!(
+            handles.workers.lock().unwrap().is_empty(),
+            "registry must be empty after shutdown"
+        );
     }
 
     fn test_model(wire_format: WireFormat) -> ModelConfig {
