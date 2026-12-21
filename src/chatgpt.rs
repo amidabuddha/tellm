@@ -163,26 +163,39 @@ async fn write_record(record: LoginRecord) -> CliResult {
     tokio::task::spawn_blocking(move || save_record(&record).map(drop)).await?
 }
 
+const PLAN_NOT_GRANTED_ERROR: &str =
+    "the ChatGPT sign-in didn't allow plan use; run `tellm chatgpt login` to allow it";
+
+fn require_plan_granted(record: &LoginRecord) -> CliResult<()> {
+    if record
+        .registration
+        .as_ref()
+        .is_some_and(|registration| registration.plan_granted)
+    {
+        Ok(())
+    } else {
+        Err(PLAN_NOT_GRANTED_ERROR.into())
+    }
+}
+
 /// The access token a chat on the ChatGPT plan sends, refreshed first when
-/// it is expired or about to be. The error says what to do in a sentence
+/// it is expired or about to be. Reuses the initial validated record on the
+/// fresh-token path (one secret read) and rechecks plan permission after
+/// rereading under the refresh lock. The error says what to do in a sentence
 /// the chat can show.
 pub async fn plan_access_token() -> Result<String, String> {
     let record = read_signed_in_record()
         .await
         .map_err(|error| error.to_string())?;
-    if !record
-        .registration
-        .as_ref()
-        .is_some_and(|registration| registration.plan_granted)
-    {
-        return Err(
-            "the ChatGPT sign-in didn't allow plan use; run `tellm chatgpt login` to allow it"
-                .to_string(),
-        );
-    }
-    fresh_access_token(&ChatGptAuth::default())
-        .await
-        .map_err(|error| error.to_string())
+    fresh_access_token_from(
+        &ChatGptAuth::default(),
+        record,
+        || tellm_config::config_dir().map_err(Into::into),
+        read_signed_in_record,
+        write_record,
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
 /// The record and registration of a signed-in account, or the error that
@@ -504,9 +517,13 @@ fn respond(stream: &mut TcpStream, status: &str, body: &str) {
 }
 
 async fn models() -> CliResult {
-    let record = signed_in_record()?;
+    let record = read_signed_in_record().await?;
     let registration = record.registration.as_ref().expect("signed in");
-    let email = registration.email.as_deref().unwrap_or("unknown email");
+    let email = registration
+        .email
+        .as_deref()
+        .unwrap_or("unknown email")
+        .to_string();
     if !registration.plan_granted {
         println!(
             "Signed in to ChatGPT as {email}, but plan use was not allowed. \
@@ -515,7 +532,14 @@ async fn models() -> CliResult {
         return Ok(());
     }
     let auth = ChatGptAuth::default();
-    let access_token = fresh_access_token(&auth).await?;
+    let access_token = fresh_access_token_from(
+        &auth,
+        record,
+        || tellm_config::config_dir().map_err(Into::into),
+        read_signed_in_record,
+        write_record,
+    )
+    .await?;
     let models = auth
         .list_models(&access_token)
         .await
@@ -559,17 +583,37 @@ fn plan_error_message(error: ChatGptError) -> Box<dyn Error + Send + Sync> {
     format!("{advice} ({error})").into()
 }
 
-/// The access token, refreshed first when it is expired or about to be.
-/// Refreshes are serialized across tellm processes, because each one
-/// replaces the refresh token and a second use of the old one fails.
-async fn fresh_access_token(auth: &ChatGptAuth) -> CliResult<String> {
-    if let Some(token) = usable_token(&read_signed_in_record().await?) {
+/// Resolves a usable plan access token from an already-validated `initial`
+/// sign-in record, refreshing only when expired or near expiry. Refreshes
+/// are serialized across tellm processes with [`RefreshLock`], because each
+/// refresh rotates the refresh token and a second use of the old one fails.
+/// Plan permission is checked on the record actually used (both initially
+/// and after rereading under the lock or refreshing).
+async fn fresh_access_token_from<D, R, RFut, W, WFut>(
+    auth: &ChatGptAuth,
+    initial: LoginRecord,
+    lock_dir: D,
+    mut read_record: R,
+    mut write_record: W,
+) -> CliResult<String>
+where
+    D: FnOnce() -> CliResult<PathBuf>,
+    R: FnMut() -> RFut,
+    RFut: std::future::Future<Output = CliResult<LoginRecord>>,
+    W: FnMut(LoginRecord) -> WFut,
+    WFut: std::future::Future<Output = CliResult>,
+{
+    require_plan_granted(&initial)?;
+    if let Some(token) = usable_token(&initial) {
         return Ok(token);
     }
-    let _lock = RefreshLock::acquire(&tellm_config::config_dir()?).await?;
-    // Another process, or another chat of this one, may have refreshed while
-    // this one waited.
-    let mut record = read_signed_in_record().await?;
+    let lock_dir = lock_dir()?;
+    let _lock = RefreshLock::acquire(&lock_dir).await?;
+    // Another process, or another chat of this one, may have refreshed or
+    // re-signed-in while this one waited; recheck plan permission on the
+    // record actually used.
+    let mut record = read_record().await?;
+    require_plan_granted(&record)?;
     if let Some(token) = usable_token(&record) {
         return Ok(token);
     }
@@ -590,10 +634,16 @@ async fn fresh_access_token(auth: &ChatGptAuth) -> CliResult<String> {
                 session
                     .scopes
                     .clone_from(&registration.session.as_ref().expect("signed in").scopes);
+            } else {
+                registration.plan_granted = session.has_plan_scope();
             }
             let token = session.access_token.clone();
+            let granted = registration.plan_granted;
             registration.session = Some(session);
             write_record(record).await?;
+            if !granted {
+                return Err(PLAN_NOT_GRANTED_ERROR.into());
+            }
             Ok(token)
         }
         Err(error) if error.is_unusable_refresh_token() => {
@@ -898,6 +948,274 @@ mod tests {
                 .await
                 .unwrap();
         drop(lock);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn signed_in_test_record(
+        access_token: &str,
+        refresh_token: Option<&str>,
+        expires_at: u64,
+        plan_granted: bool,
+    ) -> LoginRecord {
+        LoginRecord {
+            ext_agent_host_id: "urn:uuid:test-host".into(),
+            registration: Some(Registration {
+                client_id: "oaiapp_test".into(),
+                subject: Some("sub-1".into()),
+                email: Some("me@example.com".into()),
+                plan_granted,
+                session: Some(Session {
+                    access_token: access_token.into(),
+                    refresh_token: refresh_token.map(str::to_string),
+                    scopes: if plan_granted {
+                        vec!["openid".into(), PLAN_SCOPE.into()]
+                    } else {
+                        vec!["openid".into()]
+                    },
+                    expires_at,
+                    earliest_refresh_at: None,
+                }),
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn fresh_plan_token_uses_initial_record_with_one_read_and_no_refresh() {
+        let dir = temp_dir("fresh-one-read");
+        let auth_server = tellm_test_support::MockHttpServer::start(Vec::new());
+        let auth = ChatGptAuth::with_base_urls(auth_server.base_url(), auth_server.base_url());
+
+        let store = std::sync::Arc::new(std::sync::Mutex::new(signed_in_test_record(
+            "fresh-token",
+            Some("r1"),
+            now_secs() + 3600,
+            true,
+        )));
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let read_once = || {
+            reads.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            store.lock().unwrap().clone()
+        };
+        let initial = read_once();
+        let reads_clone = std::sync::Arc::clone(&reads);
+        let store_r = std::sync::Arc::clone(&store);
+        let writes_clone = std::sync::Arc::clone(&writes);
+        let store_w = std::sync::Arc::clone(&store);
+
+        let token = fresh_access_token_from(
+            &auth,
+            initial,
+            || Ok(dir.clone()),
+            move || {
+                reads_clone.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let rec = store_r.lock().unwrap().clone();
+                async move { Ok(rec) }
+            },
+            move |rec| {
+                writes_clone.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                *store_w.lock().unwrap() = rec;
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(token, "fresh-token");
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::Acquire),
+            1,
+            "fresh-token path must perform only the initial read"
+        );
+        assert_eq!(writes.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert!(auth_server.requests().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_refresh_rotates_once_and_second_waiter_reuses_reread_token() {
+        let dir = temp_dir("concurrent-refresh");
+        let auth_server = tellm_test_support::MockHttpServer::start(vec![
+            tellm_test_support::MockResponse::json(
+                200,
+                serde_json::json!({
+                    "access_token": "rotated-access",
+                    "refresh_token": "r2",
+                    "expires_in": 3600,
+                    "scope": format!("openid {PLAN_SCOPE}")
+                }),
+            )
+            .then_bytes(Duration::from_millis(80), Vec::new()),
+        ]);
+        let store = std::sync::Arc::new(std::sync::Mutex::new(signed_in_test_record(
+            "expired-access",
+            Some("r1"),
+            now_secs().saturating_sub(60),
+            true,
+        )));
+        let writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let run_caller = || {
+            let auth = ChatGptAuth::with_base_urls(auth_server.base_url(), auth_server.base_url());
+            let initial = store.lock().unwrap().clone();
+            let dir = dir.clone();
+            let store_r = std::sync::Arc::clone(&store);
+            let store_w = std::sync::Arc::clone(&store);
+            let writes = std::sync::Arc::clone(&writes);
+            async move {
+                fresh_access_token_from(
+                    &auth,
+                    initial,
+                    || Ok(dir),
+                    move || {
+                        let rec = store_r.lock().unwrap().clone();
+                        async move { Ok(rec) }
+                    },
+                    move |rec| {
+                        writes.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        *store_w.lock().unwrap() = rec;
+                        async { Ok(()) }
+                    },
+                )
+                .await
+            }
+        };
+
+        let (t1, t2) = tokio::join!(run_caller(), run_caller());
+        assert_eq!(t1.unwrap(), "rotated-access");
+        assert_eq!(t2.unwrap(), "rotated-access");
+        assert_eq!(
+            auth_server.requests().len(),
+            1,
+            "second waiter must observe the rotated token on reread under RefreshLock"
+        );
+        assert_eq!(writes.load(std::sync::atomic::Ordering::Acquire), 1);
+        let saved = store.lock().unwrap().clone();
+        assert_eq!(
+            saved
+                .registration
+                .unwrap()
+                .session
+                .unwrap()
+                .refresh_token
+                .as_deref(),
+            Some("r2")
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn changed_plan_grant_under_lock_or_on_refresh_is_refused() {
+        let dir = temp_dir("changed-grant");
+        // Case 1: initial record allowed plan use (expired), but reread under
+        // RefreshLock reveals a newer login without plan permission.
+        let auth_server = tellm_test_support::MockHttpServer::start(Vec::new());
+        let auth = ChatGptAuth::with_base_urls(auth_server.base_url(), auth_server.base_url());
+        let initial = signed_in_test_record("old", Some("r1"), now_secs().saturating_sub(10), true);
+        let reread = signed_in_test_record("new-no-plan", Some("r2"), now_secs() + 3600, false);
+
+        let err = fresh_access_token_from(
+            &auth,
+            initial,
+            || Ok(dir.clone()),
+            move || {
+                let rec = reread.clone();
+                async move { Ok(rec) }
+            },
+            |_rec| async { Ok(()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("didn't allow plan use"), "{err}");
+        assert!(
+            auth_server.requests().is_empty(),
+            "revoked grant on reread must not refresh or return the token"
+        );
+
+        // Case 2: refresh response drops the plan scope -> record updated to
+        // plan_granted=false and access refused.
+        let auth_server2 = tellm_test_support::MockHttpServer::start(vec![
+            tellm_test_support::MockResponse::json(
+                200,
+                serde_json::json!({
+                    "access_token": "refreshed-no-plan",
+                    "refresh_token": "r3",
+                    "expires_in": 3600,
+                    "scope": "openid email"
+                }),
+            ),
+        ]);
+        let auth2 = ChatGptAuth::with_base_urls(auth_server2.base_url(), auth_server2.base_url());
+        let store = std::sync::Arc::new(std::sync::Mutex::new(signed_in_test_record(
+            "old",
+            Some("r1"),
+            now_secs().saturating_sub(10),
+            true,
+        )));
+        let initial = store.lock().unwrap().clone();
+        let store_r = std::sync::Arc::clone(&store);
+        let store_w = std::sync::Arc::clone(&store);
+        let err = fresh_access_token_from(
+            &auth2,
+            initial,
+            || Ok(dir.clone()),
+            move || {
+                let rec = store_r.lock().unwrap().clone();
+                async move { Ok(rec) }
+            },
+            move |rec| {
+                *store_w.lock().unwrap() = rec;
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("didn't allow plan use"), "{err}");
+        let saved = store.lock().unwrap().clone();
+        let reg = saved.registration.unwrap();
+        assert!(!reg.plan_granted);
+        assert_eq!(reg.session.unwrap().refresh_token.as_deref(), Some("r3"));
+
+        // Case 3: unusable refresh token clears the session while preserving registration.
+        let auth_server3 = tellm_test_support::MockHttpServer::start(vec![
+            tellm_test_support::MockResponse::json(
+                400,
+                serde_json::json!({ "error": "invalid_grant" }),
+            ),
+        ]);
+        let auth3 = ChatGptAuth::with_base_urls(auth_server3.base_url(), auth_server3.base_url());
+        let store3 = std::sync::Arc::new(std::sync::Mutex::new(signed_in_test_record(
+            "old",
+            Some("dead"),
+            now_secs().saturating_sub(10),
+            true,
+        )));
+        let initial3 = store3.lock().unwrap().clone();
+        let store3_r = std::sync::Arc::clone(&store3);
+        let store3_w = std::sync::Arc::clone(&store3);
+        let err = fresh_access_token_from(
+            &auth3,
+            initial3,
+            || Ok(dir.clone()),
+            move || {
+                let rec = store3_r.lock().unwrap().clone();
+                async move { Ok(rec) }
+            },
+            move |rec| {
+                *store3_w.lock().unwrap() = rec;
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("sign-in ended"), "{err}");
+        let saved3 = store3.lock().unwrap().clone();
+        assert!(saved3.registration.as_ref().unwrap().session.is_none());
+        assert_eq!(
+            saved3.registration.as_ref().unwrap().client_id,
+            "oaiapp_test"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }

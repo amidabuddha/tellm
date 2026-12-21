@@ -1405,11 +1405,14 @@ because tellm is an agent OpenAI hasn't verified.
   `api_key_secret`, `base_url` or `researcher`; config validation
   refuses them) sends each request with the sign-in's access token as its
   bearer to `https://api.openai.com/v1/responses`. The token is read from
-  the login record for every request and refreshed as above, under the same
-  lock as the terminal commands, with keychain access off the async
-  workers. Nothing is cached in the bot, so a new `tellm chatgpt login`
-  applies from the next message without a restart. The startup secret check
-  lists `chatgpt_login` when such a model is configured.
+  the login record once per request (reusing the initial validated record
+  when the token is fresh) and refreshed as above when near expiry, under
+  the same lock as the terminal commands, rereading under the lock and
+  rechecking plan permission on the record actually used, with keychain
+  access off the async workers. Nothing is cached in the bot, so a new
+  `tellm chatgpt login` applies from the next message without a restart.
+  The startup secret check lists `chatgpt_login` when such a model is
+  configured.
 - The route takes `store: false` and `stream: true` and refuses several
   request fields (checked 2026-12-15, preview limitations). tellm's
   Responses body sends none of them, and its `developer` system message is
