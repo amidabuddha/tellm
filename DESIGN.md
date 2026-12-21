@@ -1221,7 +1221,8 @@ itself.
   mentions of the bot are removed from the text. A reply carries the text or
   caption of the message it replies to, quoted under "Replying to your
   earlier message:" or "Replying to NAME:" (never that message's photo or
-  file). Only the turn's cost joins the room's total, and no summary runs.
+  file). A quoted message of the bot's loses its cost line, so the model
+  never sees its own bill. Only the turn's cost joins the room's total, and no summary runs.
   The answer quotes the message it answers (`reply_parameters`), so the
   group sees whose question it is. The cost line is off unless an owner
   turns it on with `/cost on`, since everyone would read what each answer

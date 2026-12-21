@@ -300,11 +300,13 @@ fn nano_usd(usd: f64) -> u64 {
     (usd.max(0.0) * NANO_USD_PER_DOLLAR).round() as u64
 }
 
+const UNKNOWN_COST_LINE: &str = "Cost unknown: the provider reported no usage";
+
 /// The line appended under a reply. `chat` already includes `reply`, and
 /// `context` is the chat's size as of this reply, when known.
 pub(crate) fn cost_line(reply: &ReplyCost, chat: &ChatCost, context: Option<ChatSize>) -> String {
     let Some(usage) = reply.usage else {
-        return "Cost unknown: the provider reported no usage".to_string();
+        return UNKNOWN_COST_LINE.to_string();
     };
     let mut line = match reply.cost {
         None => {
@@ -340,6 +342,28 @@ pub(crate) fn cost_line(reply: &ReplyCost, chat: &ChatCost, context: Option<Chat
         line.push_str(&format!(" · {}", chat_size(size)));
     }
     line
+}
+
+/// The text of one of the bot's messages without the cost line it closes
+/// with, if any, so a quoted reply never shows the model its own bill. A
+/// cost line sent on its own, after a reply of images only, leaves nothing.
+pub(crate) fn without_cost_line(text: &str) -> &str {
+    let text = text.trim_end();
+    let (body, last) = text.rsplit_once('\n').unwrap_or(("", text));
+    if is_cost_line(last.trim()) {
+        body.trim_end()
+    } else {
+        text
+    }
+}
+
+/// Whether a line has the shape of every form [`cost_line`] writes.
+fn is_cost_line(line: &str) -> bool {
+    line == UNKNOWN_COST_LINE
+        || (line.starts_with("Tokens ")
+            && line.contains(" in · ")
+            && line.contains(" out · no price set"))
+        || (line.starts_with("Cost ") && line.contains(" · this chat "))
 }
 
 /// What the cost line says beside the amount: the turn's searches and, when
@@ -710,6 +734,37 @@ mod tests {
             cost_line(&silent, &chat, None),
             "Cost unknown: the provider reported no usage"
         );
+    }
+
+    #[test]
+    fn a_quoted_reply_loses_every_form_of_cost_line_and_nothing_else() {
+        let mut chat = ChatCost::default();
+        let priced = ReplyCost::new(Some(usage(10_000, 50_000, 1_000, 2)), Some(&price()));
+        chat.record(&priced);
+        let unpriced = ReplyCost::new(Some(usage(154, 0, 755, 0)), None);
+        chat.record(&unpriced);
+        let lines = [
+            cost_line(&priced, &chat, None),
+            cost_line(&priced, &chat, Some(ChatSize::exact(61_000))),
+            cost_line(&unpriced, &chat, None),
+            cost_line(&unpriced, &chat, Some(ChatSize::exact(909))),
+            cost_line(&ReplyCost::new(None, None), &chat, None),
+        ];
+        for line in &lines {
+            assert_eq!(
+                without_cost_line(&format!("Answer.\nSecond line.\n\n{line}")),
+                "Answer.\nSecond line.",
+                "{line}"
+            );
+            assert_eq!(without_cost_line(line), "", "a cost line sent on its own");
+        }
+        for text in [
+            "Costs rose.\n\nCost of living · this year",
+            "Tokens 5 in · 6 out",
+            "Plain answer.\n",
+        ] {
+            assert_eq!(without_cost_line(text), text.trim_end());
+        }
     }
 
     #[test]

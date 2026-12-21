@@ -8,7 +8,7 @@ use std::ops::Range;
 use tellm_config::Config;
 use tellm_telegram::{Button, IncomingMessage, User};
 
-use crate::buttons;
+use crate::{buttons, cost};
 
 /// Who besides the bot can read a chat, as far as tellm is told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +76,10 @@ pub fn addressed_text(message: &IncomingMessage, bot: Bot<'_>) -> Option<String>
             .text
             .as_deref()
             .or(reply.caption.as_deref())
+            .map(|text| match replies_to_bot(message, bot) {
+                true => cost::without_cost_line(text),
+                false => text,
+            })
             .map(str::trim)
             .filter(|text| !text.is_empty())?;
         Some(reply_context(reply.from.as_ref(), quoted, bot))
@@ -372,6 +376,29 @@ mod tests {
         assert_eq!(
             addressed_text(&reply(8, "Ivo", "Shall we go?", "@tellm_bot"), BOT).as_deref(),
             Some("Replying to Ivo:\n> Shall we go?")
+        );
+        assert_eq!(
+            addressed_text(
+                &reply(
+                    99,
+                    "tellm",
+                    "Option B.\n\nCost ≈ $0.010 · this chat ≈ $0.020",
+                    "why?"
+                ),
+                BOT
+            )
+            .as_deref(),
+            Some("Replying to your earlier message:\n> Option B.\n\nwhy?"),
+            "the model never sees its own bill"
+        );
+        assert_eq!(
+            addressed_text(
+                &reply(8, "Ivo", "Paid.\nCost ≈ $0.010 · this chat ≈ $0.020", "ok?"),
+                BOT
+            )
+            .as_deref(),
+            Some("Replying to Ivo:\n> Paid.\n> Cost ≈ $0.010 · this chat ≈ $0.020\n\nok?"),
+            "only the bot's own messages carry a cost line"
         );
         let mut photo = reply(8, "Ivo", "", "@tellm_bot what is this?");
         photo.reply_to_message.as_mut().unwrap().text.take();
