@@ -209,6 +209,41 @@ Validity caveats (OpenAI refreshed 2026-07-10; Anthropic refreshed
   keep-alive so that networks which drop idle connections do not drop a long
   request (checked 2026-11-16 against platform.claude.com, thinking and API
   errors). A request that still times out is an ordinary provider error.
+- **Per-model request pass-through (`[models.KEY.request]`)**: any non-plan
+  model may carry an optional `[models.KEY.request]` TOML table of extra
+  JSON-compatible parameters merged into every outgoing provider request
+  body for that model (ordinary turns, standalone turns, `/summary`, and
+  delegated `research`), without adding new fields to `ChatRequest` or
+  hardcoding provider-specific knobs. Tellm-owned fields always remain typed
+  on `[models.KEY]` (such as `max_output_tokens` on Anthropic, which also
+  scales the non-streaming request timeout, and `thinking`/`max_effort`/
+  `off_effort`, which back interactive `/reasoning`). `Config::validate()`
+  rejects non-JSON TOML values (non-finite floats and TOML datetimes),
+  rejects `[models.KEY.request]` on `auth = "chatgpt"` (whose plan route
+  enforces its own strict schema), and rejects reserved tellm-managed keys
+  per wire format:
+  - Anthropic: `model`, `max_tokens`, `messages`, `system`, `tools`,
+    `tool_choice`, `cache_control`, `thinking`, `stream`, plus
+    `output_config.effort` (`output_config`, when present, must be a table).
+  - Responses: `model`, `input`, `instructions`, `store`, `stream`,
+    `background`, `previous_response_id`, `conversation`, `tools`,
+    `tool_choice`, `include`, plus `reasoning.effort` (`reasoning`, when
+    present, must be a table).
+  - Gemini: `model`, `input`, `store`, `stream`, `background`,
+    `previous_interaction_id`, `continuation_token`, `system_instruction`,
+    `tools`, `response_format`, `cache_control`, plus
+    `generation_config.thinking_level` (`generation_config`, when present,
+    must be a table).
+  - Compat: `model`, `messages`, `stream`, `stream_options`,
+    `reasoning_effort`, `tools`, `tool_choice`.
+  Nested JSON objects are deep-merged (`tellm_core::merge_request_fields`)
+  without overwriting keys tellm sets, so a model can pass subkeys such as
+  Gemini `generation_config.max_output_tokens`, OpenAI `reasoning.summary`
+  or `text.verbosity`, or Anthropic `output_config.format` without
+  clobbering `/reasoning`. Parameters that alter billing (such as
+  `service_tier`) do not automatically adjust `[models.KEY.price]`
+  estimates; invalid or unsupported provider parameters surface as ordinary
+  provider API errors.
 - **Capability toggles are gated at the toggle**: `/imagegen on` and
   `/websearch on` refuse in rooms whose wire format or model id can never
   honor them (image generation: Anthropic/compat/xAI/Meta/non-image Gemini models;
@@ -1624,7 +1659,10 @@ only, so a restart drops a pause and what it held.
   `max_effort` and `off_effort`, when present, are each one whitespace-free
   token; `max_output_tokens`, when present, is positive and belongs to an
   Anthropic model; `summary_tokens`, when present, is positive and is not
-  set on a ChatGPT plan (`auth = "chatgpt"`) model; `price` rates and multipliers must be finite and
+  set on a ChatGPT plan (`auth = "chatgpt"`) model; `[models.KEY.request]`,
+  when non-empty, is not set on a ChatGPT plan model, contains only
+  JSON-compatible values (no non-finite floats or TOML datetimes), and sets
+  no tellm-reserved top-level or nested keys for its wire format; `price` rates and multipliers must be finite and
   non-negative, the long-context input threshold must be positive,
   and unknown `price` fields are a parse
   error rather than silently ignored;

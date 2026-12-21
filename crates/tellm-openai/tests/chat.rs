@@ -1084,3 +1084,63 @@ fn cited_sources_are_read_from_output_text_url_citations() {
         ]
     );
 }
+
+#[tokio::test]
+async fn extra_request_fields_merge_into_responses_body_and_stay_off_chatgpt_plan() {
+    let mock = MockOpenAi::start(vec![
+        MockResponse::json(
+            200,
+            json!({
+                "status": "completed",
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "ok" }]
+                }]
+            }),
+        ),
+        MockResponse::bytes(
+            200,
+            "text/event-stream",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"plan ok\"}]}]}}\n\n",
+        ),
+    ]);
+    let extra: serde_json::Map<String, Value> = serde_json::from_value(json!({
+        "service_tier": "priority",
+        "max_output_tokens": 16000,
+        "store": true,
+        "text": { "verbosity": "low" },
+        "reasoning": { "effort": "low", "summary": "auto" }
+    }))
+    .unwrap();
+
+    let mut req = request();
+    req.image_generation = false;
+    client(&mock)
+        .with_request_fields(extra.clone())
+        .chat(&req)
+        .await
+        .unwrap();
+
+    let api_body = mock.requests()[0].json_body();
+    assert_eq!(api_body["store"], false);
+    assert_eq!(api_body["service_tier"], "priority");
+    assert_eq!(api_body["max_output_tokens"], 16000);
+    assert_eq!(api_body["text"], json!({ "verbosity": "low" }));
+    assert_eq!(
+        api_body["reasoning"],
+        json!({ "effort": "high", "summary": "auto" })
+    );
+
+    client(&mock)
+        .with_chatgpt_plan()
+        .with_request_fields(extra)
+        .chat(&req)
+        .await
+        .unwrap();
+    let plan_body = mock.requests()[1].json_body();
+    assert!(plan_body.get("service_tier").is_none());
+    assert!(plan_body.get("max_output_tokens").is_none());
+    assert!(plan_body.get("text").is_none());
+    assert_eq!(plan_body["stream"], true);
+}

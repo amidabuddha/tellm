@@ -84,7 +84,8 @@ use tellm_core::research;
 pub use tellm_core::research::CitedSource;
 use tellm_core::{
     ChatRequest, ChatResponse, ContentPart, GeneratedImage, Provider, ProviderError, ProviderReply,
-    ThinkingLevel, Usage, read_provider_response, trim_trailing_slash, usage_count,
+    ThinkingLevel, Usage, merge_request_fields, read_provider_response, trim_trailing_slash,
+    usage_count,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
@@ -111,6 +112,7 @@ pub struct Gemini {
     api_key: String,
     max_effort: Option<String>,
     off_effort: Option<String>,
+    request_fields: serde_json::Map<String, Value>,
 }
 
 impl Gemini {
@@ -123,6 +125,7 @@ impl Gemini {
             api_key: api_key.into(),
             max_effort: None,
             off_effort: None,
+            request_fields: serde_json::Map::new(),
         }
     }
 
@@ -141,6 +144,13 @@ impl Gemini {
         self
     }
 
+    /// Sets extra request fields merged into outgoing Interactions bodies
+    /// without overwriting tellm-owned keys.
+    pub fn with_request_fields(mut self, request_fields: serde_json::Map<String, Value>) -> Self {
+        self.request_fields = request_fields;
+        self
+    }
+
     pub fn with_base_url_and_timeout(
         api_key: impl Into<String>,
         base_url: Option<String>,
@@ -156,6 +166,7 @@ impl Gemini {
             api_key: api_key.into(),
             max_effort: None,
             off_effort: None,
+            request_fields: serde_json::Map::new(),
         }
     }
 }
@@ -198,12 +209,13 @@ impl Provider for Gemini {
             ));
         }
         let user_step = user_input_step(&request.input)?;
-        let body = request_body(
+        let mut body = request_body(
             request,
             user_step.clone(),
             self.off_effort.as_deref(),
             self.max_effort.as_deref(),
         )?;
+        merge_request_fields(&mut body, &self.request_fields);
         let response_body = self.send_request(body).await?;
         let steps = response_body
             .get("steps")

@@ -10695,6 +10695,39 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn model_request_table_fields_reach_the_provider_through_runtime_dispatch() {
+        let telegram = telegram_mock();
+        let provider = MockHttpServer::start(vec![completion("Configured reply.", 100, 20)]);
+        let handles = mock_handles(&telegram, &provider);
+        {
+            let mut config = handles.config.lock().await;
+            let configured: ModelConfig = toml::from_str(&format!(
+                "wire_format = \"compat\"\nmodel_name = \"local-m\"\nbase_url = \"{}/v1\"\n\n\
+                 [request]\nmax_tokens = 2048\ntemperature = 0.2\n\n\
+                 [request.provider]\norder = [\"Anthropic\"]\n",
+                provider.base_url()
+            ))
+            .unwrap();
+            config.models.insert("local".to_string(), configured);
+        }
+        let cancelled = AtomicBool::new(false);
+
+        handle_model_message(42, text_message("Hello."), &handles, &cancelled)
+            .await
+            .unwrap();
+
+        let body = provider.requests()[0].json_body();
+        assert_eq!(body["model"], "local-m");
+        assert_eq!(body["stream"], false);
+        assert_eq!(body["max_tokens"], 2048);
+        assert_eq!(body["temperature"], 0.2);
+        assert_eq!(
+            body["provider"],
+            serde_json::json!({ "order": ["Anthropic"] })
+        );
+    }
+
     fn test_model(wire_format: WireFormat) -> ModelConfig {
         ModelConfig {
             wire_format,
@@ -10710,6 +10743,7 @@ mod tests {
             summary_tokens: None,
             price: None,
             researcher: None,
+            request: BTreeMap::new(),
         }
     }
 }

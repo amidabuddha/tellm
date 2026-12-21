@@ -1879,6 +1879,7 @@ dependencies = [
  "keyring-core",
  "log",
  "serde",
+ "serde_json",
  "tellm-core",
  "thiserror",
  "toml",

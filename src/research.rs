@@ -558,6 +558,7 @@ mod tests {
             summary_tokens: None,
             price: None,
             researcher: None,
+            request: std::collections::BTreeMap::new(),
         }
     }
 

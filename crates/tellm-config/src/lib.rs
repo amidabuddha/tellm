@@ -146,6 +146,12 @@ pub struct ModelConfig {
     /// researcher of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub researcher: Option<String>,
+    /// Extra JSON fields merged into each outgoing provider request body for
+    /// this model (`[models.KEY.request]`). Reserved keys owned by tellm (per
+    /// wire format) and non-JSON TOML values are rejected by
+    /// [`Config::validate`]. Not allowed on `auth = "chatgpt"`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub request: BTreeMap<String, toml::Value>,
 }
 
 impl ModelConfig {
@@ -153,6 +159,17 @@ impl ModelConfig {
     /// chat-mode conversation into a new one.
     pub fn summary_token_threshold(&self) -> u64 {
         self.summary_tokens.unwrap_or(DEFAULT_SUMMARY_TOKENS)
+    }
+
+    /// The configured `[models.KEY.request]` pass-through fields converted to
+    /// a JSON object map. Non-JSON values (non-finite floats, TOML datetimes)
+    /// are rejected up front by [`Config::validate`] and skipped here if
+    /// constructed directly.
+    pub fn request_json(&self) -> serde_json::Map<String, serde_json::Value> {
+        self.request
+            .iter()
+            .filter_map(|(key, value)| toml_to_json(value).map(|json| (key.clone(), json)))
+            .collect()
     }
 }
 
@@ -504,6 +521,7 @@ impl Config {
                     ));
                 }
             }
+            validate_request_fields(key, model, &mut problems);
 
             if let Some(researcher) = &model.researcher {
                 if !matches!(
@@ -655,6 +673,178 @@ impl Config {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn validate_request_fields(key: &str, model: &ModelConfig, problems: &mut Vec<String>) {
+    if model.request.is_empty() {
+        return;
+    }
+    if model.auth == ModelAuth::ChatGpt {
+        problems.push(format!(
+            "model \"{key}\": auth \"chatgpt\" takes no request parameters; the plan enforces its own request schema"
+        ));
+        return;
+    }
+
+    let (reserved_top, reserved_nested): (&[&str], Option<(&str, &str)>) = match model.wire_format {
+        WireFormat::Anthropic => (
+            &[
+                "model",
+                "max_tokens",
+                "messages",
+                "system",
+                "tools",
+                "tool_choice",
+                "cache_control",
+                "thinking",
+                "stream",
+            ],
+            Some(("output_config", "effort")),
+        ),
+        WireFormat::Responses => (
+            &[
+                "model",
+                "input",
+                "instructions",
+                "store",
+                "stream",
+                "background",
+                "previous_response_id",
+                "conversation",
+                "tools",
+                "tool_choice",
+                "include",
+            ],
+            Some(("reasoning", "effort")),
+        ),
+        WireFormat::Gemini => (
+            &[
+                "model",
+                "input",
+                "store",
+                "stream",
+                "background",
+                "previous_interaction_id",
+                "continuation_token",
+                "system_instruction",
+                "tools",
+                "response_format",
+                "cache_control",
+            ],
+            Some(("generation_config", "thinking_level")),
+        ),
+        WireFormat::Compat => (
+            &[
+                "model",
+                "messages",
+                "stream",
+                "stream_options",
+                "reasoning_effort",
+                "tools",
+                "tool_choice",
+            ],
+            None,
+        ),
+    };
+
+    for (field, value) in &model.request {
+        if reserved_top.contains(&field.as_str()) {
+            if model.wire_format == WireFormat::Anthropic && field == "max_tokens" {
+                problems.push(format!(
+                    "model \"{key}\": request.max_tokens is reserved (use max_output_tokens so Anthropic request timeouts scale with it)"
+                ));
+            } else {
+                problems.push(format!(
+                    "model \"{key}\": request.{field} is managed by tellm and cannot be overridden"
+                ));
+            }
+            continue;
+        }
+        if let Some((parent, child)) = reserved_nested
+            && field == parent
+        {
+            match value {
+                toml::Value::Table(table) => {
+                    if table.contains_key(child) {
+                        problems.push(format!(
+                            "model \"{key}\": request.{parent}.{child} is managed by tellm and cannot be overridden"
+                        ));
+                    }
+                }
+                _ => {
+                    problems.push(format!(
+                        "model \"{key}\": request.{parent} must be a table so tellm can merge {child}"
+                    ));
+                }
+            }
+        }
+        validate_json_compatible_toml(key, field, value, problems);
+    }
+}
+
+fn validate_json_compatible_toml(
+    model_key: &str,
+    path: &str,
+    value: &toml::Value,
+    problems: &mut Vec<String>,
+) {
+    match value {
+        toml::Value::String(_) | toml::Value::Integer(_) | toml::Value::Boolean(_) => {}
+        toml::Value::Float(number) => {
+            if !number.is_finite() {
+                problems.push(format!(
+                    "model \"{model_key}\": request.{path} must be a finite JSON number"
+                ));
+            }
+        }
+        toml::Value::Datetime(_) => {
+            problems.push(format!(
+                "model \"{model_key}\": request.{path} is a TOML datetime, which has no JSON type; quote it as a string"
+            ));
+        }
+        toml::Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                validate_json_compatible_toml(
+                    model_key,
+                    &format!("{path}[{index}]"),
+                    item,
+                    problems,
+                );
+            }
+        }
+        toml::Value::Table(table) => {
+            for (nested_key, nested_value) in table {
+                validate_json_compatible_toml(
+                    model_key,
+                    &format!("{path}.{nested_key}"),
+                    nested_value,
+                    problems,
+                );
+            }
+        }
+    }
+}
+
+fn toml_to_json(value: &toml::Value) -> Option<serde_json::Value> {
+    match value {
+        toml::Value::String(text) => Some(serde_json::Value::String(text.clone())),
+        toml::Value::Integer(number) => Some(serde_json::Value::Number((*number).into())),
+        toml::Value::Float(number) => {
+            serde_json::Number::from_f64(*number).map(serde_json::Value::Number)
+        }
+        toml::Value::Boolean(flag) => Some(serde_json::Value::Bool(*flag)),
+        toml::Value::Datetime(_) => None,
+        toml::Value::Array(items) => items
+            .iter()
+            .map(toml_to_json)
+            .collect::<Option<Vec<_>>>()
+            .map(serde_json::Value::Array),
+        toml::Value::Table(table) => table
+            .iter()
+            .map(|(key, value)| toml_to_json(value).map(|json| (key.clone(), json)))
+            .collect::<Option<serde_json::Map<String, serde_json::Value>>>()
+            .map(serde_json::Value::Object),
+    }
 }
 
 fn is_loopback_http_url(value: &url::Url) -> bool {
@@ -1592,6 +1782,7 @@ mod tests {
             summary_tokens: None,
             price: None,
             researcher: None,
+            request: BTreeMap::new(),
         }
     }
 
@@ -2789,6 +2980,229 @@ summary_tokens = 200000
             err.to_string().contains("summary_tokens"),
             "validation error should name summary_tokens: {err}"
         );
+    }
+
+    #[test]
+    fn model_request_table_roundtrips_and_validates_reserved_keys_and_json_values() {
+        let valid_toml = r#"
+default_model = "openai"
+
+[models.openai]
+wire_format = "responses"
+model_name = "gpt-6.3-astra"
+api_key_secret = "openai_api_key"
+
+[models.openai.request]
+z_service_tier = "priority"
+max_output_tokens = 16000
+stop = ["END"]
+
+[models.openai.request.a_text]
+verbosity = "low"
+
+[models.openai.request.reasoning]
+summary = "auto"
+
+[models.gemini]
+wire_format = "gemini"
+model_name = "gemini-4-carbon"
+api_key_secret = "gemini_api_key"
+
+[models.gemini.request.generation_config]
+max_output_tokens = 8192
+seed = 7
+
+[models.claude]
+wire_format = "anthropic"
+model_name = "claude-fable-5-2"
+api_key_secret = "anthropic_api_key"
+
+[models.claude.request]
+service_tier = "auto"
+
+[models.claude.request.output_config]
+format = { type = "json_object" }
+
+[models.local]
+wire_format = "compat"
+model_name = "m"
+base_url = "http://localhost:11434/v1"
+
+[models.local.request]
+max_tokens = 4096
+temperature = 0.2
+"#;
+        let (config, upgraded) = parse(valid_toml).unwrap();
+        assert!(!upgraded);
+        config.validate().unwrap();
+        let serialized = toml::to_string_pretty(&config).unwrap();
+        assert!(
+            serialized.contains("max_output_tokens = 16000")
+                && serialized.contains("verbosity = \"low\"")
+                && serialized.contains("summary = \"auto\"")
+                && serialized.contains("max_tokens = 4096"),
+            "request pass-through fields must survive TOML round-trip:\n{serialized}"
+        );
+        let (reparsed, _) = parse(&serialized).unwrap();
+        reparsed.validate().unwrap();
+
+        let invalid_cases = [
+            (
+                "anthropic max_tokens",
+                r#"
+default_model = "m"
+[models.m]
+wire_format = "anthropic"
+model_name = "claude-fable-5-2"
+api_key_secret = "k"
+[models.m.request]
+max_tokens = 1000
+"#,
+                "max_tokens",
+            ),
+            (
+                "anthropic output_config.effort",
+                r#"
+default_model = "m"
+[models.m]
+wire_format = "anthropic"
+model_name = "claude-fable-5-2"
+api_key_secret = "k"
+[models.m.request.output_config]
+effort = "low"
+"#,
+                "output_config.effort",
+            ),
+            (
+                "anthropic non-table output_config",
+                r#"
+default_model = "m"
+[models.m]
+wire_format = "anthropic"
+model_name = "claude-fable-5-2"
+api_key_secret = "k"
+[models.m.request]
+output_config = "bad"
+"#,
+                "output_config",
+            ),
+            (
+                "responses store",
+                r#"
+default_model = "m"
+[models.m]
+wire_format = "responses"
+model_name = "gpt-6.3-astra"
+api_key_secret = "k"
+[models.m.request]
+store = true
+"#,
+                "store",
+            ),
+            (
+                "responses reasoning.effort",
+                r#"
+default_model = "m"
+[models.m]
+wire_format = "responses"
+model_name = "gpt-6.3-astra"
+api_key_secret = "k"
+[models.m.request.reasoning]
+effort = "high"
+"#,
+                "reasoning.effort",
+            ),
+            (
+                "chatgpt plan request table",
+                r#"
+default_model = "m"
+[models.m]
+wire_format = "responses"
+model_name = "gpt-6.3-astra"
+auth = "chatgpt"
+[models.m.request]
+service_tier = "priority"
+"#,
+                "request",
+            ),
+            (
+                "gemini generation_config.thinking_level",
+                r#"
+default_model = "m"
+[models.m]
+wire_format = "gemini"
+model_name = "gemini-4-carbon"
+api_key_secret = "k"
+[models.m.request.generation_config]
+thinking_level = "low"
+"#,
+                "generation_config.thinking_level",
+            ),
+            (
+                "gemini stream",
+                r#"
+default_model = "m"
+[models.m]
+wire_format = "gemini"
+model_name = "gemini-4-carbon"
+api_key_secret = "k"
+[models.m.request]
+stream = true
+"#,
+                "stream",
+            ),
+            (
+                "compat reasoning_effort",
+                r#"
+default_model = "m"
+[models.m]
+wire_format = "compat"
+model_name = "m"
+base_url = "http://localhost:11434/v1"
+[models.m.request]
+reasoning_effort = "high"
+"#,
+                "reasoning_effort",
+            ),
+            (
+                "non-finite float",
+                r#"
+default_model = "m"
+[models.m]
+wire_format = "compat"
+model_name = "m"
+base_url = "http://localhost:11434/v1"
+[models.m.request]
+temperature = nan
+"#,
+                "temperature",
+            ),
+            (
+                "toml datetime",
+                r#"
+default_model = "m"
+[models.m]
+wire_format = "compat"
+model_name = "m"
+base_url = "http://localhost:11434/v1"
+[models.m.request]
+created = 2026-12-21
+"#,
+                "created",
+            ),
+        ];
+
+        for (label, text, expected) in invalid_cases {
+            let (cfg, _) = parse(text).unwrap_or_else(|err| panic!("{label}: parse failed: {err}"));
+            let err = cfg
+                .validate()
+                .err()
+                .unwrap_or_else(|| panic!("{label}: expected validation failure"));
+            assert!(
+                err.to_string().contains(expected),
+                "{label}: expected error mentioning {expected:?}, got {err}"
+            );
+        }
     }
 
     fn with_temp_config_dir(test: impl FnOnce(&std::path::Path)) {

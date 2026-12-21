@@ -546,6 +546,41 @@ pub const CUT_OFF_NOTE: &str = "\n\n(Reply cut off: it reached the output limit.
 pub const OUTPUT_LIMIT_BEFORE_TEXT: &str =
     "the reply reached the provider's output limit before any answer text";
 
+/// Merges extra per-model request fields into a provider request JSON object
+/// without overwriting any key already set by tellm. When both `body` and
+/// `extra` hold a JSON object under the same key (for example Gemini's
+/// `generation_config`, Anthropic's `output_config`, or OpenAI's `reasoning`),
+/// nested keys are merged recursively so tellm's own subkeys stay intact.
+pub fn merge_request_fields(
+    body: &mut serde_json::Value,
+    extra: &serde_json::Map<String, serde_json::Value>,
+) {
+    let Some(target) = body.as_object_mut() else {
+        return;
+    };
+    merge_object_missing(target, extra);
+}
+
+fn merge_object_missing(
+    target: &mut serde_json::Map<String, serde_json::Value>,
+    extra: &serde_json::Map<String, serde_json::Value>,
+) {
+    for (key, value) in extra {
+        match (target.get_mut(key), value) {
+            (Some(serde_json::Value::Object(existing)), serde_json::Value::Object(nested)) => {
+                merge_object_missing(existing, nested);
+            }
+            (Some(_), _) => {
+                // Defense in depth: tellm's own fields always win;
+                // Config::validate rejects reserved keys up front.
+            }
+            (None, _) => {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+    }
+}
+
 /// Reads a non-negative integer token count from a provider usage object.
 /// Missing, negative, or non-integer values count as zero, so a provider that
 /// omits a field never fails the reply it belongs to.
@@ -666,6 +701,42 @@ mod tests {
         assert_eq!(error_text(b""), "empty response body");
         let long = error_text("é".repeat(400).as_bytes());
         assert!(long.ends_with('…') && long.len() <= ERROR_TEXT_LIMIT + '…'.len_utf8());
+    }
+
+    #[test]
+    fn merge_request_fields_deep_merges_objects_without_overwriting_tellm_keys() {
+        let mut body = serde_json::json!({
+            "model": "gemini-4-carbon",
+            "stream": false,
+            "generation_config": {
+                "thinking_level": "high"
+            }
+        });
+        let extra: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "model": "should-not-overwrite",
+                "service_tier": "priority",
+                "generation_config": {
+                    "thinking_level": "low",
+                    "max_output_tokens": 8192,
+                    "seed": 7
+                }
+            }))
+            .unwrap();
+
+        merge_request_fields(&mut body, &extra);
+
+        assert_eq!(body["model"], "gemini-4-carbon");
+        assert_eq!(body["stream"], false);
+        assert_eq!(body["service_tier"], "priority");
+        assert_eq!(
+            body["generation_config"],
+            serde_json::json!({
+                "thinking_level": "high",
+                "max_output_tokens": 8192,
+                "seed": 7
+            })
+        );
     }
 
     #[test]

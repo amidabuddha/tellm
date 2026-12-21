@@ -1190,3 +1190,43 @@ async fn a_one_off_request_without_tools_caches_only_the_system_prompt() {
         );
     }
 }
+
+#[tokio::test]
+async fn extra_request_fields_merge_into_body_without_overwriting_tellm_keys() {
+    let mock = MockAnthropic::start(vec![MockResponse::json(
+        200,
+        json!({
+            "content": [{ "type": "text", "text": "ok" }],
+            "stop_reason": "end_turn"
+        }),
+    )]);
+    let extra: serde_json::Map<String, serde_json::Value> = serde_json::from_value(json!({
+        "service_tier": "auto",
+        "model": "should-not-overwrite",
+        "max_tokens": 1,
+        "output_config": {
+            "effort": "low",
+            "format": { "type": "json_object" }
+        }
+    }))
+    .unwrap();
+
+    let req = request();
+    client(&mock)
+        .with_request_fields(extra)
+        .chat(&req)
+        .await
+        .unwrap();
+
+    let body = mock.requests()[0].json_body();
+    assert_eq!(body["model"], req.model);
+    assert_eq!(body["max_tokens"], DEFAULT_MAX_TOKENS);
+    assert_eq!(body["service_tier"], "auto");
+    assert_eq!(
+        body["output_config"],
+        json!({
+            "effort": "high",
+            "format": { "type": "json_object" }
+        })
+    );
+}

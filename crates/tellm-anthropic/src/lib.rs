@@ -86,8 +86,8 @@ pub use tellm_core::research::CitedSource;
 use tellm_core::research::{self, ResearchCall, ResearchResult};
 use tellm_core::{
     ChatRequest, ChatResponse, ContentPart, GeneratedImage, Provider, ProviderError, ProviderReply,
-    ThinkingLevel, Usage, check_image_types, read_provider_response, trim_trailing_slash,
-    usage_count,
+    ThinkingLevel, Usage, check_image_types, merge_request_fields, read_provider_response,
+    trim_trailing_slash, usage_count,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
@@ -156,6 +156,7 @@ pub struct Anthropic {
     max_effort: Option<String>,
     off_effort: Option<String>,
     max_tokens: Option<u32>,
+    request_fields: serde_json::Map<String, Value>,
     request_timeout: Duration,
 }
 
@@ -171,6 +172,7 @@ impl Anthropic {
             max_effort: None,
             off_effort: None,
             max_tokens: None,
+            request_fields: serde_json::Map::new(),
             request_timeout: PROVIDER_REQUEST_TIMEOUT,
         }
     }
@@ -197,6 +199,13 @@ impl Anthropic {
         self
     }
 
+    /// Sets extra top-level or nested request fields merged into each
+    /// outgoing Messages request body without overwriting tellm-owned keys.
+    pub fn with_request_fields(mut self, request_fields: serde_json::Map<String, Value>) -> Self {
+        self.request_fields = request_fields;
+        self
+    }
+
     pub fn with_base_url_and_timeout(
         api_key: impl Into<String>,
         base_url: Option<String>,
@@ -214,6 +223,7 @@ impl Anthropic {
             max_effort: None,
             off_effort: None,
             max_tokens: None,
+            request_fields: serde_json::Map::new(),
             request_timeout,
         }
     }
@@ -276,6 +286,7 @@ impl Provider for Anthropic {
                 self.off_effort.as_deref(),
                 self.max_effort.as_deref(),
                 self.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+                &self.request_fields,
             );
             let response_body = self.send_request(body).await?;
             if let Some(request_usage) = usage_from_response(&response_body) {
@@ -754,6 +765,7 @@ fn request_body(
     off_effort: Option<&str>,
     max_effort: Option<&str>,
     max_tokens: u32,
+    request_fields: &serde_json::Map<String, Value>,
 ) -> Value {
     mark_previous_request_end(&mut messages);
     let mut body = json!({
@@ -818,6 +830,7 @@ fn request_body(
         body["output_config"] = json!({ "effort": effort });
     }
 
+    merge_request_fields(&mut body, request_fields);
     body
 }
 

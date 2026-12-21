@@ -1272,3 +1272,66 @@ async fn arbitrary_http_400_errors_stay_api_errors() {
         );
     }
 }
+
+#[tokio::test]
+async fn extra_request_fields_deep_merge_generation_config_on_gemini() {
+    let ok = || {
+        MockResponse::json(
+            200,
+            json!({
+                "status": "completed",
+                "steps": [{ "type": "model_output", "content": [{ "type": "text", "text": "ok" }] }]
+            }),
+        )
+    };
+    let mock = MockGemini::start(vec![ok(), ok()]);
+    let extra: serde_json::Map<String, Value> = serde_json::from_value(json!({
+        "store": true,
+        "safety_settings": [{ "type": "hate_speech", "threshold": "block_only_high" }],
+        "generation_config": {
+            "thinking_level": "low",
+            "max_output_tokens": 8192,
+            "seed": 7
+        }
+    }))
+    .unwrap();
+
+    // High thinking: preserves tellm's thinking_level and merges extra subkeys.
+    client(&mock)
+        .with_request_fields(extra.clone())
+        .chat(&request())
+        .await
+        .unwrap();
+    let high_body = mock.requests()[0].json_body();
+    assert_eq!(high_body["store"], false);
+    assert_eq!(
+        high_body["safety_settings"],
+        json!([{ "type": "hate_speech", "threshold": "block_only_high" }])
+    );
+    assert_eq!(
+        high_body["generation_config"],
+        json!({
+            "thinking_level": "high",
+            "max_output_tokens": 8192,
+            "seed": 7
+        })
+    );
+
+    // Off thinking (no off_effort): inserts generation_config from extra cleanly.
+    let mut off_req = request();
+    off_req.thinking = ThinkingLevel::Off;
+    let off_extra: serde_json::Map<String, Value> = serde_json::from_value(json!({
+        "generation_config": { "max_output_tokens": 4096 }
+    }))
+    .unwrap();
+    client(&mock)
+        .with_request_fields(off_extra)
+        .chat(&off_req)
+        .await
+        .unwrap();
+    let off_body = mock.requests()[1].json_body();
+    assert_eq!(
+        off_body["generation_config"],
+        json!({ "max_output_tokens": 4096 })
+    );
+}

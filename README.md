@@ -343,6 +343,17 @@ Model fields:
   message will fit.
 - **`researcher`** (`responses` and `anthropic`): the key of another model
   that does the web searches. See [Research model](#research-model).
+- **`[models.KEY.request]`** (optional; not used on `auth = "chatgpt"`):
+  extra JSON parameters merged into every outgoing request body for that
+  model, so provider-specific options work without waiting for a release.
+  Nested tables deep-merge with tellm's own nested objects (for example
+  `[models.gemini.request.generation_config]` `max_output_tokens = 8192`
+  keeps `/reasoning` intact). Keys owned by tellm (`model`, `stream`,
+  `store`, `messages`, `input`, `tools`, `system`, `system_instruction`,
+  `cache_control`, Anthropic `max_tokens`, and reasoning effort fields) are
+  rejected at startup so interactive toggles and stateless replay stay
+  intact. Options that change provider billing (such as `service_tier`) do
+  not automatically change `[models.KEY.price]` estimates.
 - **`[models.KEY.price]`:** see [Reply costs](#reply-costs).
 
 ### Research model

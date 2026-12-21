@@ -60,6 +60,7 @@ pub(crate) fn model_config_from_preset(preset: &ProviderPreset) -> ModelConfig {
         summary_tokens: preset.summary_tokens,
         price: preset.price,
         researcher: None,
+        request: BTreeMap::new(),
     }
 }
 

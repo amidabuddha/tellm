@@ -40,8 +40,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tellm_core::{
     CUT_OFF_NOTE, ChatRequest, ChatResponse, ContentPart, GeneratedImage, OUTPUT_LIMIT_BEFORE_TEXT,
-    Provider, ProviderError, ProviderReply, ThinkingLevel, Usage, read_provider_response,
-    trim_trailing_slash, usage_count,
+    Provider, ProviderError, ProviderReply, ThinkingLevel, Usage, merge_request_fields,
+    read_provider_response, trim_trailing_slash, usage_count,
 };
 
 pub const PROVIDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -59,6 +59,7 @@ pub struct Compat {
     api_key: Option<String>,
     max_effort: Option<String>,
     off_effort: Option<String>,
+    request_fields: serde_json::Map<String, Value>,
 }
 
 impl Compat {
@@ -90,6 +91,13 @@ impl Compat {
         self
     }
 
+    /// Sets extra request fields merged into outgoing chat-completions bodies
+    /// without overwriting tellm-owned keys.
+    pub fn with_request_fields(mut self, request_fields: serde_json::Map<String, Value>) -> Self {
+        self.request_fields = request_fields;
+        self
+    }
+
     fn with_client(
         api_key: impl Into<String>,
         base_url: impl Into<String>,
@@ -102,6 +110,7 @@ impl Compat {
             api_key: (!api_key.trim().is_empty()).then_some(api_key),
             max_effort: None,
             off_effort: None,
+            request_fields: serde_json::Map::new(),
         }
     }
 }
@@ -111,12 +120,13 @@ impl Provider for Compat {
         validate_supported(request)?;
 
         let user_message = user_message(&request.input);
-        let body = request_body(
+        let mut body = request_body(
             request,
             user_message.clone(),
             self.off_effort.as_deref(),
             self.max_effort.as_deref(),
         );
+        merge_request_fields(&mut body, &self.request_fields);
         let response_body = self.send_request(body).await?;
         // Checked 2026-11-27 against openrouter.ai (API errors): a provider
         // that fails after the headers went out yields a 200 whose body holds

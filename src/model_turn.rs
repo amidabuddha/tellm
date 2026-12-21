@@ -322,6 +322,7 @@ pub(crate) async fn dispatch_provider(
                 .with_max_effort(model.max_effort.clone())
                 .with_off_effort(model.off_effort.clone())
                 .with_max_tokens(model.max_output_tokens)
+                .with_request_fields(model.request_json())
                 .chat(request)
                 .await
                 .map_err(TurnError::from)
@@ -330,8 +331,10 @@ pub(crate) async fn dispatch_provider(
             let client = match model.auth {
                 ModelAuth::ApiKey => {
                     Responses::new(required_api_key(model).await?, model.base_url.clone())
+                        .with_request_fields(model.request_json())
                 }
-                // Validation keeps base_url unset: the plan has one endpoint.
+                // Validation keeps base_url and request unset: the plan has
+                // one endpoint and its own fixed request schema.
                 ModelAuth::ChatGpt => {
                     Responses::new(crate::chatgpt::plan_access_token().await?, None)
                         .with_chatgpt_plan()
@@ -365,6 +368,7 @@ pub(crate) async fn dispatch_provider(
             Compat::new(api_key, base_url)
                 .with_max_effort(model.max_effort.clone())
                 .with_off_effort(model.off_effort.clone())
+                .with_request_fields(model.request_json())
                 .chat(request)
                 .await
                 .map_err(TurnError::from)
@@ -374,6 +378,7 @@ pub(crate) async fn dispatch_provider(
             Gemini::new(api_key, model.base_url.clone())
                 .with_max_effort(model.max_effort.clone())
                 .with_off_effort(model.off_effort.clone())
+                .with_request_fields(model.request_json())
                 .chat(request)
                 .await
                 .map_err(TurnError::from)
@@ -1915,6 +1920,7 @@ mod tests {
             summary_tokens: None,
             price: None,
             researcher: None,
+            request: std::collections::BTreeMap::new(),
         }
     }
 }

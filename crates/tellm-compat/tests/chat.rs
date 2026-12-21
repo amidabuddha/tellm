@@ -521,6 +521,35 @@ async fn a_success_without_choices_reports_the_providers_error() {
 }
 
 #[tokio::test]
+async fn extra_request_fields_merge_into_chat_completions_body() {
+    let mock = MockCompat::start(vec![MockResponse::json(
+        200,
+        json!({
+            "choices": [{ "message": { "role": "assistant", "content": "ok" } }]
+        }),
+    )]);
+    let extra: serde_json::Map<String, serde_json::Value> = serde_json::from_value(json!({
+        "stream": true,
+        "max_tokens": 4096,
+        "temperature": 0.2,
+        "provider": { "order": ["Anthropic"] }
+    }))
+    .unwrap();
+
+    client(&mock)
+        .with_request_fields(extra)
+        .chat(&request())
+        .await
+        .unwrap();
+
+    let body = mock.requests()[0].json_body();
+    assert_eq!(body["stream"], false);
+    assert_eq!(body["max_tokens"], 4096);
+    assert_eq!(body["temperature"], 0.2);
+    assert_eq!(body["provider"], json!({ "order": ["Anthropic"] }));
+}
+
+#[tokio::test]
 async fn research_is_reported_unsupported_before_network() {
     let mut req = request();
     req.research = true;

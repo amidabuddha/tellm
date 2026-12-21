@@ -100,7 +100,7 @@ use tellm_core::research::{self, ResearchCall, ResearchResult};
 use tellm_core::{
     CUT_OFF_NOTE, ChatRequest, ChatResponse, ContentPart, GeneratedImage, OUTPUT_LIMIT_BEFORE_TEXT,
     Provider, ProviderError, ProviderReply, ThinkingLevel, Usage, check_image_types,
-    read_provider_response, trim_trailing_slash, usage_count,
+    merge_request_fields, read_provider_response, trim_trailing_slash, usage_count,
 };
 
 pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -129,6 +129,7 @@ pub struct Responses {
     api_key: String,
     max_effort: Option<String>,
     off_effort: Option<String>,
+    request_fields: serde_json::Map<String, Value>,
     /// The request runs on a ChatGPT plan (see the module notes).
     chatgpt_plan: bool,
 }
@@ -165,6 +166,14 @@ impl Responses {
         self
     }
 
+    /// Sets extra request fields merged into outgoing API-key Responses
+    /// bodies without overwriting tellm-owned keys. Ignored on ChatGPT plan
+    /// requests.
+    pub fn with_request_fields(mut self, request_fields: serde_json::Map<String, Value>) -> Self {
+        self.request_fields = request_fields;
+        self
+    }
+
     /// Sets the total timeout for ordinary requests and the time to wait
     /// for each read on a ChatGPT plan. A plan request gets up to six
     /// times that long in total.
@@ -190,6 +199,7 @@ impl Responses {
             api_key: api_key.into(),
             max_effort: None,
             off_effort: None,
+            request_fields: serde_json::Map::new(),
             chatgpt_plan: false,
         }
     }
@@ -247,7 +257,7 @@ impl Provider for Responses {
             .iter()
             .map(function_call_output)
             .collect();
-        let body = request_body(
+        let mut body = request_body(
             request,
             user_message.clone(),
             &call_outputs,
@@ -256,6 +266,9 @@ impl Provider for Responses {
             self.off_effort.as_deref(),
             self.max_effort.as_deref(),
         );
+        if !self.chatgpt_plan {
+            merge_request_fields(&mut body, &self.request_fields);
+        }
         let response_body = if self.chatgpt_plan {
             self.send_plan_request(body).await?
         } else {
