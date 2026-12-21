@@ -100,8 +100,31 @@ struct RuntimeHandles {
     /// Sends one request to a model: [`provider_dispatcher`] in production,
     /// mock providers in tests.
     dispatch: Dispatcher,
+    /// Reads and writes secrets through the secret facade (mockable in tests).
+    secrets: RuntimeSecrets,
     #[cfg(test)]
     worker_hooks: Arc<WorkerTestHooks>,
+}
+
+type SecretExistsFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+type SetSecretFn =
+    Arc<dyn Fn(&str, &str) -> Result<Option<secrets::SecretDestination>, String> + Send + Sync>;
+
+#[derive(Clone)]
+struct RuntimeSecrets {
+    has_secret: SecretExistsFn,
+    set_nonempty: SetSecretFn,
+}
+
+impl Default for RuntimeSecrets {
+    fn default() -> Self {
+        Self {
+            has_secret: Arc::new(|name| secrets::get(name).is_some()),
+            set_nonempty: Arc::new(|name, value| {
+                secrets::set_nonempty(name, value).map_err(|error| error.to_string())
+            }),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -759,6 +782,7 @@ impl Runtime {
             queue_full_notices: Arc::new(StdMutex::new(BTreeSet::new())),
             menus: Arc::default(),
             dispatch: provider_dispatcher(),
+            secrets: RuntimeSecrets::default(),
             #[cfg(test)]
             worker_hooks: Arc::default(),
         };
@@ -2509,7 +2533,8 @@ async fn handle_command(
                 let config = handles.config.lock().await;
                 config.models.keys().cloned().collect()
             };
-            send_command_reply(handles, chat_id, &model_catalog_reply(&configured)).await
+            let reply = model_catalog_reply_async(configured, &handles.secrets).await?;
+            send_command_reply(handles, chat_id, &reply).await
         }
         CommandAction::AddModel { preset_key } => {
             if let Some(model_key) = {
@@ -2540,7 +2565,7 @@ async fn handle_command(
             .map_err(|error| format!("failed to persist added model: {error}"))?;
 
             let base_reply = model_add_base_reply(already, preset);
-            if secrets::get(preset.api_key_secret).is_some() {
+            if secret_is_set(preset.api_key_secret, &handles.secrets).await? {
                 let reply = model_key_ready_reply(&base_reply, preset.key);
                 send_command_reply(handles, chat_id, &reply).await
             } else {
@@ -3982,14 +4007,35 @@ async fn update_config<T>(
     Ok(value)
 }
 
+/// Runs synchronous secret presence check off Tokio worker threads.
+async fn secret_is_set(secret_name: &str, secrets: &RuntimeSecrets) -> Result<bool, String> {
+    let secret_name = secret_name.to_string();
+    let secrets = secrets.clone();
+    spawn_blocking(move || (secrets.has_secret)(&secret_name))
+        .await
+        .map_err(|error| format!("secret lookup task failed: {error}"))
+}
+
+/// Builds the `/model add` provider catalog off Tokio worker threads so
+/// keychain reads never stall other chats.
+async fn model_catalog_reply_async(
+    configured: BTreeSet<String>,
+    secrets: &RuntimeSecrets,
+) -> Result<String, String> {
+    let secrets = secrets.clone();
+    spawn_blocking(move || model_catalog_reply(&configured, &secrets))
+        .await
+        .map_err(|error| format!("secret lookup task failed: {error}"))
+}
+
 /// The provider catalog for /model add: every preset as a tappable command,
 /// with configured/key status.
-fn model_catalog_reply(configured: &BTreeSet<String>) -> String {
+fn model_catalog_reply(configured: &BTreeSet<String>, secrets: &RuntimeSecrets) -> String {
     let mut reply = "Provider catalog:\n\n".to_string();
     for preset in crate::wizard::provider_presets() {
         let status = if configured.contains(preset.key) {
             "configured"
-        } else if secrets::get(preset.api_key_secret).is_some() {
+        } else if (secrets.has_secret)(preset.api_key_secret) {
             "key ready"
         } else {
             "needs key"
@@ -4029,7 +4075,7 @@ async fn handle_configured_model_secret(
     match configured_model_secret {
         Some(Some(secret_name)) => {
             let base_reply = configured_model_base_reply(&model_key);
-            if secrets::get(&secret_name).is_some() {
+            if secret_is_set(&secret_name, &handles.secrets).await? {
                 let reply = model_key_ready_reply(&base_reply, &model_key);
                 send_command_reply(handles, chat_id, &reply).await
             } else {
@@ -4046,9 +4092,9 @@ async fn handle_configured_model_secret(
                 let config = handles.config.lock().await;
                 config.models.keys().cloned().collect()
             };
+            let catalog = model_catalog_reply_async(configured, &handles.secrets).await?;
             let reply = format!(
-                "Unknown provider preset or configured model \"{model_key}\".\n\n{}",
-                model_catalog_reply(&configured)
+                "Unknown provider preset or configured model \"{model_key}\".\n\n{catalog}"
             );
             send_command_reply(handles, chat_id, &reply).await
         }
@@ -4099,7 +4145,7 @@ async fn prompt_and_store_secret(
                 return Err("terminal prompt expired; run /model add again".to_string());
             }
         };
-        match store_prompted_secret(&secret_name, &line)? {
+        match store_prompted_secret_async(&secret_name, &line, &handles.secrets).await? {
             PromptedSecret::Stored(destination) => return Ok(Some(destination)),
             PromptedSecret::Skipped => return Ok(None),
             PromptedSecret::Retry(message) => {
@@ -4468,6 +4514,37 @@ enum PromptedSecret {
     Retry(&'static str),
 }
 
+async fn store_prompted_secret_async(
+    secret_name: &str,
+    value: &str,
+    secrets: &RuntimeSecrets,
+) -> Result<PromptedSecret, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        log::info!(
+            target: "tellm::secrets",
+            "no value entered; secret unchanged key={secret_name}"
+        );
+        return Ok(PromptedSecret::Skipped);
+    }
+    if is_terminal_command_word(value) {
+        return Ok(PromptedSecret::Retry(
+            "That looks like a terminal command, not an API key. It was not stored. Enter the key, or press Enter to skip.",
+        ));
+    }
+    let secret_name = secret_name.to_string();
+    let value = value.to_string();
+    let secrets = secrets.clone();
+    spawn_blocking(move || {
+        (secrets.set_nonempty)(&secret_name, &value)
+            .map(|destination| destination.expect("trimmed non-empty secret should be stored"))
+            .map(PromptedSecret::Stored)
+    })
+    .await
+    .map_err(|error| format!("secret store task failed: {error}"))?
+}
+
+#[cfg(test)]
 fn store_prompted_secret(secret_name: &str, value: &str) -> Result<PromptedSecret, String> {
     let value = value.trim();
     if value.is_empty() {
@@ -4919,6 +4996,7 @@ mod tests {
             queue_full_notices: Arc::new(StdMutex::new(BTreeSet::new())),
             menus: Arc::default(),
             dispatch: provider_dispatcher(),
+            secrets: RuntimeSecrets::default(),
             #[cfg(test)]
             worker_hooks: Arc::default(),
         };
@@ -5002,6 +5080,7 @@ mod tests {
             queue_full_notices: Arc::new(StdMutex::new(BTreeSet::new())),
             menus: Arc::default(),
             dispatch: provider_dispatcher(),
+            secrets: RuntimeSecrets::default(),
             #[cfg(test)]
             worker_hooks: Arc::default(),
         };
@@ -5123,6 +5202,7 @@ mod tests {
             queue_full_notices: Arc::new(StdMutex::new(BTreeSet::new())),
             menus: Arc::default(),
             dispatch: provider_dispatcher(),
+            secrets: RuntimeSecrets::default(),
             #[cfg(test)]
             worker_hooks: Arc::default(),
         };
@@ -7403,6 +7483,7 @@ mod tests {
             queue_full_notices: Arc::new(StdMutex::new(BTreeSet::new())),
             menus: Arc::default(),
             dispatch: provider_dispatcher(),
+            secrets: RuntimeSecrets::default(),
             #[cfg(test)]
             worker_hooks: Arc::default(),
         }
@@ -10318,6 +10399,194 @@ mod tests {
             offsets,
             vec![0, 101, 101, 101, 102],
             "offsets must be preserved across transient and 429 failures"
+        );
+    }
+
+    #[tokio::test]
+    async fn blocking_secret_reads_and_writes_do_not_stall_other_chats() {
+        let telegram = telegram_mock_with_offer_ids(30);
+        let provider = MockHttpServer::start(Vec::new());
+        let handles = mock_handles(&telegram, &provider);
+        {
+            let mut config = handles.config.lock().await;
+            config.telegram.allow(43);
+            config.telegram.owner_user_ids = vec![7];
+            let mut custom = test_model(WireFormat::Compat);
+            custom.api_key_secret = Some("custom_api_key".to_string());
+            config.models.insert("custom".to_string(), custom);
+            *handles.access.lock().await = AccessControl::new(AccessConfig::from_config(&config));
+        }
+
+        let run_while_store_blocks =
+            |handles: RuntimeHandles,
+             action: CommandAction,
+             block_read: bool,
+             prompt_input: Option<&'static str>| async move {
+                let (entered_tx, entered_rx) = std_mpsc::channel::<()>();
+                let (release_tx, release_rx) = std_mpsc::channel::<()>();
+                let entered_tx = Arc::new(StdMutex::new(Some(entered_tx)));
+                let release_rx = Arc::new(StdMutex::new(release_rx));
+                let released_explicitly = Arc::new(AtomicBool::new(false));
+                let stored_values = Arc::new(StdMutex::new(Vec::<(String, String)>::new()));
+                let stored_clone = Arc::clone(&stored_values);
+
+                let mut test_handles = handles.clone();
+                test_handles.secrets = RuntimeSecrets {
+                    has_secret: Arc::new({
+                        let entered_tx = Arc::clone(&entered_tx);
+                        let release_rx = Arc::clone(&release_rx);
+                        let released = Arc::clone(&released_explicitly);
+                        move |_name| {
+                            if block_read && let Some(tx) = entered_tx.lock().unwrap().take() {
+                                let _ = tx.send(());
+                                let ok = release_rx
+                                    .lock()
+                                    .unwrap()
+                                    .recv_timeout(Duration::from_secs(2))
+                                    .is_ok();
+                                released.store(ok, Ordering::Release);
+                            }
+                            false
+                        }
+                    }),
+                    set_nonempty: Arc::new({
+                        let entered_tx = Arc::clone(&entered_tx);
+                        let release_rx = Arc::clone(&release_rx);
+                        let released = Arc::clone(&released_explicitly);
+                        move |name, value| {
+                            if !block_read && let Some(tx) = entered_tx.lock().unwrap().take() {
+                                let _ = tx.send(());
+                                let ok = release_rx
+                                    .lock()
+                                    .unwrap()
+                                    .recv_timeout(Duration::from_secs(2))
+                                    .is_ok();
+                                released.store(ok, Ordering::Release);
+                            }
+                            stored_clone
+                                .lock()
+                                .unwrap()
+                                .push((name.to_string(), value.to_string()));
+                            Ok(Some(secrets::SecretDestination::CredentialsFile))
+                        }
+                    }),
+                };
+
+                let task_handles = test_handles.clone();
+                let chat42 = tokio::spawn(async move {
+                    handle_command(42, action, None, &task_handles, &AtomicBool::new(false)).await
+                });
+
+                if !block_read && let Some(secret_line) = prompt_input {
+                    timeout(Duration::from_secs(2), async {
+                        while current_terminal_secret_prompt(&test_handles.terminal_prompts)
+                            .is_none()
+                        {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .expect("terminal prompt should be reserved");
+                    assert!(
+                        reserve_terminal_secret_prompt(
+                            &test_handles.terminal_prompts,
+                            43,
+                            "other_key".to_string()
+                        )
+                        .is_err(),
+                        "prompt serialization must stay active"
+                    );
+                    let prompt =
+                        current_terminal_secret_prompt(&test_handles.terminal_prompts).unwrap();
+                    prompt.line_tx.send(secret_line.to_string()).unwrap();
+                }
+
+                // Wait for the fake store to block on the blocking thread pool.
+                timeout(Duration::from_millis(800), async {
+                    while entered_rx.try_recv().is_err() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("fake secret store should be entered off the Tokio worker thread");
+
+                // While chat 42 is blocked in keychain I/O, chat 43 must progress
+                // (and can touch config/rooms/access without stalling).
+                timeout(
+                    Duration::from_millis(500),
+                    handle_command(
+                        43,
+                        CommandAction::ShowChatId,
+                        None,
+                        &test_handles,
+                        &AtomicBool::new(false),
+                    ),
+                )
+                .await
+                .expect("other chat must progress while secret store blocks")
+                .unwrap();
+
+                let _ = release_tx.send(());
+
+                if block_read && let Some(secret_line) = prompt_input {
+                    timeout(Duration::from_secs(2), async {
+                        while current_terminal_secret_prompt(&test_handles.terminal_prompts)
+                            .is_none()
+                        {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    })
+                    .await
+                    .expect("terminal prompt should be reserved after secret check");
+                    let prompt =
+                        current_terminal_secret_prompt(&test_handles.terminal_prompts).unwrap();
+                    prompt.line_tx.send(secret_line.to_string()).unwrap();
+                }
+
+                chat42.await.unwrap().unwrap();
+                assert!(
+                    released_explicitly.load(Ordering::Acquire),
+                    "store must be released by test after other chat progressed, not by timeout"
+                );
+                stored_values.lock().unwrap().clone()
+            };
+
+        // 1. Catalog secret reads (/model add)
+        run_while_store_blocks(handles.clone(), CommandAction::ShowModelCatalog, true, None).await;
+
+        // 2. Preset model-add secret read (/model add anthropic)
+        let _ = run_while_store_blocks(
+            handles.clone(),
+            CommandAction::AddModel {
+                preset_key: "anthropic".to_string(),
+            },
+            true,
+            Some(""),
+        )
+        .await;
+
+        // 3. Configured model secret write (/model add custom -> store secret)
+        let stored = run_while_store_blocks(
+            handles.clone(),
+            CommandAction::AddModel {
+                preset_key: "custom".to_string(),
+            },
+            false,
+            Some("sk-top-secret-value"),
+        )
+        .await;
+        assert_eq!(
+            stored,
+            vec![(
+                "custom_api_key".to_string(),
+                "sk-top-secret-value".to_string()
+            )]
+        );
+        assert!(
+            sent_texts(&telegram)
+                .iter()
+                .all(|text| !text.contains("sk-top-secret-value")),
+            "secret must never enter Telegram replies"
         );
     }
 

@@ -1498,7 +1498,9 @@ only, so a restart drops a pause and what it held.
   in order once the prompt ends, and the first of them gets a single notice
   saying so, since the burst of replies would otherwise look like duplicates.
   Both paths store through the
-  secret facade and are picked up per request without restart. On startup,
+  secret facade (with runtime catalog and `/model add` secret reads and
+  writes run off the async workers via `spawn_blocking`, without holding
+  shared runtime locks) and are picked up per request without restart. On startup,
   tellm reads each unique configured provider `api_key_secret` once so OS
   keychain permission prompts happen before the first model call in that
   process; missing provider keys are logged but remain non-fatal until a model
