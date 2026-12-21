@@ -1825,7 +1825,7 @@ dependencies = [
 
 [[package]]
 name = "tellm"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "base64",
  "getrandom 0.4.3",
@@ -1849,7 +1849,7 @@ dependencies = [
 
 [[package]]
 name = "tellm-anthropic"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "reqwest",
  "serde_json",
@@ -1860,7 +1860,7 @@ dependencies = [
 
 [[package]]
 name = "tellm-compat"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "reqwest",
  "serde_json",
@@ -1871,7 +1871,7 @@ dependencies = [
 
 [[package]]
 name = "tellm-config"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "apple-native-keyring-store",
  "dirs",
@@ -1889,7 +1889,7 @@ dependencies = [
 
 [[package]]
 name = "tellm-core"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "reqwest",
  "serde",
@@ -1899,7 +1899,7 @@ dependencies = [
 
 [[package]]
 name = "tellm-gemini"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "reqwest",
  "serde_json",
@@ -1910,7 +1910,7 @@ dependencies = [
 
 [[package]]
 name = "tellm-openai"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -1926,7 +1926,7 @@ dependencies = [
 
 [[package]]
 name = "tellm-telegram"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "log",
  "reqwest",
@@ -1939,7 +1939,7 @@ dependencies = [
 
 [[package]]
 name = "tellm-test-support"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "serde_json",
 ]
