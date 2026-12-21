@@ -413,7 +413,9 @@ Notes:
 - Chat-completions compat uses the broad OpenAI/Ollama dialect: `messages`,
   `stream: false`, `reasoning_effort`, and image input via `image_url` data
   URLs, while leaving output length to the endpoint's default rather than
-  sending `max_tokens` (checked 2026-07-04). Web search, image generation, and
+  sending `max_tokens` (checked 2026-07-04). A user turn of text parts only
+  goes as one string, its parts separated by a blank line, so a quoted
+  message, a text file and the question about them don't run together. Web search, image generation, and
   documents are reported as unsupported before any provider call.
 - Gemini Interactions uses `POST /v1/interactions`, `x-goog-api-key`,
   `store:false`, `stream:false`, `system_instruction`, and stateless `input`

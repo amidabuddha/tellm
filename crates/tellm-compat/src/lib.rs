@@ -316,6 +316,10 @@ fn user_message(parts: &[ContentPart]) -> Value {
     })
 }
 
+/// A user turn of text parts only is one string, the shape every
+/// chat-completions server takes. Its parts are separate texts, such as a
+/// quoted message, a text file and the question about them, so a blank line
+/// keeps them apart as separate content parts would.
 fn content_parts_to_chat(parts: &[ContentPart]) -> Value {
     if parts
         .iter()
@@ -329,7 +333,7 @@ fn content_parts_to_chat(parts: &[ContentPart]) -> Value {
                     _ => None,
                 })
                 .collect::<Vec<_>>()
-                .join(""),
+                .join("\n\n"),
         );
     }
 

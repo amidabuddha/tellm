@@ -164,6 +164,33 @@ async fn text_only_input_uses_plain_string_content_and_omits_optional_fields() {
 }
 
 #[tokio::test]
+async fn text_parts_stay_apart_in_the_plain_string() {
+    let mock = MockCompat::start(vec![MockResponse::json(
+        200,
+        json!({ "choices": [{ "message": { "role": "assistant", "content": "ok" } }] }),
+    )]);
+    let mut req = request();
+    req.history = Vec::new();
+    req.input = ["Replying to your earlier message:", "Option B", "Why?"]
+        .map(|text| ContentPart::Text {
+            text: text.to_string(),
+        })
+        .to_vec();
+
+    client(&mock).chat(&req).await.unwrap();
+
+    let body = mock.requests()[0].json_body();
+    assert_eq!(
+        body["messages"][1],
+        json!({
+            "role": "user",
+            "content": "Replying to your earlier message:\n\nOption B\n\nWhy?"
+        }),
+        "a quoted text file must not run into the question"
+    );
+}
+
+#[tokio::test]
 async fn keyless_client_omits_authorization_header_entirely() {
     let mock = MockCompat::start(vec![MockResponse::json(
         200,
