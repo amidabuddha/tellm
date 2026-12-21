@@ -399,7 +399,6 @@ fn reply_notes(reply: &ReplyCost) -> Vec<String> {
     notes
 }
 
-/// The chat's size against the token budget it is summarized at.
 /// A chat's size in tokens, and whether it is only a lower bound because a
 /// reply since the last measurement couldn't measure it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -517,7 +516,7 @@ pub(crate) fn summary(
                 ""
             };
             lines.push(format!(
-                "Chat size: {}{measured}; at {} tellm summarizes it into a new chat.",
+                "Chat size: {}{measured}; at {} tellm offers to summarize it into a new chat.",
                 chat_size(size),
                 format_tokens(CONTEXT_SUMMARY_TOKENS)
             ));
@@ -710,7 +709,7 @@ mod tests {
         );
         assert!(
             summary(&chat, true, gpt(false), None, Some(lower_bound)).contains(
-                "Chat size: ≥ 6k of 150k tokens, as measured before the model's own web search; at 150k"
+                "Chat size: ≥ 6k of 150k tokens, as measured before the model's own web search; at 150k tellm offers to summarize it into a new chat."
             )
         );
 
@@ -875,9 +874,13 @@ mod tests {
         );
         assert!(
             text.contains(
-                "Chat size: 48k of 150k tokens; at 150k tellm summarizes it into a new chat."
+                "Chat size: 48k of 150k tokens; at 150k tellm offers to summarize it into a new chat."
             ),
             "{text}"
+        );
+        assert!(
+            !text.contains("tellm summarizes it"),
+            "non-plan /cost must not promise automatic summarization: {text}"
         );
         assert!(!empty.contains("Cache:"), "{empty}");
         assert!(text.contains("/cost on shows it"), "{text}");

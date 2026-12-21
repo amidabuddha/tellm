@@ -43,27 +43,39 @@ pub enum Trigger {
     TokenBudget,
     /// The stored history passed [`MAX_HISTORY_BYTES`].
     HistoryBytes,
+    /// Both the token budget and the history byte cap were reached.
+    Both,
 }
 
 impl Trigger {
     fn offer_parts(self) -> (String, &'static str, String) {
         let cap = MAX_HISTORY_BYTES / (1024 * 1024);
+        let tokens = format_tokens(CONTEXT_SUMMARY_TOKENS);
+        let files_note = " Files and pictures carry over only as what the notes say about them.";
+        let prune_note = format!(
+            "stay in this chat; before your next message I drop its oldest turns \
+             to get back under {cap} MiB."
+        );
         match self {
             Self::TokenBudget => (
                 format!(
-                    "This chat reached {} tokens, so each reply now sends all of it again.",
-                    format_tokens(CONTEXT_SUMMARY_TOKENS)
+                    "This chat reached {tokens} tokens, so each reply now sends all of it again."
                 ),
                 "",
                 "stay in this chat.".to_string(),
             ),
             Self::HistoryBytes => (
                 format!("This chat's history reached {cap} MiB, mostly files and pictures."),
-                " Files and pictures carry over only as what the notes say about them.",
+                files_note,
+                prune_note,
+            ),
+            Self::Both => (
                 format!(
-                    "stay in this chat; before your next message I drop its oldest turns \
-                     to get back under {cap} MiB."
+                    "This chat reached {tokens} tokens (each reply now sends all of it again) \
+                     and its history reached {cap} MiB, mostly files and pictures."
                 ),
+                files_note,
+                prune_note,
             ),
         }
     }
@@ -174,6 +186,22 @@ pub fn pruned_notice(dropped: usize) -> String {
     )
 }
 
+/// What the chat gets when its history was cut to the byte cap in chat mode
+/// before any summary offer had been delivered (for example after an
+/// undelivered byte-cap offer). Tells the user what was dropped without
+/// claiming dropped turns can be recovered by a summary.
+pub fn pruned_without_offer_notice(dropped: usize, has_remaining: bool) -> String {
+    let next = if has_remaining {
+        "/summary summarizes what remains into a new chat, or /new starts fresh."
+    } else {
+        "/new starts fresh."
+    };
+    format!(
+        "{} Dropped turns can't be included in a summary; {next}",
+        pruned_notice(dropped)
+    )
+}
+
 fn turns(count: usize) -> String {
     match count {
         1 => "turn".to_string(),
@@ -223,6 +251,17 @@ mod tests {
             "To keep this chat's history under 4 MiB, I dropped its oldest turn; the model no longer sees them."
         );
         assert!(pruned_notice(2).contains("its oldest 2 turns;"));
+        assert_eq!(
+            pruned_without_offer_notice(1, true),
+            "To keep this chat's history under 4 MiB, I dropped its oldest turn; the model no \
+             longer sees them. Dropped turns can't be included in a summary; /summary summarizes \
+             what remains into a new chat, or /new starts fresh."
+        );
+        assert_eq!(
+            pruned_without_offer_notice(2, false),
+            "To keep this chat's history under 4 MiB, I dropped its oldest 2 turns; the model no \
+             longer sees them. Dropped turns can't be included in a summary; /new starts fresh."
+        );
     }
 
     #[test]
@@ -257,6 +296,29 @@ mod tests {
         assert_eq!(
             Trigger::HistoryBytes.offer_fallback(),
             "This chat's history reached 4 MiB, mostly files and pictures.\n\n\
+             /summary: one more request over the whole chat writes notes, and a new chat \
+             continues from them. Files and pictures carry over only as what the notes say \
+             about them.\n\
+             /new: start fresh, at no cost.\n\
+             Keep going: stay in this chat; before your next message I drop its oldest turns \
+             to get back under 4 MiB. Just send your next message; I won't ask again in this \
+             chat."
+        );
+        assert_eq!(
+            Trigger::Both.offer(),
+            "This chat reached 150k tokens (each reply now sends all of it again) and its \
+             history reached 4 MiB, mostly files and pictures.\n\n\
+             Summarize: one more request over the whole chat writes notes, and a new chat \
+             continues from them. Files and pictures carry over only as what the notes say \
+             about them.\n\
+             New chat: start fresh, at no cost.\n\
+             Keep going: stay in this chat; before your next message I drop its oldest turns \
+             to get back under 4 MiB. I won't ask again in this chat."
+        );
+        assert_eq!(
+            Trigger::Both.offer_fallback(),
+            "This chat reached 150k tokens (each reply now sends all of it again) and its \
+             history reached 4 MiB, mostly files and pictures.\n\n\
              /summary: one more request over the whole chat writes notes, and a new chat \
              continues from them. Files and pictures carry over only as what the notes say \
              about them.\n\

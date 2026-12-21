@@ -732,14 +732,23 @@ calls a billing API and never fetches prices.
   the offer with no active keyboard, and a new conversation (a summary,
   `/new`, or anything else that resets the chat) or a restarted process
   never lets an earlier offer's buttons act on a newer conversation; a
-  stale press answers that the button no longer works. An offer that Telegram didn't
-  take is made again after the next reply. A pressed summary that fails
-  leaves the conversation unchanged and says so; `/summary` tries again. At
-  the byte cap, the offer says that files and pictures carry over only as
-  what the summary says about them, since files are nearly always what
-  reaches the cap, and that the chat's oldest turns are dropped before its
-  next message when it keeps going. Before every turn of the conversation a
-  history over the cap is pruned to it.
+  stale press answers that the button no longer works. An offer that
+  Telegram didn't take leaves the conversation un-offered, so it is made
+  again after a later reply if the chat is still at or over a limit; tellm
+  never re-sends a model request to recover a missing notice. A pressed
+  summary that fails leaves the conversation unchanged and says so;
+  `/summary` tries again. At the byte cap — including when a turn crosses
+  both the token budget and the byte cap at once — the offer says that
+  files and pictures carry over only as what the summary says about them,
+  since files are nearly always what reaches the cap, and that the chat's
+  oldest turns are dropped before its next message when it keeps going.
+  Before every turn of the conversation a history over the cap is pruned
+  to it; if a chat-mode conversation is pruned before any summary offer
+  was delivered (for example after an undelivered byte-cap-only offer),
+  the prune notice reports how many oldest turns were dropped, says
+  dropped turns can't be included in a summary, and points to `/summary`
+  for what remains (when earlier turns remain) or `/new` to start fresh,
+  without making a stale byte-cap offer after that reply.
 - The ChatGPT plan has no token-triggered offer. OpenAI's compaction example
   gives a sample setting for server-side compaction, and the plan preview
   specifies no recommended threshold. A plan chat can still use `/summary`,

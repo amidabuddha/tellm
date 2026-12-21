@@ -271,16 +271,16 @@ impl RoomState {
         }
         // The token budget protects against rising API bills. Plan usage
         // is illustrative, but the memory cap applies to every route.
-        if auth != ModelAuth::ChatGpt
+        let over_tokens = auth != ModelAuth::ChatGpt
             && self
                 .context_tokens
-                .is_some_and(|tokens| tokens >= summary::CONTEXT_SUMMARY_TOKENS)
-        {
-            Some(summary::Trigger::TokenBudget)
-        } else if self.history_bytes() > MAX_HISTORY_BYTES {
-            Some(summary::Trigger::HistoryBytes)
-        } else {
-            None
+                .is_some_and(|tokens| tokens >= summary::CONTEXT_SUMMARY_TOKENS);
+        let over_bytes = self.history_bytes() > MAX_HISTORY_BYTES;
+        match (over_tokens, over_bytes) {
+            (true, true) => Some(summary::Trigger::Both),
+            (true, false) => Some(summary::Trigger::TokenBudget),
+            (false, true) => Some(summary::Trigger::HistoryBytes),
+            (false, false) => None,
         }
     }
 
@@ -1051,6 +1051,11 @@ mod tests {
         assert_eq!(
             room.summary_offer_due(ModelAuth::ChatGpt),
             Some(summary::Trigger::HistoryBytes)
+        );
+        assert_eq!(
+            room.summary_offer_due(ModelAuth::ApiKey),
+            Some(summary::Trigger::Both),
+            "crossing both limits includes the 4 MiB warning"
         );
         room.context_tokens = None;
         assert_eq!(
