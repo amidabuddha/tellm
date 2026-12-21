@@ -57,6 +57,19 @@ pub enum TelegramError {
     EmptyModelPicker,
 }
 
+/// Classification of an HTTP 409 Conflict returned by `getUpdates`, when
+/// Telegram's error description distinguishes the cause. Checked 2026-12-21
+/// against core.telegram.org/bots/api#getupdates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PollConflict {
+    /// Another `getUpdates` poller is active with the same bot token.
+    OtherPoller,
+    /// A webhook is configured for the bot token, blocking `getUpdates`.
+    Webhook,
+    /// Conflict whose description did not clearly name either cause.
+    Unknown,
+}
+
 impl TelegramError {
     /// Server-directed flood-control wait from an explicit 429 response.
     pub fn retry_after(&self) -> Option<Duration> {
@@ -80,6 +93,30 @@ impl TelegramError {
 
     pub fn is_conflict(&self) -> bool {
         matches!(self, Self::Api { code: 409, .. })
+    }
+
+    /// Distinguishes a competing `getUpdates` poller from a configured
+    /// webhook when Telegram's 409 Conflict description permits it.
+    pub fn poll_conflict(&self) -> Option<PollConflict> {
+        match self {
+            Self::Api {
+                code: 409,
+                description,
+                ..
+            } => {
+                let lower = description.to_ascii_lowercase();
+                if lower.contains("webhook") {
+                    Some(PollConflict::Webhook)
+                } else if lower.contains("other getupdates")
+                    || lower.contains("terminated by other")
+                {
+                    Some(PollConflict::OtherPoller)
+                } else {
+                    Some(PollConflict::Unknown)
+                }
+            }
+            _ => None,
+        }
     }
 
     /// Whether Telegram may already have accepted the send before this

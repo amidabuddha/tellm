@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tellm_telegram::{Button, TEXT_CHUNK_SIZE, Target, Telegram, TelegramError};
+use tellm_telegram::{Button, PollConflict, TEXT_CHUNK_SIZE, Target, Telegram, TelegramError};
 use tellm_test_support::{MockHttpServer, MockResponse, body_contains};
 use tokio::time::timeout;
 
@@ -1030,4 +1030,60 @@ async fn flood_retry_wait_is_cancellable_and_uncertain_failures_are_marked() {
         .await
         .unwrap_err();
     assert!(!err_400.is_uncertain_delivery(), "{err_400}");
+}
+
+#[tokio::test]
+async fn get_updates_classifies_unauthorized_conflicts_and_flood_control() {
+    let mock = MockTelegram::start(vec![
+        MockResponse::json(
+            401,
+            json!({ "ok": false, "error_code": 401, "description": "Unauthorized" }),
+        ),
+        MockResponse::json(
+            409,
+            json!({
+                "ok": false,
+                "error_code": 409,
+                "description": "Conflict: terminated by other getUpdates request; make sure that only one bot instance is running"
+            }),
+        ),
+        MockResponse::json(
+            409,
+            json!({
+                "ok": false,
+                "error_code": 409,
+                "description": "Conflict: can't use getUpdates method while webhook is active; use deleteWebhook to delete the webhook first"
+            }),
+        ),
+        MockResponse::json(
+            409,
+            json!({ "ok": false, "error_code": 409, "description": "Conflict: generic" }),
+        ),
+        MockResponse::json(
+            429,
+            json!({
+                "ok": false,
+                "error_code": 429,
+                "description": "Too Many Requests: retry after 9",
+                "parameters": { "retry_after": 9 }
+            }),
+        ),
+    ]);
+    let tg = client(&mock);
+
+    let err_401 = tg.get_updates(0, 5).await.unwrap_err();
+    assert!(err_401.is_unauthorized(), "{err_401}");
+
+    let err_poller = tg.get_updates(0, 5).await.unwrap_err();
+    assert_eq!(err_poller.poll_conflict(), Some(PollConflict::OtherPoller));
+
+    let err_webhook = tg.get_updates(0, 5).await.unwrap_err();
+    assert_eq!(err_webhook.poll_conflict(), Some(PollConflict::Webhook));
+
+    let err_unknown = tg.get_updates(0, 5).await.unwrap_err();
+    assert_eq!(err_unknown.poll_conflict(), Some(PollConflict::Unknown));
+
+    let err_429 = tg.get_updates(0, 5).await.unwrap_err();
+    assert!(err_429.is_rate_limited(), "{err_429}");
+    assert_eq!(err_429.retry_after(), Some(Duration::from_secs(9)));
 }

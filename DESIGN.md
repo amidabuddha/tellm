@@ -893,7 +893,16 @@ calls a billing API and never fetches prices.
 
 ## Runtime model (ported from console-chat-gpt)
 
-- Long polling (`getUpdates`, modest timeout so terminal controls stay responsive).
+- Long polling (`getUpdates`, modest timeout so terminal controls stay
+  responsive). Revoked authentication (HTTP 401) and polling conflicts
+  (HTTP 409, distinguishing a competing `getUpdates` poller from an active
+  webhook when Telegram's response permits it) stop the poll loop cleanly
+  with an actionable error instead of retrying forever. Explicit HTTP 429
+  flood control honors Telegram's `parameters.retry_after`; transient
+  failures use capped exponential backoff with jitter (2s to 30s) that
+  resets on the next successful poll. Offsets are preserved across errors,
+  and retry waits run inside `tokio::select!` so terminal controls
+  (`reset`, `exit`, `quit`) and shutdown stay immediately responsive.
 - **Strictly ordered execution per chat via one tokio task per chat**
   (decided 2026-07-04; idle tasks are reaped). Each chat's bounded queue
   (32 messages) and retirement state share one synchronized inbox: an

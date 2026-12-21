@@ -6,7 +6,9 @@ use std::time::{Duration, Instant as StdInstant, SystemTime, UNIX_EPOCH};
 
 use tellm_config::{Access, ChatConfig, Config, ModelConfig, WireFormat, secrets};
 use tellm_core::{ChatRequest, ChatResponse, ContentPart};
-use tellm_telegram::{CommandScope, IncomingMessage, Target, Telegram, TelegramError};
+use tellm_telegram::{
+    CommandScope, IncomingMessage, PollConflict, Target, Telegram, TelegramError,
+};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::{sleep, timeout};
@@ -31,7 +33,8 @@ use crate::summary;
 use crate::usage_pause;
 
 const LONG_POLL_TIMEOUT_S: u32 = 20;
-const GET_UPDATES_RETRY_DELAY: Duration = Duration::from_secs(2);
+const POLL_BACKOFF_INITIAL: Duration = Duration::from_secs(2);
+const POLL_BACKOFF_MAX: Duration = Duration::from_secs(30);
 const GET_UPDATES_FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(30);
 const CHAT_QUEUE_SIZE: usize = 32;
 const CHAT_TASK_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -519,6 +522,102 @@ enum ShutdownReason {
     Telegram,
 }
 
+#[derive(Debug, Clone)]
+struct PollBackoff {
+    initial: Duration,
+    max: Duration,
+    failures: u32,
+}
+
+impl PollBackoff {
+    fn new(initial: Duration, max: Duration) -> Self {
+        Self {
+            initial,
+            max,
+            failures: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.failures = 0;
+    }
+
+    fn next_delay(&mut self) -> Duration {
+        self.next_delay_with_sample(random_unit_f64())
+    }
+
+    /// Exponential backoff `initial * 2^failures` capped at `max`, jittered in
+    /// `[0.75 * base, 1.0 * base]` using `sample` in `[0.0, 1.0]`.
+    fn next_delay_with_sample(&mut self, sample: f64) -> Duration {
+        let shift = self.failures.min(20);
+        self.failures = self.failures.saturating_add(1);
+        let multiplier = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+        let base = self.initial.saturating_mul(multiplier).min(self.max);
+        let factor = 0.75 + 0.25 * sample.clamp(0.0, 1.0);
+        Duration::from_secs_f64((base.as_secs_f64() * factor).max(0.001))
+    }
+}
+
+fn random_unit_f64() -> f64 {
+    let mut bytes = [0u8; 8];
+    if getrandom::fill(&mut bytes).is_err() {
+        return 0.5;
+    }
+    (u64::from_le_bytes(bytes) >> 11) as f64 / ((1u64 << 53) as f64)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PollErrorDecision {
+    /// Actionable non-recoverable polling failure: exit cleanly and report.
+    Stop(String),
+    /// Retry `getUpdates` after `delay`, keeping terminal controls & shutdown
+    /// responsive during the wait.
+    RetryAfter {
+        delay: Duration,
+        flood_control: bool,
+    },
+}
+
+fn classify_poll_error(error: &TelegramError, backoff: &mut PollBackoff) -> PollErrorDecision {
+    if error.is_unauthorized() {
+        return PollErrorDecision::Stop(format!(
+            "Telegram rejected the bot token ({error}). It may have been revoked; update it \
+             with `tellm secret set {}` and restart tellm.",
+            secrets::TELEGRAM_BOT_TOKEN
+        ));
+    }
+    if let Some(conflict) = error.poll_conflict() {
+        let reason = match conflict {
+            PollConflict::Webhook => format!(
+                "Telegram polling conflict ({error}): a webhook is active for this bot token. \
+                 Delete the webhook (Telegram Bot API deleteWebhook) or remove the webhook \
+                 integration before running tellm."
+            ),
+            PollConflict::OtherPoller => format!(
+                "Telegram polling conflict ({error}): another tellm instance or bot process is \
+                 polling with this bot token. Stop the other instance (or wait for its poll \
+                 lease to expire) and restart tellm."
+            ),
+            PollConflict::Unknown => format!(
+                "Telegram polling conflict ({error}): either another process is polling with \
+                 this bot token or a webhook is configured for it. Stop any other poller and \
+                 ensure no webhook is active, then restart tellm."
+            ),
+        };
+        return PollErrorDecision::Stop(reason);
+    }
+    if let Some(wait) = error.retry_after() {
+        return PollErrorDecision::RetryAfter {
+            delay: wait,
+            flood_control: true,
+        };
+    }
+    PollErrorDecision::RetryAfter {
+        delay: backoff.next_delay(),
+        flood_control: false,
+    }
+}
+
 #[derive(Debug, Default)]
 struct GetUpdatesLogState {
     consecutive_failures: u64,
@@ -665,9 +764,45 @@ impl Runtime {
         };
         tokio::spawn(sync_all_menus(handles.clone()));
         let mut dispatchers = BTreeMap::new();
+        let mut backoff = PollBackoff::new(POLL_BACKOFF_INITIAL, POLL_BACKOFF_MAX);
+        let poll_result = self
+            .run_poll_loop(
+                &handles,
+                &mut dispatchers,
+                LONG_POLL_TIMEOUT_S,
+                &mut backoff,
+            )
+            .await;
+
+        stop_chat_workers(dispatchers, &workers).await;
+        if let Err(error) = handles.persistence.shutdown().await {
+            log::error!(target: "tellm::persistence", "shutdown flush failed error={error:?}");
+        }
+        match spawn_blocking(move || persistence_thread.join()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                log::error!(target: "tellm::persistence", "writer panicked during shutdown")
+            }
+            Err(error) => {
+                log::error!(target: "tellm::persistence", "writer join failed error={error:?}")
+            }
+        }
+        ollama::stop_started().await;
+        poll_result.map_err(Into::into)
+    }
+
+    async fn run_poll_loop(
+        &mut self,
+        handles: &RuntimeHandles,
+        dispatchers: &mut BTreeMap<i64, ChatDispatcher>,
+        poll_timeout_s: u32,
+        backoff: &mut PollBackoff,
+    ) -> Result<(), String> {
         let mut offset = 0_i64;
         let mut get_updates_log = GetUpdatesLogState::default();
         let mut terminal_controls_open = true;
+        let mut retry_deadline: Option<tokio::time::Instant> = None;
+        let mut fatal_error: Option<String> = None;
         let shutdown_signal = shutdown_signal();
         tokio::pin!(shutdown_signal);
 
@@ -700,9 +835,17 @@ impl Runtime {
                     }
                     break;
                 }
-                updates = self.telegram.get_updates(offset, LONG_POLL_TIMEOUT_S) => {
+                _ = async {
+                    if let Some(deadline) = retry_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    }
+                }, if retry_deadline.is_some() => {
+                    retry_deadline = None;
+                }
+                updates = self.telegram.get_updates(offset, poll_timeout_s), if retry_deadline.is_none() => {
                     match updates {
                         Ok(updates) => {
+                            backoff.reset();
                             if let Some(recovery) = get_updates_log.record_success(StdInstant::now()) {
                                 log::info!(
                                     target: "tellm::telegram",
@@ -714,11 +857,11 @@ impl Runtime {
                             for mut update in updates {
                                 offset = offset.max(update.update_id + 1);
                                 if let Some(membership) = update.my_chat_member.take() {
-                                    handle_membership_change(membership, &handles).await;
+                                    handle_membership_change(membership, handles).await;
                                 } else if let Some(press) = update.callback_query.take() {
-                                    handle_button_press(press, &handles, &mut dispatchers).await;
+                                    handle_button_press(press, handles, dispatchers).await;
                                 } else if let Some(message) = dispatchable_message(&mut update) {
-                                    self.handle_update(message, &handles, &mut dispatchers).await;
+                                    self.handle_update(message, handles, dispatchers).await;
                                 } else if let Some(message) = update.edited_message {
                                     // Updates already queued before edited messages were removed
                                     // from allowed_updates can still arrive. Never turn an edit
@@ -732,31 +875,52 @@ impl Runtime {
                             }
                         }
                         Err(error) => {
-                            let error = error.to_string();
-                            if let Some(report) = get_updates_log.record_failure(&error, StdInstant::now()) {
-                                if report.first {
-                                    log::warn!(
+                            match classify_poll_error(&error, backoff) {
+                                PollErrorDecision::Stop(reason) => {
+                                    log::error!(
                                         target: "tellm::telegram",
-                                        "getUpdates failed consecutive_failures=1 error={error:?} retry_in={}s",
-                                        GET_UPDATES_RETRY_DELAY.as_secs(),
+                                        "getUpdates stopped reason={reason:?}"
                                     );
-                                } else {
-                                    let status = if report.error_changed {
-                                        "failure changed"
-                                    } else {
-                                        "still failing"
-                                    };
-                                    log::warn!(
-                                        target: "tellm::telegram",
-                                        "getUpdates {status} consecutive_failures={} elapsed={} suppressed={} error={error:?} retry_in={}s",
-                                        report.consecutive_failures,
-                                        format_log_duration(report.elapsed),
-                                        report.suppressed,
-                                        GET_UPDATES_RETRY_DELAY.as_secs(),
-                                    );
+                                    fatal_error = Some(reason);
+                                    break;
+                                }
+                                PollErrorDecision::RetryAfter {
+                                    delay,
+                                    flood_control,
+                                } => {
+                                    let error_text = error.to_string();
+                                    if let Some(report) =
+                                        get_updates_log.record_failure(&error_text, StdInstant::now())
+                                    {
+                                        let retry_in = format_log_duration(delay);
+                                        let cause = if flood_control {
+                                            "flood_control"
+                                        } else {
+                                            "transient"
+                                        };
+                                        if report.first {
+                                            log::warn!(
+                                                target: "tellm::telegram",
+                                                "getUpdates failed cause={cause} consecutive_failures=1 error={error_text:?} retry_in={retry_in}",
+                                            );
+                                        } else {
+                                            let status = if report.error_changed {
+                                                "failure changed"
+                                            } else {
+                                                "still failing"
+                                            };
+                                            log::warn!(
+                                                target: "tellm::telegram",
+                                                "getUpdates {status} cause={cause} consecutive_failures={} elapsed={} suppressed={} error={error_text:?} retry_in={retry_in}",
+                                                report.consecutive_failures,
+                                                format_log_duration(report.elapsed),
+                                                report.suppressed,
+                                            );
+                                        }
+                                    }
+                                    retry_deadline = Some(tokio::time::Instant::now() + delay);
                                 }
                             }
-                            sleep(GET_UPDATES_RETRY_DELAY).await;
                         }
                     }
                 }
@@ -768,27 +932,16 @@ impl Runtime {
             dispatchers.retain(|chat_id, dispatcher| {
                 dispatcher.previous.retain(|handle| !handle.is_finished());
                 if dispatcher.handle.is_finished() {
-                    remove_worker_registration(&workers, *chat_id, dispatcher.worker_id);
+                    remove_worker_registration(&handles.workers, *chat_id, dispatcher.worker_id);
                 }
                 !dispatcher.handle.is_finished() || !dispatcher.previous.is_empty()
             });
         }
 
-        stop_chat_workers(dispatchers, &workers).await;
-        if let Err(error) = handles.persistence.shutdown().await {
-            log::error!(target: "tellm::persistence", "shutdown flush failed error={error:?}");
+        match fatal_error {
+            Some(reason) => Err(reason),
+            None => Ok(()),
         }
-        match spawn_blocking(move || persistence_thread.join()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => {
-                log::error!(target: "tellm::persistence", "writer panicked during shutdown")
-            }
-            Err(error) => {
-                log::error!(target: "tellm::persistence", "writer join failed error={error:?}")
-            }
-        }
-        ollama::stop_started().await;
-        Ok(())
     }
 
     async fn handle_update(
@@ -9928,6 +10081,243 @@ mod tests {
             sent_texts(&telegram).len(),
             1,
             "500 on offer must not trigger a fallback sendRichMessage"
+        );
+    }
+
+    #[test]
+    fn poll_backoff_grows_caps_jitters_and_resets_on_success() {
+        let mut backoff = PollBackoff::new(Duration::from_secs(2), Duration::from_secs(30));
+        // sample = 1.0 gives exact upper bound (1.0 * base); sample = 0.0 gives 0.75 * base.
+        assert_eq!(backoff.next_delay_with_sample(1.0), Duration::from_secs(2));
+        assert_eq!(backoff.next_delay_with_sample(0.0), Duration::from_secs(3));
+        assert_eq!(backoff.next_delay_with_sample(1.0), Duration::from_secs(8));
+        assert_eq!(backoff.next_delay_with_sample(0.5), Duration::from_secs(14));
+        assert_eq!(backoff.next_delay_with_sample(1.0), Duration::from_secs(30));
+        assert_eq!(
+            backoff.next_delay_with_sample(0.0),
+            Duration::from_millis(22_500)
+        );
+
+        backoff.reset();
+        assert_eq!(backoff.next_delay_with_sample(1.0), Duration::from_secs(2));
+    }
+
+    fn poll_test_runtime(
+        telegram: &MockHttpServer,
+        provider: &MockHttpServer,
+    ) -> (
+        Runtime,
+        RuntimeHandles,
+        mpsc::Sender<TerminalCommand>,
+        mpsc::Sender<ShutdownReason>,
+    ) {
+        let handles = mock_handles(telegram, provider);
+        let (terminal_tx, terminal_rx) = mpsc::channel(8);
+        let (shutdown_tx, shutdown_rx) = mpsc::channel(4);
+        let runtime = Runtime {
+            telegram: handles.telegram.clone(),
+            config: Arc::clone(&handles.config),
+            rooms: Arc::clone(&handles.rooms),
+            access: Arc::clone(&handles.access),
+            terminal_prompts: Arc::clone(&handles.terminal_prompts),
+            terminal_rx,
+            shutdown_tx: shutdown_tx.clone(),
+            shutdown_rx,
+        };
+        (runtime, handles, terminal_tx, shutdown_tx)
+    }
+
+    #[tokio::test]
+    async fn poll_loop_stops_with_actionable_errors_on_revoked_token_and_conflicts() {
+        let cases = [
+            (
+                401,
+                "Unauthorized",
+                "tellm secret set telegram_bot_token",
+                None,
+            ),
+            (
+                409,
+                "Conflict: terminated by other getUpdates request; make sure that only one bot instance is running",
+                "another tellm instance or bot process",
+                Some("deleteWebhook"),
+            ),
+            (
+                409,
+                "Conflict: can't use getUpdates method while webhook is active; use deleteWebhook to delete the webhook first",
+                "deleteWebhook",
+                Some("another tellm instance"),
+            ),
+            (
+                409,
+                "Conflict: unrecognized cause",
+                "webhook is configured",
+                None,
+            ),
+        ];
+
+        for (code, description, must_contain, must_not_contain) in cases {
+            let telegram = MockHttpServer::start(vec![MockResponse::json(
+                code,
+                serde_json::json!({
+                    "ok": false,
+                    "error_code": code,
+                    "description": description
+                }),
+            )]);
+            let provider = MockHttpServer::start(Vec::new());
+            let (mut runtime, handles, _terminal_tx, _shutdown_tx) =
+                poll_test_runtime(&telegram, &provider);
+            let mut dispatchers = BTreeMap::new();
+            let mut backoff =
+                PollBackoff::new(Duration::from_millis(20), Duration::from_millis(80));
+
+            let error = timeout(
+                Duration::from_secs(2),
+                runtime.run_poll_loop(&handles, &mut dispatchers, 1, &mut backoff),
+            )
+            .await
+            .expect("terminal polling error must stop promptly")
+            .unwrap_err();
+
+            assert!(
+                error.contains(must_contain),
+                "expected {must_contain:?} in {error:?}"
+            );
+            if let Some(forbidden) = must_not_contain {
+                assert!(
+                    !error.contains(forbidden),
+                    "did not expect {forbidden:?} in {error:?}"
+                );
+            }
+            assert_eq!(
+                telegram.requests().len(),
+                1,
+                "must not keep retrying after {code}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_loop_honors_flood_control_preserves_offsets_and_keeps_terminal_responsive() {
+        let telegram = MockHttpServer::start(vec![
+            // Poll 1: delivers update 100 -> offset becomes 101.
+            MockResponse::json(
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "result": [{
+                        "update_id": 100,
+                        "edited_message": {
+                            "message_id": 1,
+                            "chat": { "id": 42 },
+                            "date": 1000,
+                            "text": "edited"
+                        }
+                    }]
+                }),
+            ),
+            // Poll 2: transient 503 failure.
+            MockResponse::bytes(503, "text/plain", b"temporarily unavailable"),
+            // Poll 3: explicit 429 flood control with 1s wait.
+            MockResponse::json(
+                429,
+                serde_json::json!({
+                    "ok": false,
+                    "error_code": 429,
+                    "description": "Too Many Requests: retry after 1",
+                    "parameters": { "retry_after": 1 }
+                }),
+            ),
+            // Poll 4: succeeds with offset 101 preserved -> offset becomes 102, resets backoff.
+            MockResponse::json(
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "result": [{
+                        "update_id": 101,
+                        "edited_message": {
+                            "message_id": 2,
+                            "chat": { "id": 42 },
+                            "date": 1001,
+                            "text": "edited 2"
+                        }
+                    }]
+                }),
+            ),
+            // Poll 5: long 30s flood wait to prove terminal controls & shutdown stay responsive.
+            MockResponse::json(
+                429,
+                serde_json::json!({
+                    "ok": false,
+                    "error_code": 429,
+                    "description": "Too Many Requests: retry after 30",
+                    "parameters": { "retry_after": 30 }
+                }),
+            ),
+        ]);
+        let provider = MockHttpServer::start(Vec::new());
+        let (mut runtime, handles, terminal_tx, _shutdown_tx) =
+            poll_test_runtime(&telegram, &provider);
+        handles
+            .rooms
+            .lock()
+            .await
+            .get_or_default(42)
+            .append_turn(WireFormat::Compat, compat_turn("hi", "hello"));
+
+        let rooms = Arc::clone(&handles.rooms);
+        let loop_handles = handles.clone();
+        let loop_task = tokio::spawn(async move {
+            let mut dispatchers = BTreeMap::new();
+            let mut backoff =
+                PollBackoff::new(Duration::from_millis(20), Duration::from_millis(80));
+            let res = runtime
+                .run_poll_loop(&loop_handles, &mut dispatchers, 1, &mut backoff)
+                .await;
+            (res, backoff.failures)
+        });
+
+        // Wait until Poll 5 (30s flood wait) has been received.
+        timeout(Duration::from_secs(4), async {
+            while telegram.requests().len() < 5 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("all 5 polls should run");
+
+        // Send terminal `reset` during the 30s wait: must take effect promptly.
+        terminal_tx.send(TerminalCommand::Reset).await.unwrap();
+        timeout(Duration::from_millis(500), async {
+            while !rooms.lock().await.get(42).unwrap().history.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("terminal reset must run during poll retry wait");
+
+        // Send terminal `shutdown` during the 30s wait: must exit promptly.
+        terminal_tx.send(TerminalCommand::Shutdown).await.unwrap();
+        let (res, failures_after_reset) = timeout(Duration::from_millis(500), loop_task)
+            .await
+            .expect("terminal shutdown must exit promptly during poll wait")
+            .unwrap();
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(
+            failures_after_reset, 0,
+            "backoff must reset after Poll 4 succeeded"
+        );
+
+        let offsets: Vec<i64> = telegram
+            .requests()
+            .into_iter()
+            .map(|req| req.json_body()["offset"].as_i64().unwrap())
+            .collect();
+        assert_eq!(
+            offsets,
+            vec![0, 101, 101, 101, 102],
+            "offsets must be preserved across transient and 429 failures"
         );
     }
 
