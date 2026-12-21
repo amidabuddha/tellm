@@ -54,7 +54,8 @@ equivalent, no router layer. Dispatch is a plain enum match in the binary.
 
 Inside the root binary, runtime-owned concerns are split into
 `src/{runtime,model_turn,persistence,wizard,rooms,access,commands,ollama,cost,memory,summary,research,chatgpt,usage_pause}.rs`.
-The private `model_turn` module owns Telegram input/attachment normalization,
+The private `model_turn` module owns Telegram input/attachment normalization
+(what a reply quotes included),
 provider-neutral request construction, provider dispatch and secret lookup,
 and model-response delivery. `runtime` retains access checks, cancellation,
 and generation-guarded commit/rollback orchestration. The private `persistence`
@@ -917,6 +918,26 @@ calls a billing API and never fetches prices.
   core content parts. Downloads accept images, PDFs, and text documents up to
   20 MiB. Declared oversize files are rejected before download; unknown-length
   bodies are read incrementally and stopped at the same limit.
+- A reply carries the message it replies to, in every kind of chat and
+  mode: that message's text or caption, each line after `> `, under a
+  heading that says whose it is ("Replying to your earlier message:" for
+  the bot's, "Replying to my earlier message:" for the sender's own,
+  otherwise "Replying to NAME:"), then its photo or file, downloaded again
+  under the same limits, then the reply. A quoted message of the bot's
+  loses its cost line, so the model never sees its own bill. With no photo
+  or file between them, quote and reply are one text. A reply with no text
+  of its own but a photo or file puts "My reply:" before its own, so the
+  two don't run together. The quote is part of the turn: chat mode keeps it
+  in the history like the rest of the message, and a quoted photo costs its
+  image tokens again. A quoted file that is too large fails the turn
+  ("quoted photo is too large …"). Telegram sends only the one replied-to
+  message (checked 2026-12-21 against core.telegram.org/bots/api#message),
+  so a reply to one item of an album carries that item alone. A replied-to
+  message with neither text nor a photo or file, such as a sticker or a
+  service message, adds nothing; a reply with nothing of its own, such as a
+  sticker, is ignored. A reply to a message in another chat
+  (`external_reply`) carries nothing of it. The update log shows the quote's
+  shape, as in `input=text(12)+reply(photo+caption(42))`.
 - Albums are one turn. Telegram delivers photos or files sent together as one
   message per item sharing a `media_group_id` (2-10 items, checked 2026-11-27
   against core.telegram.org/bots/api#sendmediagroup). The room's worker
@@ -1218,11 +1239,9 @@ itself.
   `route=ignored` and costs nothing.
 - Each turn stands alone: the room's model, role and settings, without
   history, memory or a carried summary, and the exchange is not stored. The
-  mentions of the bot are removed from the text. A reply carries the text or
-  caption of the message it replies to, quoted under "Replying to your
-  earlier message:" or "Replying to NAME:" (never that message's photo or
-  file). A quoted message of the bot's loses its cost line, so the model
-  never sees its own bill. Only the turn's cost joins the room's total, and no summary runs.
+  mentions of the bot are removed from the text. A reply carries the message
+  it replies to, photo or file included, as in every chat (§ Runtime
+  model). Only the turn's cost joins the room's total, and no summary runs.
   The answer quotes the message it answers (`reply_parameters`), so the
   group sees whose question it is. The cost line is off unless an owner
   turns it on with `/cost on`, since everyone would read what each answer

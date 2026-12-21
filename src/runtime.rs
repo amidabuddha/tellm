@@ -2510,7 +2510,9 @@ async fn run_model_turn(
     kind: TurnKind,
 ) -> Result<MessageOutcome, String> {
     let message_id = message.message_id;
-    let input = model_turn::content_parts_from_message(&handles.telegram, &message).await?;
+    let input =
+        model_turn::content_parts_from_message(&handles.telegram, &message, handles.bot_user_id)
+            .await?;
     if input.is_empty() {
         return Ok(MessageOutcome::Handled);
     }
@@ -4109,8 +4111,18 @@ fn update_log_line(
 /// What a message carries, never its content: `text(8)`, `photo+caption(12)`,
 /// `photos(7)` for an album, `text(5100,2 parts)` for a text a Telegram app
 /// split, `document`, or `none`. Text starting with `/` is flagged, so a slash
-/// command tellm doesn't know shows up as `route=model` with `slash`.
+/// command tellm doesn't know shows up as `route=model` with `slash`. A reply
+/// adds the shape of what it replies to, as in `text(12)+reply(photo)`, when
+/// that carries anything.
 fn input_shape(message: &IncomingMessage) -> String {
+    let own = own_input_shape(message);
+    match message.reply_to_message.as_deref().map(own_input_shape) {
+        Some(replied) if replied != "none" => format!("{own}+reply({replied})"),
+        _ => own,
+    }
+}
+
+fn own_input_shape(message: &IncomingMessage) -> String {
     let items = || std::iter::once(message).chain(&message.album);
     let mut parts = Vec::new();
     for (count, one, many) in [
@@ -5453,6 +5465,119 @@ mod tests {
         assert_eq!(room.context_tokens, None);
     }
 
+    /// Telegram's answers to downloading one photo with these bytes, then
+    /// to everything else.
+    fn telegram_serving_photo(bytes: &[u8]) -> MockHttpServer {
+        let mut responses = vec![
+            MockResponse::json(
+                200,
+                serde_json::json!({ "ok": true, "result": { "file_path": "photos/q.jpg" } }),
+            ),
+            MockResponse::bytes(200, "image/jpeg", bytes.to_vec()),
+        ];
+        responses.extend(
+            (0..12).map(|_| {
+                MockResponse::json(200, serde_json::json!({ "ok": true, "result": true }))
+            }),
+        );
+        MockHttpServer::start(responses)
+    }
+
+    #[tokio::test]
+    async fn a_reply_carries_the_quoted_photo_in_every_kind_of_chat_and_mode() {
+        for (kind, mode) in [
+            (ChatKind::Direct, ChatMode::Chat),
+            (ChatKind::Direct, ChatMode::Message),
+            (ChatKind::PrivateGroup, ChatMode::Chat),
+            (ChatKind::PrivateGroup, ChatMode::Message),
+            (ChatKind::SharedGroup, ChatMode::Message),
+        ] {
+            let case = format!("{kind:?} in {mode:?} mode");
+            let telegram = telegram_serving_photo(b"quoted");
+            let provider = MockHttpServer::start(vec![completion("It shows 5G.", 10, 5)]);
+            let (handles, chat_id, text) = match kind {
+                ChatKind::Direct => {
+                    let mut handles = mock_handles(&telegram, &provider);
+                    handles.bot_user_id = Some(99);
+                    (handles, 42, "Check please")
+                }
+                ChatKind::PrivateGroup => (
+                    group_handles(&telegram, &provider, true).await,
+                    GROUP,
+                    "Check please",
+                ),
+                ChatKind::SharedGroup => (
+                    group_handles(&telegram, &provider, false).await,
+                    GROUP,
+                    "@tellm_bot Check please",
+                ),
+            };
+            handles
+                .rooms
+                .lock()
+                .await
+                .get_or_default(chat_id)
+                .settings
+                .mode = mode;
+            let mut photo = group_message(7, "");
+            photo.chat.id = chat_id;
+            photo.text = None;
+            photo.caption = Some("Anything about mobile internet speed here?".to_string());
+            photo.photo = Some(vec![tellm_telegram::PhotoSize {
+                file_id: "q".to_string(),
+                width: 1,
+                height: 1,
+                file_size: Some(6),
+            }]);
+            let mut reply = group_message(7, text);
+            reply.chat.id = chat_id;
+            reply.message_id = 2;
+            reply.reply_to_message = Some(Box::new(photo));
+
+            handle_allowed_message(chat_id, reply, &handles, &AtomicBool::new(false))
+                .await
+                .unwrap();
+
+            assert_eq!(
+                telegram.requests()[0].json_body(),
+                serde_json::json!({ "file_id": "q" }),
+                "{case}"
+            );
+            let requests = provider.requests();
+            assert_eq!(requests.len(), 1, "{case}");
+            let sent = requests[0].json_body()["messages"]
+                .as_array()
+                .and_then(|messages| messages.last().cloned());
+            let quoted_turn = serde_json::json!({
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "Replying to my earlier message:\n\
+                                 > Anything about mobile internet speed here?"
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": { "url": "data:image/jpeg;base64,cXVvdGVk" }
+                    },
+                    { "type": "text", "text": "Check please" }
+                ]
+            });
+            assert_eq!(sent.as_ref(), Some(&quoted_turn), "{case}");
+            let rooms = handles.rooms.lock().await;
+            let history = &rooms.get(chat_id).unwrap().history;
+            if kind == ChatKind::SharedGroup {
+                assert!(history.is_empty(), "{case}: a shared group keeps nothing");
+            } else {
+                assert_eq!(
+                    history.first(),
+                    Some(&quoted_turn),
+                    "{case}: the quote is part of the stored turn"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_private_group_answers_every_message_in_its_conversation() {
         let telegram = telegram_mock();
@@ -6386,6 +6511,16 @@ mod tests {
             file_size: None,
         });
         assert_eq!(input_shape(&document), "document");
+
+        let mut reply = text_message("Check please");
+        reply.reply_to_message = Some(Box::new(photo));
+        assert_eq!(input_shape(&reply), "text(12)+reply(photo+caption(12))");
+        reply.reply_to_message = Some(Box::new(text_message(" ")));
+        assert_eq!(
+            input_shape(&reply),
+            "text(12)",
+            "a replied-to message with nothing to quote, such as a service message"
+        );
     }
 
     #[test]

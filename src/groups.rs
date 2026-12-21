@@ -6,9 +6,9 @@
 use std::ops::Range;
 
 use tellm_config::Config;
-use tellm_telegram::{Button, IncomingMessage, User};
+use tellm_telegram::{Button, IncomingMessage};
 
-use crate::{buttons, cost};
+use crate::buttons;
 
 /// Who besides the bot can read a chat, as far as tellm is told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,34 +61,17 @@ fn replies_to_bot(message: &IncomingMessage, bot: Bot<'_>) -> bool {
     matches!((author, bot.user_id), (Some(author), Some(bot)) if author.id == bot)
 }
 
-/// What the model gets for an addressed message: its text with the mentions
-/// of the bot removed, after the text of the message it replies to, if that
-/// has any. `None` when there is nothing left to send as text.
+/// The text the model gets of an addressed message: its own text or
+/// caption with the mentions of the bot removed. `None` when nothing is
+/// left. What it replies to is added for every chat alike (see
+/// `model_turn::content_parts_from_message`).
 pub fn addressed_text(message: &IncomingMessage, bot: Bot<'_>) -> Option<String> {
-    let own = message
+    message
         .text
         .as_deref()
         .or(message.caption.as_deref())
         .map(|text| without_mentions(text, bot))
-        .filter(|text| !text.is_empty());
-    let context = message.reply_to_message.as_deref().and_then(|reply| {
-        let quoted = reply
-            .text
-            .as_deref()
-            .or(reply.caption.as_deref())
-            .map(|text| match replies_to_bot(message, bot) {
-                true => cost::without_cost_line(text),
-                false => text,
-            })
-            .map(str::trim)
-            .filter(|text| !text.is_empty())?;
-        Some(reply_context(reply.from.as_ref(), quoted, bot))
-    });
-    match (context, own) {
-        (Some(context), Some(own)) => Some(format!("{context}\n\n{own}")),
-        (Some(context), None) => Some(context),
-        (None, own) => own,
-    }
+        .filter(|text| !text.is_empty())
 }
 
 /// The message as a shared-group turn sends it: [`addressed_text`] in place
@@ -101,24 +84,6 @@ pub fn standalone(mut message: IncomingMessage, bot: Bot<'_>) -> IncomingMessage
         message.caption = text;
     }
     message
-}
-
-/// The replied-to message, quoted, under who wrote it. Only its text or
-/// caption: the model never sees that message's photo or file.
-fn reply_context(author: Option<&User>, quoted: &str, bot: Bot<'_>) -> String {
-    let heading = match author {
-        Some(author) if Some(author.id) == bot.user_id => {
-            "Replying to your earlier message:".to_string()
-        }
-        Some(author) => format!("Replying to {}:", author.first_name),
-        None => "Replying to this message:".to_string(),
-    };
-    let quote = quoted
-        .lines()
-        .map(|line| format!("> {line}").trim_end().to_string())
-        .collect::<Vec<_>>()
-        .join("\n");
-    format!("{heading}\n{quote}")
 }
 
 /// The text without its mentions of the bot, each with the space after it.
@@ -231,7 +196,7 @@ pub fn group_buttons(kind: ChatKind) -> Vec<Vec<Button>> {
 
 #[cfg(test)]
 mod tests {
-    use tellm_telegram::Chat;
+    use tellm_telegram::{Chat, User};
 
     use super::*;
 
@@ -364,48 +329,21 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_carries_the_quoted_message_under_who_wrote_it() {
+    fn a_reply_keeps_its_own_text_and_leaves_the_quote_to_the_turn() {
+        let quoted = reply(99, "tellm", "Option B.", "@tellm_bot why?");
+        assert_eq!(addressed_text(&quoted, BOT).as_deref(), Some("why?"));
+        let sent = standalone(quoted, BOT);
+        assert_eq!(sent.text.as_deref(), Some("why?"));
         assert_eq!(
-            addressed_text(
-                &reply(99, "tellm", "Option B.\nIt is cheaper.", "why?"),
-                BOT
-            )
-            .as_deref(),
-            Some("Replying to your earlier message:\n> Option B.\n> It is cheaper.\n\nwhy?")
+            sent.reply_to_message
+                .and_then(|replied| replied.text)
+                .as_deref(),
+            Some("Option B."),
+            "the replied-to message goes along for the turn to quote"
         );
         assert_eq!(
-            addressed_text(&reply(8, "Ivo", "Shall we go?", "@tellm_bot"), BOT).as_deref(),
-            Some("Replying to Ivo:\n> Shall we go?")
-        );
-        assert_eq!(
-            addressed_text(
-                &reply(
-                    99,
-                    "tellm",
-                    "Option B.\n\nCost ≈ $0.010 · this chat ≈ $0.020",
-                    "why?"
-                ),
-                BOT
-            )
-            .as_deref(),
-            Some("Replying to your earlier message:\n> Option B.\n\nwhy?"),
-            "the model never sees its own bill"
-        );
-        assert_eq!(
-            addressed_text(
-                &reply(8, "Ivo", "Paid.\nCost ≈ $0.010 · this chat ≈ $0.020", "ok?"),
-                BOT
-            )
-            .as_deref(),
-            Some("Replying to Ivo:\n> Paid.\n> Cost ≈ $0.010 · this chat ≈ $0.020\n\nok?"),
-            "only the bot's own messages carry a cost line"
-        );
-        let mut photo = reply(8, "Ivo", "", "@tellm_bot what is this?");
-        photo.reply_to_message.as_mut().unwrap().text.take();
-        assert_eq!(
-            addressed_text(&photo, BOT).as_deref(),
-            Some("what is this?"),
-            "a reply to a message without text adds nothing"
+            addressed_text(&reply(8, "Ivo", "Shall we go?", "@tellm_bot"), BOT),
+            None
         );
     }
 

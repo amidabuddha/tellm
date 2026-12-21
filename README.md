@@ -498,6 +498,9 @@ final word.
   of history. Outside the ChatGPT plan it also does this at 150k context
   tokens. `/summary` does it at any time.
 - **Attachments:** up to 20 MiB.
+- **Replies:** replying to a message sends that message along, with its
+  photo or file, so you can ask about something earlier. A quoted photo
+  costs its image tokens again.
 - **Edited messages:** ignored, so an edit never costs a second request.
 
 ## Troubleshooting

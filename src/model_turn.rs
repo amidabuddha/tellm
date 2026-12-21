@@ -12,6 +12,7 @@ use tellm_openai::chatgpt::USAGE_SETTINGS_URL;
 use tellm_telegram::{Document, IncomingMessage, PhotoSize, Target, Telegram, TelegramError};
 use tokio::task::spawn_blocking;
 
+use crate::cost;
 use crate::memory::ConversationMemory;
 use crate::ollama;
 use crate::research::ResearchModel;
@@ -380,25 +381,116 @@ pub(crate) async fn dispatch_provider(
     }
 }
 
+/// What the model gets of a Telegram message: the message it replies to,
+/// if any ([`quote_of`]), then its own text, then every photo or file it
+/// carries, an album's items in order. `bot_user_id` tells the bot's own
+/// messages apart in the quote.
 pub(crate) async fn content_parts_from_message(
     telegram: &Telegram,
     message: &IncomingMessage,
+    bot_user_id: Option<i64>,
 ) -> Result<Vec<ContentPart>, String> {
     let mut parts = Vec::new();
-    if let Some(text) = message_text(message)
+    let mut text = message_text(message)
         .map(str::trim)
         .filter(|text| !text.is_empty())
-    {
-        parts.push(ContentPart::Text {
-            text: text.to_string(),
-        });
+        .map(str::to_string);
+    if let Some(quote) = quote_of(message, bot_user_id) {
+        let mut quoted = Vec::new();
+        push_attachment_parts(telegram, quote.message, Attachments::Quoted, &mut quoted).await?;
+        if text.is_none() && has_any_attachment(message) {
+            text = Some(OWN_ATTACHMENTS_HEADING.to_string());
+        }
+        if quoted.is_empty() {
+            // One text, so a chat-completions server gets a plain string.
+            text = Some(match text {
+                Some(own) => format!("{}\n\n{own}", quote.text),
+                None => quote.text,
+            });
+        } else {
+            parts.push(ContentPart::Text { text: quote.text });
+            parts.append(&mut quoted);
+        }
     }
+    parts.extend(text.map(|text| ContentPart::Text { text }));
 
     for item in std::iter::once(message).chain(&message.album) {
-        push_attachment_parts(telegram, item, &mut parts).await?;
+        push_attachment_parts(telegram, item, Attachments::Own, &mut parts).await?;
     }
 
     Ok(parts)
+}
+
+/// Separates a reply's own photos or files from the quoted message's when
+/// the reply has no text to do it.
+const OWN_ATTACHMENTS_HEADING: &str = "My reply:";
+
+/// The message a reply replies to, as the model gets it before the reply.
+#[derive(Debug)]
+struct Quote<'a> {
+    /// A heading that says whose message it is, then its text or caption,
+    /// each line after `> `.
+    text: String,
+    /// The replied-to message, whose photo or file follows the text.
+    message: &'a IncomingMessage,
+}
+
+/// What a message carries of the message it replies to, in any chat and
+/// mode. `None` when it replies to nothing, or to a message with neither
+/// text nor a photo or file, such as a sticker or a service message.
+/// Telegram sends only that one message, without the message it replied to
+/// in turn (checked 2026-12-21 against core.telegram.org/bots/api#message).
+/// A message of the bot's is quoted without its cost line, so the model
+/// never sees its own bill.
+fn quote_of(message: &IncomingMessage, bot_user_id: Option<i64>) -> Option<Quote<'_>> {
+    let replied = message.reply_to_message.as_deref()?;
+    let from_bot =
+        bot_user_id.is_some() && replied.from.as_ref().map(|author| author.id) == bot_user_id;
+    let quoted = message_text(replied)
+        .map(|text| {
+            if from_bot {
+                cost::without_cost_line(text)
+            } else {
+                text
+            }
+        })
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    if quoted.is_none() && !has_attachment(replied) {
+        return None;
+    }
+    let mine =
+        replied.sender_user_id().is_some() && replied.sender_user_id() == message.sender_user_id();
+    let mut text = match &replied.from {
+        _ if from_bot => "Replying to your earlier message:".to_string(),
+        _ if mine => "Replying to my earlier message:".to_string(),
+        Some(author) => format!("Replying to {}:", author.first_name),
+        None => "Replying to this message:".to_string(),
+    };
+    for line in quoted.into_iter().flat_map(str::lines) {
+        text.push('\n');
+        text.push_str(format!("> {line}").trim_end());
+    }
+    Some(Quote {
+        text,
+        message: replied,
+    })
+}
+
+/// Whose photo or file is downloaded, for its error messages.
+#[derive(Debug, Clone, Copy)]
+enum Attachments {
+    Own,
+    Quoted,
+}
+
+impl Attachments {
+    fn kind(self, kind: &str) -> String {
+        match self {
+            Attachments::Own => kind.to_string(),
+            Attachments::Quoted => format!("quoted {kind}"),
+        }
+    }
 }
 
 /// The photo or file one Telegram message carries, as content parts. An
@@ -406,10 +498,12 @@ pub(crate) async fn content_parts_from_message(
 async fn push_attachment_parts(
     telegram: &Telegram,
     message: &IncomingMessage,
+    whose: Attachments,
     parts: &mut Vec<ContentPart>,
 ) -> Result<(), String> {
     if let Some(photo) = largest_photo(message.photo.as_deref()) {
-        let bytes = download_attachment(telegram, &photo.file_id, photo.file_size, "photo").await?;
+        let kind = whose.kind("photo");
+        let bytes = download_attachment(telegram, &photo.file_id, photo.file_size, &kind).await?;
         parts.push(ContentPart::Image {
             media_type: "image/jpeg".to_string(),
             base64: BASE64.encode(bytes),
@@ -417,9 +511,9 @@ async fn push_attachment_parts(
     }
 
     if let Some(document) = &message.document {
+        let kind = whose.kind("document");
         let bytes =
-            download_attachment(telegram, &document.file_id, document.file_size, "document")
-                .await?;
+            download_attachment(telegram, &document.file_id, document.file_size, &kind).await?;
         let media_type = document
             .mime_type
             .clone()
@@ -540,11 +634,18 @@ pub(crate) fn message_text(message: &IncomingMessage) -> Option<&str> {
     message.text.as_deref().or(message.caption.as_deref())
 }
 
+/// Whether a message carries anything of its own for the model. A reply
+/// with nothing of its own, such as a sticker, sends nothing of what it
+/// replies to either.
 pub(crate) fn message_has_input(message: &IncomingMessage) -> bool {
-    message_text(message).is_some_and(|text| !text.trim().is_empty())
-        || std::iter::once(message)
-            .chain(&message.album)
-            .any(has_attachment)
+    message_text(message).is_some_and(|text| !text.trim().is_empty()) || has_any_attachment(message)
+}
+
+/// Whether the message, or any item of its album, carries a photo or file.
+fn has_any_attachment(message: &IncomingMessage) -> bool {
+    std::iter::once(message)
+        .chain(&message.album)
+        .any(has_attachment)
 }
 
 pub(crate) fn has_photo(message: &IncomingMessage) -> bool {
@@ -1410,7 +1511,9 @@ mod tests {
         album.album = vec![photo_message("b")];
 
         assert!(message_has_input(&album));
-        let parts = content_parts_from_message(&telegram, &album).await.unwrap();
+        let parts = content_parts_from_message(&telegram, &album, None)
+            .await
+            .unwrap();
 
         assert!(
             matches!(&parts[0], ContentPart::Text { text } if text == "two shots"),
@@ -1424,6 +1527,279 @@ mod tests {
             })
             .collect();
         assert_eq!(images, vec![b"first".to_vec(), b"other".to_vec()]);
+    }
+
+    const BOT: i64 = 99;
+
+    fn sent_by(mut message: IncomingMessage, id: i64, name: &str) -> IncomingMessage {
+        message.media_group_id = None;
+        message.from = Some(tellm_telegram::User {
+            id,
+            is_bot: id == BOT,
+            first_name: name.to_string(),
+            username: None,
+            can_read_all_group_messages: None,
+        });
+        message
+    }
+
+    fn text_from(id: i64, name: &str, text: &str) -> IncomingMessage {
+        let mut message = sent_by(photo_message(""), id, name);
+        message.photo = None;
+        message.text = Some(text.to_string());
+        message
+    }
+
+    fn replying(mut reply: IncomingMessage, to: IncomingMessage) -> IncomingMessage {
+        reply.reply_to_message = Some(Box::new(to));
+        reply
+    }
+
+    fn quoted(reply: &IncomingMessage) -> Option<String> {
+        quote_of(reply, Some(BOT)).map(|quote| quote.text)
+    }
+
+    #[test]
+    fn a_quote_says_whose_message_it_is_and_quotes_every_line() {
+        let ana = |text: &str| text_from(7, "Ana", text);
+        assert_eq!(
+            quoted(&ana("why?")),
+            None,
+            "a message that replies to nothing"
+        );
+        assert_eq!(
+            quoted(&replying(
+                ana("why?"),
+                text_from(BOT, "tellm", "Option B.\n\n  It is cheaper.  ")
+            ))
+            .as_deref(),
+            Some("Replying to your earlier message:\n> Option B.\n>\n>   It is cheaper.")
+        );
+        assert_eq!(
+            quoted(&replying(ana("and now?"), ana("Shall we go?"))).as_deref(),
+            Some("Replying to my earlier message:\n> Shall we go?")
+        );
+        assert_eq!(
+            quoted(&replying(ana("ok?"), text_from(8, "Ivo", "Shall we go?"))).as_deref(),
+            Some("Replying to Ivo:\n> Shall we go?")
+        );
+        let mut anonymous = text_from(8, "Group", "Rules first.");
+        anonymous.sender_chat = Some(tellm_telegram::Chat {
+            id: -5,
+            title: None,
+        });
+        let mut also_anonymous = ana("which rules?");
+        also_anonymous.sender_chat = anonymous.sender_chat.clone();
+        assert_eq!(
+            quoted(&replying(also_anonymous, anonymous)).as_deref(),
+            Some("Replying to Group:\n> Rules first."),
+            "messages sent on behalf of a chat are never the sender's own"
+        );
+        let mut unsigned = ana("Shall we go?");
+        unsigned.from = None;
+        assert_eq!(
+            quoted(&replying(ana("ok?"), unsigned)).as_deref(),
+            Some("Replying to this message:\n> Shall we go?")
+        );
+        assert_eq!(
+            quote_of(&replying(ana("ok?"), text_from(BOT, "tellm", "Hi.")), None)
+                .map(|quote| quote.text)
+                .as_deref(),
+            Some("Replying to tellm:\n> Hi."),
+            "without getMe the bot's message is anyone's"
+        );
+    }
+
+    #[test]
+    fn a_quote_of_the_bots_reply_leaves_out_its_bill() {
+        let reply =
+            |text: &str| replying(text_from(7, "Ana", "why?"), text_from(BOT, "tellm", text));
+        assert_eq!(
+            quoted(&reply(
+                "Option B.\n\nTokens 154 in · 755 out · no price set · 909 of 150k tokens"
+            ))
+            .as_deref(),
+            Some("Replying to your earlier message:\n> Option B.")
+        );
+        assert_eq!(
+            quoted(&reply("Cost ≈ $0.010 · this chat ≈ $0.020")),
+            None,
+            "a cost line sent on its own, after images"
+        );
+        assert_eq!(
+            quoted(&replying(
+                text_from(7, "Ana", "ok?"),
+                text_from(8, "Ivo", "Paid.\nCost ≈ $0.010 · this chat ≈ $0.020")
+            ))
+            .as_deref(),
+            Some("Replying to Ivo:\n> Paid.\n> Cost ≈ $0.010 · this chat ≈ $0.020"),
+            "only the bot's own messages carry a cost line"
+        );
+    }
+
+    #[test]
+    fn a_reply_to_a_message_with_nothing_to_quote_adds_nothing() {
+        let mut sticker = text_from(8, "Ivo", "  ");
+        sticker.text = None;
+        assert_eq!(quoted(&replying(text_from(7, "Ana", "ha"), sticker)), None);
+        let blank = text_from(8, "Ivo", " \n ");
+        assert_eq!(quoted(&replying(text_from(7, "Ana", "ha"), blank)), None);
+        let photo = sent_by(photo_message("p"), 8, "Ivo");
+        assert_eq!(
+            quoted(&replying(text_from(7, "Ana", "what is it?"), photo)).as_deref(),
+            Some("Replying to Ivo:"),
+            "a photo without a caption is quoted by its heading and the photo"
+        );
+    }
+
+    /// Telegram's answers for downloading each named file, in order.
+    fn downloads(files: &[(&str, &[u8])]) -> Vec<tellm_test_support::MockResponse> {
+        use tellm_test_support::MockResponse;
+        files
+            .iter()
+            .flat_map(|(path, bytes)| {
+                [
+                    MockResponse::json(
+                        200,
+                        serde_json::json!({ "ok": true, "result": { "file_path": path } }),
+                    ),
+                    MockResponse::bytes(200, "image/jpeg", bytes.to_vec()),
+                ]
+            })
+            .collect()
+    }
+
+    /// Each part as `text:…` or `image:<decoded bytes>`.
+    fn shown(parts: &[ContentPart]) -> Vec<String> {
+        parts
+            .iter()
+            .map(|part| match part {
+                ContentPart::Text { text } => format!("text:{text}"),
+                ContentPart::Image { base64, .. } => format!(
+                    "image:{}",
+                    String::from_utf8(BASE64.decode(base64).unwrap()).unwrap()
+                ),
+                other => panic!("unexpected part {other:?}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_reply_carries_the_quoted_photo_between_its_caption_and_the_reply() {
+        use tellm_test_support::MockHttpServer;
+        let server = MockHttpServer::start(downloads(&[("photos/q.jpg", b"quoted")]));
+        let telegram = Telegram::with_base_urls("token", server.base_url(), server.base_url());
+        let mut photo = sent_by(photo_message("q"), 7, "Ana");
+        photo.caption = Some("Anything about mobile internet speed here?".to_string());
+        let reply = replying(text_from(7, "Ana", "Check please"), photo);
+
+        let parts = content_parts_from_message(&telegram, &reply, Some(BOT))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            shown(&parts),
+            [
+                "text:Replying to my earlier message:\n> Anything about mobile internet speed here?",
+                "image:quoted",
+                "text:Check please",
+            ]
+        );
+        assert_eq!(
+            server.requests()[0].json_body(),
+            serde_json::json!({ "file_id": "q" })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_photo_reply_without_text_marks_where_its_own_begins() {
+        use tellm_test_support::MockHttpServer;
+        let server = MockHttpServer::start(downloads(&[
+            ("photos/q.jpg", b"quoted"),
+            ("photos/o.jpg", b"own"),
+            ("photos/o.jpg", b"own"),
+        ]));
+        let telegram = Telegram::with_base_urls("token", server.base_url(), server.base_url());
+        let own_photo = || sent_by(photo_message("o"), 7, "Ana");
+
+        let to_photo = replying(own_photo(), sent_by(photo_message("q"), 8, "Ivo"));
+        let parts = content_parts_from_message(&telegram, &to_photo, Some(BOT))
+            .await
+            .unwrap();
+        assert_eq!(
+            shown(&parts),
+            [
+                "text:Replying to Ivo:",
+                "image:quoted",
+                "text:My reply:",
+                "image:own"
+            ]
+        );
+
+        let to_text = replying(own_photo(), text_from(8, "Ivo", "Send me yours."));
+        let parts = content_parts_from_message(&telegram, &to_text, Some(BOT))
+            .await
+            .unwrap();
+        assert_eq!(
+            shown(&parts),
+            [
+                "text:Replying to Ivo:\n> Send me yours.\n\nMy reply:",
+                "image:own"
+            ],
+            "the photo is the reply's, not the quoted message's"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_text_quote_and_its_reply_are_one_text() {
+        // No download: a request would find no server.
+        let telegram =
+            Telegram::with_base_urls("token", "http://127.0.0.1:9", "http://127.0.0.1:9");
+        let reply = replying(
+            text_from(7, "Ana", "why?"),
+            text_from(BOT, "tellm", "Option B."),
+        );
+        let parts = content_parts_from_message(&telegram, &reply, Some(BOT))
+            .await
+            .unwrap();
+        assert_eq!(
+            shown(&parts),
+            ["text:Replying to your earlier message:\n> Option B.\n\nwhy?"]
+        );
+
+        // A shared group's "@tellm_bot" reply, once its mention is removed.
+        let mut mention_only = replying(
+            text_from(7, "Ana", "@tellm_bot"),
+            text_from(8, "Ivo", "Look:"),
+        );
+        mention_only.text = None;
+        let parts = content_parts_from_message(&telegram, &mention_only, Some(BOT))
+            .await
+            .unwrap();
+        assert_eq!(
+            shown(&parts),
+            ["text:Replying to Ivo:\n> Look:"],
+            "a reply left with no text of its own sends the quote alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_quoted_file_is_refused_as_quoted() {
+        let telegram =
+            Telegram::with_base_urls("token", "http://127.0.0.1:9", "http://127.0.0.1:9");
+        let mut photo = sent_by(photo_message("big"), 8, "Ivo");
+        photo.photo.as_mut().unwrap()[0].file_size = Some(25 * 1024 * 1024);
+        let error = content_parts_from_message(
+            &telegram,
+            &replying(text_from(7, "Ana", "what is it?"), photo),
+            Some(BOT),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.starts_with("quoted photo is too large (25.0 MiB)"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
