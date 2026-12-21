@@ -446,7 +446,7 @@ fn quote_of(message: &IncomingMessage, bot_user_id: Option<i64>) -> Option<Quote
     let replied = message.reply_to_message.as_deref()?;
     let from_bot =
         bot_user_id.is_some() && replied.from.as_ref().map(|author| author.id) == bot_user_id;
-    let quoted = message_text(replied)
+    let quoted = quotable_text(replied)
         .map(|text| {
             if from_bot {
                 cost::without_cost_line(text)
@@ -632,6 +632,12 @@ pub(crate) fn with_cost_line(text: &str, line: &str) -> String {
 
 pub(crate) fn message_text(message: &IncomingMessage) -> Option<&str> {
     message.text.as_deref().or(message.caption.as_deref())
+}
+
+/// The text a reply quotes of a message: its text or caption, or the text
+/// of a rich message, which is how the bot's replies arrive.
+pub(crate) fn quotable_text(message: &IncomingMessage) -> Option<&str> {
+    message_text(message).or(message.rich_message.as_ref().map(|rich| rich.text.as_str()))
 }
 
 /// Whether a message carries anything of its own for the model. A reply
@@ -1037,6 +1043,7 @@ mod tests {
             date: 1000,
             text: Some(" \n ".to_string()),
             caption: None,
+            rich_message: None,
             photo: None,
             document: None,
             media_group_id: None,
@@ -1470,6 +1477,7 @@ mod tests {
             date: 1000,
             text: None,
             caption: None,
+            rich_message: None,
             photo: Some(vec![PhotoSize {
                 file_id: file_id.to_string(),
                 width: 1,
@@ -1634,6 +1642,51 @@ mod tests {
             .as_deref(),
             Some("Replying to Ivo:\n> Paid.\n> Cost ≈ $0.010 · this chat ≈ $0.020"),
             "only the bot's own messages carry a cost line"
+        );
+    }
+
+    /// One of the bot's replies as Telegram sends it back: `sendRichMessage`
+    /// content arrives as `rich_message` blocks, never as `text`.
+    fn rich_from_bot(paragraphs: &[&str]) -> IncomingMessage {
+        let mut message = text_from(BOT, "tellm", "");
+        message.text = None;
+        let blocks: Vec<_> = paragraphs
+            .iter()
+            .map(|text| serde_json::json!({ "type": "paragraph", "text": text }))
+            .collect();
+        message.rich_message =
+            Some(serde_json::from_value(serde_json::json!({ "blocks": blocks })).unwrap());
+        message
+    }
+
+    #[test]
+    fn a_reply_to_the_bots_rich_message_quotes_it_without_its_bill() {
+        let reply = |to| replying(text_from(7, "Ana", "why?"), to);
+        assert_eq!(
+            quoted(&reply(rich_from_bot(&[
+                "Option B.",
+                "It is cheaper.",
+                "Cost ≈ $0.010 · this chat ≈ $0.020",
+            ])))
+            .as_deref(),
+            Some("Replying to your earlier message:\n> Option B.\n>\n> It is cheaper.")
+        );
+        assert_eq!(
+            quoted(&reply(rich_from_bot(&[
+                "Option B.",
+                "ChatGPT plan · 1.2k in (no cache reads reported) · 300 out\n\
+                 This chat · 1.2k in · 300 out\n\
+                 API equivalent ≈ $0.022 this reply · ≈ $0.022 this chat",
+            ])))
+            .as_deref(),
+            Some("Replying to your earlier message:\n> Option B.")
+        );
+        assert_eq!(
+            quoted(&reply(rich_from_bot(&[
+                "Cost ≈ $0.010 · this chat ≈ $0.020"
+            ]))),
+            None,
+            "a cost line sent on its own, after images"
         );
     }
 

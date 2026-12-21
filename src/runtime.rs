@@ -1804,6 +1804,7 @@ async fn handle_button_press(
         date: unix_now(),
         text: press.data,
         caption: None,
+        rich_message: None,
         photo: None,
         document: None,
         media_group_id: None,
@@ -4110,10 +4111,10 @@ fn update_log_line(
 
 /// What a message carries, never its content: `text(8)`, `photo+caption(12)`,
 /// `photos(7)` for an album, `text(5100,2 parts)` for a text a Telegram app
-/// split, `document`, or `none`. Text starting with `/` is flagged, so a slash
-/// command tellm doesn't know shows up as `route=model` with `slash`. A reply
-/// adds the shape of what it replies to, as in `text(12)+reply(photo)`, when
-/// that carries anything.
+/// split, `rich(40)` for a rich message, `document`, or `none`. Text starting
+/// with `/` is flagged, so a slash command tellm doesn't know shows up as
+/// `route=model` with `slash`. A reply adds the shape of what it replies to,
+/// as in `text(12)+reply(rich(40))`, when that carries anything.
 fn input_shape(message: &IncomingMessage) -> String {
     let own = own_input_shape(message);
     match message.reply_to_message.as_deref().map(own_input_shape) {
@@ -4143,14 +4144,14 @@ fn own_input_shape(message: &IncomingMessage) -> String {
             count => parts.push(format!("{many}({count})")),
         }
     }
-    if let Some(text) = model_turn::message_text(message)
+    if let Some(text) = model_turn::quotable_text(message)
         .map(str::trim)
         .filter(|text| !text.is_empty())
     {
-        let label = if message.text.is_some() {
-            "text"
-        } else {
-            "caption"
+        let label = match (&message.text, &message.caption) {
+            (Some(_), _) => "text",
+            (None, Some(_)) => "caption",
+            (None, None) => "rich",
         };
         let mut details = vec![text.chars().count().to_string()];
         if message.split_parts > 1 {
@@ -4712,6 +4713,7 @@ mod tests {
             date: 1000,
             text: Some("edited prompt".to_string()),
             caption: None,
+            rich_message: None,
             photo: None,
             document: None,
             media_group_id: None,
@@ -5418,8 +5420,19 @@ mod tests {
         )
         .await
         .unwrap();
+        // The bot's answer as Telegram sends it back: a rich message, with
+        // the cost line an owner may have turned on.
+        let mut answer = group_message(99, "");
+        answer.text = None;
+        answer.rich_message = Some(
+            serde_json::from_value(serde_json::json!({ "blocks": [
+                { "type": "paragraph", "text": "Option B." },
+                { "type": "paragraph", "text": "Cost ≈ $0.010 · this chat ≈ $0.020" }
+            ] }))
+            .unwrap(),
+        );
         let mut follow_up = group_message(8, "why?");
-        follow_up.reply_to_message = Some(Box::new(group_message(99, "Option B.")));
+        follow_up.reply_to_message = Some(Box::new(answer));
         handle_allowed_message(GROUP, follow_up, &handles, &cancelled)
             .await
             .unwrap();
@@ -6515,6 +6528,13 @@ mod tests {
         let mut reply = text_message("Check please");
         reply.reply_to_message = Some(Box::new(photo));
         assert_eq!(input_shape(&reply), "text(12)+reply(photo+caption(12))");
+        let mut rich = text_message("");
+        rich.text = None;
+        rich.rich_message = Some(tellm_telegram::RichMessage {
+            text: "Option B.".to_string(),
+        });
+        reply.reply_to_message = Some(Box::new(rich));
+        assert_eq!(input_shape(&reply), "text(12)+reply(rich(9))");
         reply.reply_to_message = Some(Box::new(text_message(" ")));
         assert_eq!(
             input_shape(&reply),
@@ -7077,6 +7097,7 @@ mod tests {
             date: 1000,
             text: Some(text.to_string()),
             caption: None,
+            rich_message: None,
             photo: None,
             document: None,
             media_group_id: None,

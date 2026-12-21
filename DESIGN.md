@@ -920,26 +920,33 @@ calls a billing API and never fetches prices.
   core content parts. Downloads accept images, PDFs, and text documents up to
   20 MiB. Declared oversize files are rejected before download; unknown-length
   bodies are read incrementally and stopped at the same limit.
-- A reply carries the message it replies to, in every kind of chat and
-  mode: that message's text or caption, each line after `> `, under a
-  heading that says whose it is ("Replying to your earlier message:" for
-  the bot's, "Replying to my earlier message:" for the sender's own,
-  otherwise "Replying to NAME:"), then its photo or file, downloaded again
-  under the same limits, then the reply. A quoted message of the bot's
-  loses its cost line or ChatGPT plan footer, so the model never sees its
-  own bill. With no photo or file between them, quote and reply are one
-  text. A reply with no text of its own but a photo or file puts "My
-  reply:" before its own, so the two don't run together. The quote is part of the turn: chat mode keeps it
-  in the history like the rest of the message, and a quoted photo costs its
-  image tokens again. A quoted file that is too large fails the turn
-  ("quoted photo is too large …"). Telegram sends only the one replied-to
-  message (checked 2026-12-21 against core.telegram.org/bots/api#message),
-  so a reply to one item of an album carries that item alone. A replied-to
-  message with neither text nor a photo or file, such as a sticker or a
-  service message, adds nothing; a reply with nothing of its own, such as a
-  sticker, is ignored. A reply to a message in another chat
-  (`external_reply`) carries nothing of it. The update log shows the quote's
-  shape, as in `input=text(12)+reply(photo+caption(42))`.
+- A reply carries the message it replies to, in every kind of chat and mode:
+  that message's text or caption, each line after `> `, under a heading that
+  says whose it is ("Replying to your earlier message:" for the bot's,
+  "Replying to my earlier message:" for the sender's own, otherwise
+  "Replying to NAME:"), then its photo or file, downloaded again under the
+  same limits, then the reply. A rich message, as the bot's replies are, has
+  no text: Telegram returns its content only as `rich_message` blocks
+  (checked 2026-12-21 against core.telegram.org/bots/api#richmessage and the
+  Bot API server's Client.cpp). The quote shows their plain text, a blank
+  line between blocks: list items after their labels, table cells with ` | `
+  between them, a media block by its caption, and no buttons. A quoted
+  message of the bot's loses its cost line or ChatGPT plan footer, so the
+  model never sees its own bill. With no photo or file between them, quote
+  and reply are one text. A reply with no text of its own but a photo or
+  file puts "My reply:" before its own, so the two don't run together. The
+  quote is part of the turn: chat mode keeps it in the history like the rest
+  of the message, and a quoted photo costs its image tokens again. A quoted
+  file that is too large fails the turn ("quoted photo is too large …").
+  Telegram sends only the one replied-to message (checked 2026-12-21 against
+  core.telegram.org/bots/api#message), so a reply to one item of an album
+  carries that item alone. A replied-to message with neither text nor a
+  photo or file, such as a sticker or a service message, adds nothing; a
+  reply with nothing of its own, such as a sticker, is ignored. A reply to a
+  message in another chat (`external_reply`) carries nothing of it. The
+  update log shows the quote's shape, as in
+  `input=text(12)+reply(photo+caption(42))` or
+  `input=text(4)+reply(rich(310))`.
 - Albums are one turn. Telegram delivers photos or files sent together as one
   message per item sharing a `media_group_id` (2-10 items, checked 2026-11-27
   against core.telegram.org/bots/api#sendmediagroup). The room's worker

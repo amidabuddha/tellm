@@ -227,6 +227,7 @@ mod tests {
             date: 1000,
             text: Some(text.to_string()),
             caption: None,
+            rich_message: None,
             photo: None,
             document: None,
             media_group_id: None,

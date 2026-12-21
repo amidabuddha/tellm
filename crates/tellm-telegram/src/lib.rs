@@ -173,6 +173,9 @@ pub struct IncomingMessage {
     pub date: i64,
     pub text: Option<String>,
     pub caption: Option<String>,
+    /// A message sent with `sendRichMessage`, as tellm's replies are: its
+    /// content arrives only here, never as `text`.
+    pub rich_message: Option<RichMessage>,
     pub photo: Option<Vec<PhotoSize>>,
     pub document: Option<Document>,
     /// Shared by the items of one album. Telegram delivers an album (2-10
@@ -281,6 +284,147 @@ pub struct Document {
     pub file_name: Option<String>,
     pub mime_type: Option<String>,
     pub file_size: Option<i64>,
+}
+
+/// A received rich message, as plain text. Telegram sends no markdown
+/// source back, only `blocks`: a tree of blocks whose rich texts are a
+/// string, an array of rich texts, or an object with a `type`, which most
+/// kinds wrap around a `text` (checked 2026-12-21 against
+/// core.telegram.org/bots/api#richmessage, #richblock and #richtext; the
+/// Bot API server writes a rich message's content as `rich_message` alone,
+/// without `text`, per JsonMessage::store in
+/// github.com/tdlib/telegram-bot-api Client.cpp).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(from = "RichMessageBlocks")]
+pub struct RichMessage {
+    /// The blocks' text, a blank line between blocks: list items each on a
+    /// line after their label, table rows with ` | ` between visible cells,
+    /// and a photo or file block by its caption alone. Dividers, buttons,
+    /// maps and anchors show nothing.
+    pub text: String,
+}
+
+#[derive(Deserialize)]
+struct RichMessageBlocks {
+    #[serde(default)]
+    blocks: Vec<Value>,
+}
+
+impl From<RichMessageBlocks> for RichMessage {
+    fn from(message: RichMessageBlocks) -> Self {
+        Self {
+            text: rich_blocks_text(&message.blocks, "\n\n"),
+        }
+    }
+}
+
+fn rich_blocks_text(blocks: &[Value], separator: &str) -> String {
+    joined(blocks.iter().map(rich_block_text), separator)
+}
+
+/// One block's text, with the blocks nested in it (quotes, details,
+/// collages, list items).
+fn rich_block_text(block: &Value) -> String {
+    let body = match block.get("type").and_then(Value::as_str) {
+        Some("mathematical_expression") => plain_field(block, "expression"),
+        Some("list") => joined(
+            array_field(block, "items").map(|item| {
+                let mut label = plain_field(item, "label");
+                if item.get("has_checkbox").and_then(Value::as_bool) == Some(true) {
+                    let checked = item.get("is_checked").and_then(Value::as_bool) == Some(true);
+                    label.push_str(if checked { " [x]" } else { " [ ]" });
+                }
+                joined([label, blocks_field(item, "\n")], " ")
+            }),
+            "\n",
+        ),
+        Some("table") => joined(
+            array_field(block, "cells")
+                .filter_map(Value::as_array)
+                .map(|row| {
+                    // A cell without text is covered by another's span.
+                    row.iter()
+                        .filter_map(|cell| cell.get("text").map(rich_text))
+                        .collect::<Vec<_>>()
+                        .join(" | ")
+                }),
+            "\n",
+        ),
+        _ => joined(
+            [
+                rich_field(block, "summary"),
+                rich_field(block, "text"),
+                blocks_field(block, "\n\n"),
+            ],
+            "\n\n",
+        ),
+    };
+    let caption = block.get("caption").map(caption_text).unwrap_or_default();
+    joined([body, caption, rich_field(block, "credit")], "\n")
+}
+
+/// A caption: a rich text, or a media block's object of `text` and
+/// `credit`.
+fn caption_text(caption: &Value) -> String {
+    match caption {
+        Value::Object(fields) if !fields.contains_key("type") => joined(
+            [rich_field(caption, "text"), rich_field(caption, "credit")],
+            "\n",
+        ),
+        caption => rich_text(caption),
+    }
+}
+
+fn rich_text(text: &Value) -> String {
+    match text {
+        Value::String(text) => text.clone(),
+        Value::Array(texts) => texts.iter().map(rich_text).collect(),
+        Value::Object(_) => match text.get("type").and_then(Value::as_str) {
+            Some("custom_emoji") => plain_field(text, "alternative_text"),
+            Some("mathematical_expression") => plain_field(text, "expression"),
+            _ => rich_field(text, "text"),
+        },
+        _ => String::new(),
+    }
+}
+
+fn rich_field(value: &Value, key: &str) -> String {
+    value.get(key).map(rich_text).unwrap_or_default()
+}
+
+fn blocks_field(value: &Value, separator: &str) -> String {
+    value
+        .get("blocks")
+        .and_then(Value::as_array)
+        .map(|blocks| rich_blocks_text(blocks, separator))
+        .unwrap_or_default()
+}
+
+fn plain_field(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn array_field<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+/// The pieces that have any text, `separator` between them. Only blank
+/// lines and trailing spaces are trimmed, so code keeps its indentation.
+fn joined(pieces: impl IntoIterator<Item = String>, separator: &str) -> String {
+    pieces
+        .into_iter()
+        .filter(|piece| !piece.trim().is_empty())
+        .map(|piece| piece.trim_end().trim_start_matches('\n').to_string())
+        .collect::<Vec<_>>()
+        .join(separator)
 }
 
 /// Where a message goes: a chat, and the message in it that this one
@@ -1361,5 +1505,63 @@ mod sender_tests {
             "from": { "id": 8, "is_bot": true, "first_name": "Other bot" },
         }));
         assert_eq!(bot.sender_user_id(), None);
+    }
+}
+
+#[cfg(test)]
+mod rich_message_tests {
+    use super::*;
+
+    #[test]
+    fn a_received_rich_message_reads_as_its_text_block_by_block() {
+        // The shapes of core.telegram.org/bots/api#richblock and #richtext.
+        let message: IncomingMessage = serde_json::from_value(json!({
+            "message_id": 9,
+            "date": 0,
+            "chat": { "id": 42 },
+            "from": { "id": 99, "is_bot": true, "first_name": "tellm" },
+            "rich_message": { "blocks": [
+                { "type": "heading", "size": 2, "text": "Options" },
+                { "type": "paragraph", "text": [
+                    "Pick ",
+                    { "type": "bold", "text": { "type": "italic", "text": "B" } },
+                    ", see ",
+                    { "type": "url", "text": "the docs", "url": "https://example.com" },
+                    " ",
+                    { "type": "custom_emoji", "custom_emoji_id": "1", "alternative_text": "👍" },
+                    "\nSecond line."
+                ] },
+                { "type": "divider" },
+                { "type": "list", "items": [
+                    { "label": "1.", "blocks": [{ "type": "paragraph", "text": "Cheap" }] },
+                    { "label": "•", "has_checkbox": true, "is_checked": true,
+                      "blocks": [{ "type": "paragraph", "text": "Fast" }] }
+                ] },
+                { "type": "pre", "language": "rust", "text": "    let x = 1;\n" },
+                { "type": "blockquote",
+                  "blocks": [{ "type": "paragraph", "text": "Quoted." }],
+                  "credit": "Ana" },
+                { "type": "table", "caption": "Prices", "cells": [
+                    [{ "text": "Plan", "is_header": true, "colspan": 2 }, {}],
+                    [{ "text": "B" }, { "text": { "type": "mathematical_expression", "expression": "x^2" } }]
+                ] },
+                { "type": "photo", "photo": [], "caption": { "text": "A chart", "credit": "Ivo" } },
+                { "type": "buttons", "buttons": [{ "text": "Open" }] },
+                { "type": "paragraph", "text": "Cost ≈ $0.010 · this chat ≈ $0.020" }
+            ] }
+        }))
+        .unwrap();
+
+        assert_eq!(message.text, None);
+        assert_eq!(
+            message.rich_message.unwrap().text,
+            "Options\n\n\
+             Pick B, see the docs 👍\nSecond line.\n\n\
+             1. Cheap\n• [x] Fast\n\n    let x = 1;\n\n\
+             Quoted.\nAna\n\n\
+             Plan\nB | x^2\nPrices\n\n\
+             A chart\nIvo\n\n\
+             Cost ≈ $0.010 · this chat ≈ $0.020"
+        );
     }
 }
