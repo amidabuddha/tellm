@@ -511,10 +511,38 @@ impl RoomState {
         too_large.then_some(index)
     }
 
-    /// Whether a summary can make any room. It can't when the one turn there
-    /// is has no room for notes on it.
+    /// The conversation as the next summary request covers it: from its oldest
+    /// turn on, or without that one if a summary has no room for it, by its
+    /// measured size or because the provider `refused` it alone. `None` if the
+    /// summary can't go on: that turn isn't the `largest` one (see
+    /// [`Self::largest_turn`]) or is all there is, or the next one has no room
+    /// either, as when a local model is loaded with a smaller window than
+    /// before.
+    pub fn rest_to_summarize(
+        &self,
+        window: Option<Window>,
+        refused: bool,
+        largest: Option<usize>,
+    ) -> Option<Self> {
+        let mut rest = self.clone();
+        if !refused && self.oldest_fits(window) {
+            return Some(rest);
+        }
+        let all_there_is = self.turn_count() == 1 && self.summary.is_none();
+        if all_there_is || largest != Some(self.turn_count() - 1) {
+            return None;
+        }
+        rest.leave_out(1);
+        let goes_on = rest.turns_to_summarize() == 0 || rest.oldest_fits(window);
+        goes_on.then_some(rest)
+    }
+
+    /// Whether a summary can make any room.
     pub fn can_be_summarized(&self, window: Option<Window>) -> bool {
-        self.turn_count() > 1 || self.summary.is_some() || self.without_room(window).is_none()
+        let mut planned = self.clone();
+        planned.plan_summary(self.kept_by_summary());
+        let rest = planned.rest_to_summarize(window, false, self.largest_turn());
+        self.turn_count() > 0 && rest.is_some()
     }
 
     /// The message whose turn a summary would leave out.
@@ -1313,7 +1341,15 @@ mod tests {
         let guessed = [Some(400_000), None];
         assert_eq!(left_out(&guessed, window), (None, true));
         assert_eq!(left_out(&[Some(990_000)], window), (Some(1), false));
-        assert_eq!(left_out(&[], window), (None, true));
+        assert_eq!(left_out(&[], window), (None, false));
+        // A local model that was loaded with a smaller window than before.
+        let ollama = Some(Window::cutting(4_096));
+        let both = [Some(8_000), Some(13_500)];
+        assert_eq!(left_out(&both, ollama), (Some(1), false));
+        let one = [Some(8_000), Some(9_500)];
+        assert_eq!(left_out(&one, ollama), (Some(1), true));
+        let after_another = [Some(1_000), Some(9_000), Some(14_500)];
+        assert_eq!(left_out(&after_another, ollama), (Some(2), true));
 
         let mut summarized = room(&[Some(990_000)]);
         summarized.summary = Some("Notes.".to_string());

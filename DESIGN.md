@@ -837,8 +837,9 @@ calls a billing API and never fetches prices.
   to be summarized, so a request that fails loses nothing. tellm says so in a
   reply to the user's message, and a reply to that message sends it to the
   model again. A turn that is all there is stays, and so does everything when
-  another turn has no room, which happens when Ollama loads the model with a
-  smaller window than before. The chat then says why it can't be summarized.
+  another turn has no room either, which happens when Ollama loads the model
+  with a smaller window than before. The chat then says why it can't be
+  summarized.
 - A summary takes at most two requests that the model answers, all told: the
   answer after a refused research call and the rest of a paused reply
   (`pause_turn`) count too. If the provider turns an input down as over the
@@ -986,8 +987,8 @@ since a failed turn is rolled back.
   "Don't send it" runs `/summary later`, which drops it. The question says how
   many exchanges a summary would leave word for word, which one it has no room
   for as far as the measured sizes tell, and whether the model had already
-  worked on the message, such as before a research call. If the only exchange
-  has no room for notes on it, the first choice is left out.
+  worked on the message, such as before a research call. If a summary can't
+  make room (§ Summaries), the first choice is left out.
 - The answer quotes its message. If the provider turns it down again as too
   large, which costs nothing, and the summary has used only one of its two
   requests, the other one covers the exchanges it had kept, and the message

@@ -1853,7 +1853,7 @@ async fn process_message(
             if !paused.is_for_full_chat() {
                 return Some(paused);
             }
-            let can_summarize = match outcome {
+            match outcome {
                 MessageOutcome::Summarized(SummaryEnd::MadeRoom { requests_left }) => {
                     return answer_waiting(
                         chat_id,
@@ -1869,16 +1869,14 @@ async fn process_message(
                     ready.extend(paused.into_messages().1);
                     return None;
                 }
-                MessageOutcome::Summarized(SummaryEnd::NoRoom) => false,
-                _ => true,
-            };
+                _ => {}
+            }
             // The press that took the buttons away settled nothing.
             if could_choose && !has_open_question(chat_id, handles).await {
                 let origin = handles.for_message(&paused.stopped);
                 let question = Question {
                     about: paused.stopped.message_id,
                     waits: Waits::Still,
-                    can_summarize,
                 };
                 ask_about_full_chat(chat_id, question, &origin, cancelled).await;
             }
@@ -1949,7 +1947,6 @@ async fn pause_or_report(
         } else {
             Waits::Refused(&reply)
         },
-        can_summarize: true,
     };
     ask_about_full_chat(chat_id, question, handles, cancelled).await;
     Some(Pause::for_full_chat(message, held, model_key, conversation))
@@ -1960,7 +1957,6 @@ struct Question<'a> {
     /// The message's id.
     about: i64,
     waits: Waits<'a>,
-    can_summarize: bool,
 }
 
 /// Asks what to do about a message that its chat has no room for, in a reply
@@ -1992,7 +1988,7 @@ async fn ask_about_full_chat(
         let room = rooms.get_or_default(chat_id);
         let text = FullChat {
             waits: question.waits,
-            can_summarize: question.can_summarize && room.can_be_summarized(window),
+            can_summarize: room.can_be_summarized(window),
             kept: room.kept_by_summary(),
             files: room.holds_files(),
             leaves_out: room
@@ -2073,7 +2069,6 @@ async fn answer_waiting(
                     let question = Question {
                         about: paused.stopped.message_id,
                         waits: Waits::Still,
-                        can_summarize: true,
                     };
                     ask_about_full_chat(chat_id, question, &origin, cancelled).await;
                     return Some(paused);
@@ -3837,7 +3832,7 @@ async fn summarize_into_new_chat(
     let requests_left = scope.requests.saturating_sub(spent.answered.len());
     let end = match &unfinished {
         Some(Unfinished::Failed(_)) => SummaryEnd::Failed,
-        Some(Unfinished::NoRoom) if stored_parts == 0 => SummaryEnd::NoRoom,
+        Some(Unfinished::NoRoom) if stored_parts == 0 => SummaryEnd::Failed,
         None | Some(Unfinished::NoRoom | Unfinished::OutOfRequests) => {
             SummaryEnd::MadeRoom { requests_left }
         }
@@ -3936,10 +3931,8 @@ enum SummaryEnd {
     /// The chat is smaller now, and nothing failed. The summary could have
     /// made this many more requests.
     MadeRoom { requests_left: usize },
-    /// The chat has no room for a summary and is as it was.
-    NoRoom,
     /// It failed, whether or not it had stored notes on a part by then, or
-    /// there was nothing to do.
+    /// there was nothing it could do.
     Failed,
 }
 
@@ -4058,16 +4051,11 @@ async fn summarize_part(
         let Some(room) = room.filter(|room| room.generation() == generation) else {
             return Ok(SummaryPart::Superseded);
         };
-        let mut rest = room.clone();
-        let mut without = None;
-        if limits.refused_oldest || !room.oldest_fits(window) {
-            let nothing_else = room.turn_count() == 1 && room.summary.is_none();
-            if nothing_else || limits.largest != Some(room.turn_count() - 1) {
-                return Ok(SummaryPart::NoRoom);
-            }
-            without = Some(room.oldest_question());
-            rest.leave_out(1);
-        }
+        let rest = room.rest_to_summarize(window, limits.refused_oldest, limits.largest);
+        let Some(rest) = rest else {
+            return Ok(SummaryPart::NoRoom);
+        };
+        let without = (rest.turn_count() < room.turn_count()).then(|| room.oldest_question());
         if rest.turns_to_summarize() == 0 {
             // Nothing is left to write notes on.
             *room = rest;
@@ -9630,13 +9618,10 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_exchange_a_summary_has_no_room_for_is_left_out() {
-        let sent_and_left = |known: bool, answers, sizes: &'static [u64]| async move {
+        let sent_and_left = |window, answers, sizes: &'static [u64]| async move {
             let telegram = telegram_mock();
             let (mut handles, sent) = scripted_handles(&telegram, answers);
-            if known {
-                handles.window =
-                    Arc::new(|_| Box::pin(async { Ok(Some(Window::shared(1_000_000))) }));
-            }
+            handles.window = Arc::new(move |_| Box::pin(async move { Ok(window) }));
             fill_chat_with_questions(&handles, sizes).await;
             let done = summarize(&handles, &AtomicBool::new(false)).await;
             let sent = sent.lock().unwrap().clone();
@@ -9662,9 +9647,10 @@ mod tests {
         let answer = |text| model_answer(text, 10_000, 100);
 
         // The window is known, so nothing is sent in vain.
+        let known = Some(Window::shared(1_000_000));
         let answers = vec![answer("- First.")];
         assert_eq!(
-            sent_and_left(true, answers, &[5_000, 990_000, 994_000, 996_000]).await,
+            sent_and_left(known, answers, &[5_000, 990_000, 994_000, 996_000]).await,
             (
                 vec!["q1".to_string()],
                 notes("- First."),
@@ -9675,7 +9661,7 @@ mod tests {
         );
         let answers = vec![answer("- Notes.")];
         assert_eq!(
-            sent_and_left(true, answers, &[985_000, 990_000, 993_000, 999_000]).await,
+            sent_and_left(known, answers, &[985_000, 990_000, 993_000, 999_000]).await,
             (Vec::new(), None, "q2 q3 q4".to_string(), left_out(1), 1),
             "nothing else was to be summarized, so no request was needed"
         );
@@ -9684,7 +9670,7 @@ mod tests {
         let too_long = || Err(too_long());
         let answers = vec![too_long(), too_long(), too_long(), answer("- Notes.")];
         assert_eq!(
-            sent_and_left(false, answers, &[700_000, 720_000, 740_000, 990_000]).await,
+            sent_and_left(None, answers, &[700_000, 720_000, 740_000, 990_000]).await,
             (
                 ["q1 q2 q3 q4", "q1 q2", "q1", "q2 q3 q4"]
                     .map(str::to_string)
@@ -9693,6 +9679,25 @@ mod tests {
                 String::new(),
                 left_out(1),
                 2
+            )
+        );
+
+        // Two have no room in the window that Ollama loaded the model with, so
+        // the summary ends before them and leaves neither out.
+        let answers = vec![answer("- First.")];
+        assert_eq!(
+            sent_and_left(
+                Some(Window::cutting(4_096)),
+                answers,
+                &[1_000, 9_000, 14_500]
+            )
+            .await,
+            (
+                vec!["q1".to_string()],
+                notes("- First."),
+                "q2 q3".to_string(),
+                Vec::new(),
+                1
             )
         );
     }
@@ -9721,34 +9726,39 @@ mod tests {
     #[tokio::test]
     async fn an_exchange_without_room_stays_unless_the_rest_is_summarized() {
         let boom = || Err(model_turn::TurnError::from("boom".to_string()));
-        for (sizes, answers, end, expected) in [
+        for (window, sizes, answers, expected) in [
             // The notes on what comes after it failed.
             (
+                None,
                 &[700_000, 720_000, 740_000, 990_000][..],
                 vec![Err(too_long()), Err(too_long()), Err(too_long()), boom()],
-                SummaryEnd::Failed,
                 summary::failed_reply("boom"),
             ),
             // Without it nothing would be left of the chat.
             (
+                Some(Window::shared(1_000_000)),
                 &[990_000][..],
                 Vec::new(),
-                SummaryEnd::NoRoom,
+                summary::no_room_reply(),
+            ),
+            // The next one has no room either, since Ollama loaded the model
+            // with a smaller window than before.
+            (
+                Some(Window::cutting(4_096)),
+                &[8_000, 13_500][..],
+                Vec::new(),
                 summary::no_room_reply(),
             ),
         ] {
             let telegram = telegram_mock();
             let (mut handles, _) = scripted_handles(&telegram, answers);
-            if sizes.len() == 1 {
-                handles.window =
-                    Arc::new(|_| Box::pin(async { Ok(Some(Window::shared(1_000_000))) }));
-            }
+            handles.window = Arc::new(move |_| Box::pin(async move { Ok(window) }));
             fill_chat_with_questions(&handles, sizes).await;
             let before = handles.rooms.lock().await.get(42).unwrap().history.clone();
 
             let done = summarize(&handles, &AtomicBool::new(false)).await;
 
-            assert_eq!(done, end);
+            assert_eq!(done, SummaryEnd::Failed);
             assert_eq!(sent_texts(&telegram), [expected]);
             let rooms = handles.rooms.lock().await;
             let room = rooms.get(42).unwrap();
@@ -11374,18 +11384,23 @@ mod tests {
 
     #[tokio::test]
     async fn a_chat_that_no_summary_can_shrink_offers_only_the_other_choices() {
-        let telegram = telegram_mock_with_offer_ids(30);
-        let (mut handles, _) = scripted_handles(&telegram, vec![Err(too_long())]);
-        handles.window = Arc::new(|_| Box::pin(async { Ok(Some(Window::shared(1_000_000))) }));
-        fill_chat_with_questions(&handles, &[995_000]).await;
+        for (window, sizes) in [
+            (Window::shared(1_000_000), &[995_000][..]),
+            (Window::cutting(4_096), &[8_000, 13_500]),
+        ] {
+            let telegram = telegram_mock_with_offer_ids(30);
+            let (mut handles, _) = scripted_handles(&telegram, vec![Err(too_long())]);
+            handles.window = Arc::new(move |_| Box::pin(async move { Ok(Some(window)) }));
+            fill_chat_with_questions(&handles, sizes).await;
 
-        let message = new_message(7, "Will it fit?");
-        let pause = process(&handles, message, None, &mut VecDeque::new()).await;
+            let message = new_message(7, "Will it fit?");
+            let pause = process(&handles, message, None, &mut VecDeque::new()).await;
 
-        assert!(pause.is_some());
-        let (_, question, buttons) = &asked_with_buttons(&telegram)[0];
-        assert!(question.contains("A summary can't make room"), "{question}");
-        assert_eq!(buttons, &["/new answer", "/summary later"]);
+            assert!(pause.is_some());
+            let (_, question, buttons) = &asked_with_buttons(&telegram)[0];
+            assert!(question.contains("A summary can't make room"), "{question}");
+            assert_eq!(buttons, &["/new answer", "/summary later"]);
+        }
     }
 
     #[tokio::test]
