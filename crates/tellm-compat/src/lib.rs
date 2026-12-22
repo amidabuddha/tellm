@@ -358,12 +358,11 @@ fn content_parts_to_chat(parts: &[ContentPart]) -> Value {
                     "type": "text",
                     "text": text,
                 })),
-                ContentPart::Image { media_type, base64 } => Some(json!({
-                    "type": "image_url",
-                    "image_url": {
-                        "url": data_url(media_type, base64),
-                    },
-                })),
+                ContentPart::Image { media_type, base64 } => Some(with_field(
+                    json!({ "type": "image_url" }),
+                    "image_url",
+                    with_field(json!({}), "url", data_url(media_type, base64)),
+                )),
                 ContentPart::Document { .. } => None,
             })
             .collect(),
