@@ -114,11 +114,11 @@ pub struct RoomState {
     /// Whether tellm has offered to summarize the current conversation,
     /// which it does once, when the conversation reaches its budget.
     pub summary_offer: SummaryOffer,
-    /// The menus sent since the conversation last changed, by message id.
-    /// Their buttons were pressed for the conversation as it still is; an
-    /// older menu stays in the chat, where a button that clears the
+    /// The first menu sent since the conversation last changed, by message
+    /// id. The buttons from there on stand for the conversation as it still
+    /// is; an older menu stays in the chat, where a button that clears the
     /// conversation is easily pressed by mistake.
-    current_menus: Vec<i64>,
+    first_current_menu: Option<i64>,
     history_turns: VecDeque<HistoryTurn>,
     generation: u64,
 }
@@ -195,7 +195,7 @@ impl RoomState {
             context_tokens: None,
             context_at_least: false,
             summary_offer: SummaryOffer::NotMade,
-            current_menus: Vec::new(),
+            first_current_menu: None,
             history_turns: VecDeque::new(),
             generation: 0,
         }
@@ -207,14 +207,22 @@ impl RoomState {
     }
 
     /// Remembers that `message_id` is a menu for the conversation as it is.
+    /// The first one stands for all after it, since later messages of a chat
+    /// have higher ids (checked 2026-12-22 against core.telegram.org/tdlib,
+    /// getChatHistory). An id of 0 says that Telegram has yet to send the
+    /// message (core.telegram.org/bots/api#message, checked the same day).
     pub fn menu_sent(&mut self, message_id: i64) {
-        self.current_menus.push(message_id);
+        if message_id > 0 {
+            let first = self.first_current_menu.unwrap_or(message_id);
+            self.first_current_menu = Some(first.min(message_id));
+        }
     }
 
     /// Whether the conversation is still what it was when the menu was sent.
     /// Menus from before a restart are not known.
     pub fn is_current_menu(&self, message_id: i64) -> bool {
-        self.current_menus.contains(&message_id)
+        self.first_current_menu
+            .is_some_and(|first| message_id >= first)
     }
 
     /// Changes whenever pending provider work must no longer affect this room.
@@ -248,7 +256,7 @@ impl RoomState {
     }
 
     pub fn append_turn(&mut self, wire_format: WireFormat, turn_items: Vec<Value>) {
-        self.current_menus.clear();
+        self.first_current_menu = None;
         self.awaits_first_turn = false;
         for turn in &mut self.history_turns {
             turn.to_summarize = false;
@@ -282,7 +290,7 @@ impl RoomState {
         self.context_tokens = None;
         self.context_at_least = false;
         self.summary_offer = SummaryOffer::NotMade;
-        self.current_menus.clear();
+        self.first_current_menu = None;
     }
 
     /// Records the conversation's size after a committed reply, from the
@@ -443,7 +451,7 @@ impl RoomState {
         self.at_limit = false;
         self.context_tokens = None;
         self.context_at_least = false;
-        self.current_menus.clear();
+        self.first_current_menu = None;
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -1724,10 +1732,15 @@ mod tests {
         );
         assert!(room.has_conversation());
 
+        room.menu_sent(0);
+        assert!(!room.is_current_menu(29), "no menu is known by its id yet");
         room.menu_sent(30);
         room.menu_sent(31);
         assert!(room.is_current_menu(30) && room.is_current_menu(31));
         assert!(!room.is_current_menu(29), "from before a restart");
+        // A group that became a supergroup counts its messages from the start.
+        room.menu_sent(5);
+        assert!(room.is_current_menu(5) && !room.is_current_menu(4));
 
         room.append_turn(
             WireFormat::Compat,

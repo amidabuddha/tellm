@@ -1220,11 +1220,12 @@ calls a billing API and never fetches prices.
   only the presser sees a brief "Keeping …". A menu stays in the chat, so a
   button that would clear the conversation (another model, message mode,
   "Clear role") works only on a menu sent since the conversation last changed;
-  the room keeps the ids of those menus in memory. On an older menu, or one
-  from before a restart, it is refused with the command that brings a new one,
-  and the old buttons go away. With no conversation and no carried summary
-  there is nothing to lose, so the model and mode buttons still work; "Clear
-  role" doesn't, since another role may be set by then. A press in a chat that
+  the room keeps the id of the first such menu in memory, and later ones have
+  higher ids. On an older menu, or one from before a restart, it is refused
+  with the command that brings a new one, and the old buttons go away. With no
+  conversation and no carried summary, as always in a shared group, there is
+  nothing to lose, so the model and mode buttons still work; "Clear role"
+  doesn't, since another role may be set by then. A press in a chat that
   isn't approved, or of a button the message doesn't show (any more), gets
   "This button no longer works." The model picker has a button per model, two
   to a row, the current model checked; a key too long for the callback data is
