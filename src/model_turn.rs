@@ -9,9 +9,10 @@ use tellm_core::{ChatRequest, ChatResponse, ContentPart, GeneratedImage, Provide
 use tellm_gemini::Gemini;
 use tellm_openai::Responses;
 use tellm_openai::chatgpt::USAGE_SETTINGS_URL;
-use tellm_telegram::{Document, IncomingMessage, PhotoSize, Target, Telegram, TelegramError};
+use tellm_telegram::{IncomingMessage, PhotoSize, Target, Telegram, TelegramError};
 use tokio::task::spawn_blocking;
 
+use crate::attachments;
 use crate::cost;
 use crate::memory::ConversationMemory;
 use crate::ollama;
@@ -519,26 +520,7 @@ async fn push_attachment_parts(
         let kind = whose.kind("document");
         let bytes =
             download_attachment(telegram, &document.file_id, document.file_size, &kind).await?;
-        let media_type = document
-            .mime_type
-            .clone()
-            .unwrap_or_else(|| "application/octet-stream".to_string());
-        if is_text_document(document, &media_type) {
-            let text = String::from_utf8(bytes)
-                .map_err(|_| "text document was not valid UTF-8".to_string())?;
-            parts.push(ContentPart::Text { text });
-        } else if media_type.starts_with("image/") {
-            parts.push(ContentPart::Image {
-                media_type,
-                base64: BASE64.encode(bytes),
-            });
-        } else {
-            parts.push(ContentPart::Document {
-                media_type,
-                base64: BASE64.encode(bytes),
-                name: document.file_name.clone(),
-            });
-        }
+        parts.push(attachments::content_part(document, bytes)?);
     }
 
     Ok(())
@@ -745,14 +727,6 @@ fn largest_photo(photos: Option<&[PhotoSize]>) -> Option<&PhotoSize> {
     photos?
         .iter()
         .max_by_key(|photo| photo.width as i128 * photo.height as i128)
-}
-
-fn is_text_document(document: &Document, media_type: &str) -> bool {
-    media_type == "text/plain"
-        || document
-            .file_name
-            .as_deref()
-            .is_some_and(|name| name.to_ascii_lowercase().ends_with(".txt"))
 }
 
 fn decode_image(image: GeneratedImage) -> Result<(String, Vec<u8>), String> {
@@ -1078,21 +1052,6 @@ mod tests {
         let error = validate_attachment_size("document", MAX_ATTACHMENT_BYTES + 1).unwrap_err();
         assert!(error.contains("document is too large"), "{error}");
         assert!(error.contains("20 MiB"), "{error}");
-    }
-
-    #[test]
-    fn text_document_detection_accepts_mime_or_extension() {
-        let mut document = Document {
-            file_id: "f".to_string(),
-            file_name: Some("notes.TXT".to_string()),
-            mime_type: None,
-            file_size: None,
-        };
-
-        assert!(is_text_document(&document, "application/octet-stream"));
-        document.file_name = Some("notes.pdf".to_string());
-        assert!(is_text_document(&document, "text/plain"));
-        assert!(!is_text_document(&document, "application/pdf"));
     }
 
     #[test]

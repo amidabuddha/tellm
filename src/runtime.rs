@@ -6264,22 +6264,114 @@ mod tests {
         assert_eq!(room.context_tokens, None);
     }
 
-    /// Telegram's answers to downloading one photo with these bytes, then
+    /// Telegram's answers to downloading these files one after another, then
     /// to everything else.
-    fn telegram_serving_photo(bytes: &[u8]) -> MockHttpServer {
-        let mut responses = vec![
-            MockResponse::json(
+    fn telegram_serving(files: &[&[u8]]) -> MockHttpServer {
+        let mut responses = Vec::new();
+        for bytes in files {
+            responses.push(MockResponse::json(
                 200,
-                serde_json::json!({ "ok": true, "result": { "file_path": "photos/q.jpg" } }),
-            ),
-            MockResponse::bytes(200, "image/jpeg", bytes.to_vec()),
-        ];
+                serde_json::json!({ "ok": true, "result": { "file_path": "files/q" } }),
+            ));
+            responses.push(MockResponse::bytes(
+                200,
+                "application/octet-stream",
+                bytes.to_vec(),
+            ));
+        }
         responses.extend(
             (0..12).map(|_| {
                 MockResponse::json(200, serde_json::json!({ "ok": true, "result": true }))
             }),
         );
         MockHttpServer::start(responses)
+    }
+
+    /// A message that carries one file, with a caption.
+    fn file_message(name: &str, mime_type: Option<&str>, caption: &str) -> IncomingMessage {
+        let mut message = text_message("");
+        message.text = None;
+        message.caption = Some(caption.to_string());
+        message.document = Some(tellm_telegram::Document {
+            file_id: "f".to_string(),
+            file_name: Some(name.to_string()),
+            mime_type: mime_type.map(str::to_string),
+            file_size: None,
+        });
+        message
+    }
+
+    #[tokio::test]
+    async fn text_files_of_any_kind_and_encoding_reach_the_model_as_text() {
+        let cases: [(&str, Option<&str>, &[u8], &str); 5] = [
+            (
+                "list.txt",
+                Some("text/plain"),
+                // "мляко, хляб, сирене" in Windows-1251.
+                b"\xec\xeb\xff\xea\xee, \xf5\xeb\xff\xe1, \xf1\xe8\xf0\xe5\xed\xe5",
+                "File list.txt, read as windows-1251:\n\nмляко, хляб, сирене",
+            ),
+            (
+                "plan.md",
+                Some("text/markdown"),
+                b"# Plan\n- one",
+                "File plan.md:\n\n# Plan\n- one",
+            ),
+            (
+                "sums.csv",
+                Some("text/csv"),
+                b"a;b\n1;2",
+                "File sums.csv:\n\na;b\n1;2",
+            ),
+            (
+                "Makefile",
+                Some("application/octet-stream"),
+                b"all:\n\ttrue",
+                "File Makefile:\n\nall:\n\ttrue",
+            ),
+            (
+                "logo.svg",
+                Some("image/svg+xml"),
+                b"<svg/>",
+                "File logo.svg:\n\n<svg/>",
+            ),
+        ];
+        for (name, mime_type, bytes, expected) in cases {
+            let telegram = telegram_serving(&[bytes]);
+            let provider = MockHttpServer::start(vec![completion("Read.", 10, 5)]);
+            let handles = mock_handles(&telegram, &provider);
+
+            let message = file_message(name, mime_type, "What is this?");
+            handle_allowed_message(42, message, &handles, &AtomicBool::new(false))
+                .await
+                .unwrap();
+
+            let requests = provider.requests();
+            assert_eq!(requests.len(), 1, "{name}");
+            assert_eq!(
+                requests[0].json_body()["messages"],
+                serde_json::json!([
+                    { "role": "user", "content": format!("What is this?\n\n{expected}") }
+                ]),
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_text_file_that_cannot_be_read_never_sends_its_caption_alone() {
+        let telegram = telegram_serving(&[b"\xec\xeb\x00\x01\xff"]);
+        let provider = MockHttpServer::start(vec![completion("Billed.", 10, 5)]);
+        let handles = mock_handles(&telegram, &provider);
+
+        let message = file_message("dump.txt", Some("text/plain"), "What is this?");
+        let outcome = handle_worker_message(42, message, &handles, &AtomicBool::new(false)).await;
+
+        assert!(matches!(outcome, MessageOutcome::Handled));
+        assert!(provider.requests().is_empty(), "nothing is billed");
+        let said = sent_texts(&telegram).join("\n");
+        assert!(said.contains("dump.txt"), "{said}");
+        assert!(said.contains("nothing was sent to the model"), "{said}");
     }
 
     #[tokio::test]
@@ -6292,7 +6384,7 @@ mod tests {
             (ChatKind::SharedGroup, ChatMode::Message),
         ] {
             let case = format!("{kind:?} in {mode:?} mode");
-            let telegram = telegram_serving_photo(b"quoted");
+            let telegram = telegram_serving(&[b"quoted"]);
             let provider = MockHttpServer::start(vec![completion("It shows 5G.", 10, 5)]);
             let (handles, chat_id, text) = match kind {
                 ChatKind::Direct => {

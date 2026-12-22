@@ -526,7 +526,10 @@ final word.
   since a summary is one more request over the whole chat. Keeping going
   past 4 MiB drops the oldest turns before your next message. `/summary`
   summarizes at any time.
-- **Attachments:** up to 20 MiB.
+- **Attachments:** up to 20 MiB each.
+  - Text files of any kind (notes, Markdown, CSV, code, subtitles) work with
+    every model. They can be in an older encoding such as Windows-1251; if a
+    very short one comes out garbled, save it as UTF-8.
 - **Replies:** replying to a message sends that message along, with its
   photo or file, so you can ask about something earlier. A quoted photo
   costs its image tokens again.

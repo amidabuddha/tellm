@@ -53,11 +53,13 @@ equivalent, no router layer. Dispatch is a plain enum match in the binary.
 | root binary | Runtime loop, command router, sessions, pairing, wizard, local Ollama lifecycle |
 
 Inside the root binary, runtime-owned concerns are split into
-`src/{runtime,model_turn,persistence,wizard,rooms,access,commands,ollama,cost,memory,summary,research,chatgpt,usage_pause}.rs`.
+`src/{runtime,model_turn,attachments,persistence,wizard,rooms,access,commands,ollama,cost,memory,summary,research,chatgpt,usage_pause}.rs`.
 The private `model_turn` module owns Telegram input/attachment normalization
 (what a reply quotes included),
 provider-neutral request construction, provider dispatch and secret lookup,
-and model-response delivery. `runtime` retains access checks, cancellation,
+and model-response delivery. The private `attachments` module decides what a
+file holds: text, read in the encoding it has, or a file passed on as it is.
+`runtime` retains access checks, cancellation,
 and generation-guarded commit/rollback orchestration. The private `persistence`
 module owns the ordered blocking writer plus serialized room setting snapshots
 and their rollback semantics. The private `ollama` module owns recognition and
@@ -505,18 +507,37 @@ Notes:
   again.
 - **File upload requires no extraction.** PDFs/images pass through natively:
   Anthropic `document`/`image` blocks, OpenAI `input_file`/`input_image`,
-  Gemini `document`/`image` content blocks.
-  `.txt` is read as text. Providers that can't take a part get a clear
-  "unsupported" message, not silent degradation; for a PDF on a
+  Gemini `document`/`image` content blocks. Providers that can't take a part
+  get a clear "unsupported" message, not silent degradation; for a PDF on a
   chat-completions model, the reply suggests sending a screenshot as a photo
   or switching to a model that reads PDFs.
-  Telegram photos always arrive as JPEG, but an image sent as a file keeps
-  whatever type the sender's client gave it. Anthropic and OpenAI take JPEG,
-  PNG, GIF and WebP (checked 2026-11-27, platform.claude.com vision and
-  developers.openai.com images and vision); Gemini also takes HEIC, HEIF,
+- **A text file goes to every model as text**, under a heading with its name
+  (`File notes.md:`): plain text, Markdown, CSV, code, subtitles, SVG and any
+  other file that holds valid UTF-8, or UTF-16 with a byte order mark, and no
+  control character that text never has. CSV goes as text too, not as a
+  native file: OpenAI reads only the first 1,000 rows of a native one (checked
+  2026-12-22, developers.openai.com file inputs). A file's extension counts
+  before the type the sender's app declared.
+  - An older encoding is a guess, so tellm makes it only for a file whose name
+    or type says it is text and that holds no such control character; any
+    other file is never read that way. `chardetng`, the detector Firefox uses,
+    names the encoding (Windows-1251 and the other web encodings) and
+    `encoding_rs` decodes it. The heading then tells the model
+    (`File list.txt, read as windows-1251:`), since a file of a word or two
+    can be misread.
+  - A UTF-8 file with a few damaged bytes, such as a cut-off log, stays UTF-8
+    and shows them as `�`, which the heading says too.
+  - A file that says it is text but can't be read fails the turn before any
+    request, naming the file.
+  - RTF stays a file: as text it would bill its markup and its pictures,
+    which it writes out as digits.
+- **Images.** Telegram photos always arrive as JPEG, but an image sent as a
+  file keeps whatever type the sender's client gave it. Anthropic and OpenAI
+  take JPEG, PNG, GIF and WebP (checked 2026-11-27, platform.claude.com vision
+  and developers.openai.com images and vision); Gemini also takes HEIC, HEIF,
   BMP and TIFF; xAI and Meta check their own. An image of another type is
-  refused before the request is sent, and the reply suggests sending it as
-  a photo.
+  refused before the request is sent, and the reply suggests sending it as a
+  photo.
 - **No streaming, with one exception.** Telegram delivers complete
   messages; providers are called non-streaming. This deletes the largest
   complexity class of the parent app. The exception is a model on a ChatGPT
@@ -1043,9 +1064,9 @@ calls a billing API and never fetches prices.
   histories while keeping room settings. Monotonic room generations prevent an
   older in-flight result or rollback from repopulating reset or revoked state.
 - The `model_turn` boundary converts Telegram text, photos, and documents into
-  core content parts. Downloads accept images, PDFs, and text documents up to
-  20 MiB. Declared oversize files are rejected before download; unknown-length
-  bodies are read incrementally and stopped at the same limit.
+  core content parts. Downloads accept files up to 20 MiB. Declared oversize
+  files are rejected before download; unknown-length bodies are read
+  incrementally and stopped at the same limit.
 - A reply carries the message it replies to, in every kind of chat and mode:
   that message's text or caption, each line after `> `, under a heading that
   says whose it is ("Replying to your earlier message:" for the bot's,

@@ -1,6 +1,7 @@
 use std::process::ExitCode;
 
 mod access;
+mod attachments;
 mod buttons;
 mod chatgpt;
 mod commands;

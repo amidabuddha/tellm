@@ -94,7 +94,7 @@ pub fn trim_trailing_slash(mut value: String) -> String {
 /// One piece of new user input. Documents and images are passed through
 /// natively to providers that accept them (Anthropic `document`/`image`
 /// blocks, OpenAI `input_file`/`input_image`) — tellm never extracts or
-/// converts file contents itself.
+/// converts file contents itself. A text file comes as its `Text`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentPart {
