@@ -547,9 +547,14 @@ impl RoomState {
 
     /// The message whose turn a summary would leave out.
     pub fn left_out_by_summary(&self, window: Option<Window>) -> Option<&Asked> {
-        self.history_turns[self.without_room(window)?]
-            .asked
-            .as_ref()
+        let index = self.without_room(window)?;
+        let mut rest = self.clone();
+        rest.plan_summary(self.kept_by_summary());
+        if index > 0 {
+            rest.condense(index, String::new());
+        }
+        rest.rest_to_summarize(window, false, self.largest_turn())?;
+        self.history_turns[index].asked.as_ref()
     }
 
     /// The message that the oldest turn answers.
@@ -1340,16 +1345,16 @@ mod tests {
         assert_eq!(left_out(&smaller, window), (None, true));
         let guessed = [Some(400_000), None];
         assert_eq!(left_out(&guessed, window), (None, true));
-        assert_eq!(left_out(&[Some(990_000)], window), (Some(1), false));
+        assert_eq!(left_out(&[Some(990_000)], window), (None, false));
         assert_eq!(left_out(&[], window), (None, false));
         // A local model that was loaded with a smaller window than before.
         let ollama = Some(Window::cutting(4_096));
         let both = [Some(8_000), Some(13_500)];
-        assert_eq!(left_out(&both, ollama), (Some(1), false));
+        assert_eq!(left_out(&both, ollama), (None, false));
         let one = [Some(8_000), Some(9_500)];
         assert_eq!(left_out(&one, ollama), (Some(1), true));
         let after_another = [Some(1_000), Some(9_000), Some(14_500)];
-        assert_eq!(left_out(&after_another, ollama), (Some(2), true));
+        assert_eq!(left_out(&after_another, ollama), (None, true));
 
         let mut summarized = room(&[Some(990_000)]);
         summarized.summary = Some("Notes.".to_string());
