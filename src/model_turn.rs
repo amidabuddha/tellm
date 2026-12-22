@@ -228,8 +228,8 @@ fn reset_notice(reset: HistoryReset) -> Option<String> {
 }
 
 /// Why a model turn failed. One that was too large for the model is told
-/// apart, so the chat can ask what to do. So is a used-up usage
-/// limit, which no retry fixes until the provider resets it.
+/// apart, so the chat can ask what to do. So is a used-up usage limit, which
+/// no retry fixes until the provider resets it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TurnError {
     pub(crate) message: String,

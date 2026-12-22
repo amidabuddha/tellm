@@ -194,7 +194,7 @@ pub struct ModelPrice {
     /// Provider-native web searches, per 1,000.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_search: Option<f64>,
-    /// Optional whole-reply price adjustments for long input.
+    /// Optional price adjustments for a request with a long input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub long_context: Option<LongContextPrice>,
 }

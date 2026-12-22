@@ -277,8 +277,6 @@ where
     Err(TurnError::from(error).after(answered))
 }
 
-/// Adds one round of calls to the turn's spend. Usage covers the successful
-/// calls only, and is unknown once one of them reported none.
 /// The history a request that doesn't offer the research function sends:
 /// research exchanges become plain text, so their facts stay without calls
 /// to a function the request doesn't declare. That is the case once web
@@ -297,6 +295,8 @@ fn without_research_calls(
     }
 }
 
+/// Adds one round of calls to the turn's spend. Usage covers the successful
+/// calls only, and is unknown once one of them reported none.
 fn add_spend(total: &mut ResearchSpend, round: ResearchSpend) {
     let earlier_success = total.calls > total.failed;
     let round_success = round.calls > round.failed;

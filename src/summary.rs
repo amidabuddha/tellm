@@ -21,9 +21,8 @@ use crate::window::Window;
 /// 2026-12-21):
 /// - Anthropic's server-side compaction starts at 150,000 input tokens by
 ///   default (platform.claude.com, compaction at a token threshold).
-/// - OpenAI's compaction examples use `compact_threshold: 200000` (which
-///   the OpenAI preset writes as `summary_tokens = 200000`, below
-///   GPT-6.3 Astra's 272K long-context pricing step; developers.openai.com,
+/// - OpenAI's compaction examples use `compact_threshold: 200000`, below
+///   GPT-6.3 Astra's 272K long-context pricing step (developers.openai.com,
 ///   compaction and GPT-6.3 Astra). There is no prescribed threshold for
 ///   the ChatGPT plan route, which stays exempt from token offers.
 /// - The lowest long-context price step among the presets is Grok 4.7's:

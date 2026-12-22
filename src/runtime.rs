@@ -253,7 +253,6 @@ fn window_lookup() -> WindowLookup {
     Arc::new(|model| Box::pin(async move { window::of(&model).await }))
 }
 
-/// The dispatcher as the plain function [`research::complete_turn`] takes.
 /// The forum topic a message was sent in. A message in a forum's General
 /// topic, or in a group without topics, has none; a reply's thread id
 /// doesn't count.
@@ -263,6 +262,7 @@ fn forum_topic(message: &IncomingMessage) -> Option<i64> {
         .filter(|_| message.is_topic_message)
 }
 
+/// The dispatcher as the plain function [`research::complete_turn`] takes.
 fn dispatch_fn(
     handles: &RuntimeHandles,
 ) -> impl Fn(ModelConfig, ChatRequest) -> ModelReply + Clone + Send + 'static {

@@ -81,9 +81,8 @@ pub enum ParsedRoute<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandAction {
     ResetHistory,
-    /// `/summary` or `/new summary`: summarize the conversation and carry
-    /// the summary into
-    /// a new one.
+    /// `/summary` or `/new summary`: summarize the conversation and carry the
+    /// summary into a new one.
     SummarizeChat,
     /// `/summary later`, the "Keep going" button under tellm's offer to
     /// summarize: the conversation goes on and the offer isn't made again.

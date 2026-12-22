@@ -16,7 +16,7 @@ which remains the reference implementation and the author's fallback during the 
   The entire capability surface is calls to Telegram and model providers.
   Provider traffic is HTTPS by default; cleartext is limited to keyless compat
   endpoints on loopback or a per-model `allow_insecure_http = true` opt-in.
-  This is deliberate (see "Why not OpenClaw?" in the README).
+  This is deliberate.
 
 ## Architecture
 
@@ -391,13 +391,13 @@ Notes:
   platform.claude.com, preserved thinking / prefix checks). Replaying one
   after any of that changed is a 400 on Claude Fable 5.2 and can be one on the
   other models with preserved thinking. `/role` resets the history, so the
-  edits tellm makes under a kept one are the last-resort pruning, a summary in
-  place of its older turns, and the web-search tool toggle. After any of them, `tellm-anthropic` removes every
-  `thinking` and `redacted_thinking` block from the kept turns — all of them,
-  because a block may not be left out from between two that stay — and the
-  model continues without that earlier reasoning. An assistant message that
-  held only thinking is removed, and a turn left with no assistant message is
-  dropped whole.
+  edits tellm makes under a kept one are a summary in place of its older turns
+  and the web-search tool toggle. After either, `tellm-anthropic` removes
+  every `thinking` and `redacted_thinking` block from the kept turns — all of
+  them, because a block may not be left out from between two that stay — and
+  the model continues without that earlier reasoning. An assistant message
+  that held only thinking is removed, and a turn left with no assistant
+  message is dropped whole.
 - OpenAI/Meta/xAI Responses are used statelessly (`store: false`): prior
   provider-native input/output items are replayed in `input`, and every
   response `output` item is returned in `turn_items` verbatim, so encrypted
@@ -1088,7 +1088,7 @@ since a failed turn is rolled back.
   is stored and sent to the room model's provider on every later request. An error from the room's model fails the turn as usual, and
   nothing of it is stored.
 - One turn: every request of the turn and every answer are stored as one
-  turn of the history, so neither pruning nor a summary splits them. The
+  turn of the history, so a summary never splits them. The
   reply's text is each request's text, joined by a blank line. Before each
   round of research, and again before the room's model gets the findings,
   tellm checks that the chat still wants the turn (no reset, revocation or
@@ -1139,7 +1139,7 @@ since a failed turn is rolled back.
   idle task retires atomically only when its inbox is empty, so a message
   arriving at retirement keeps that single worker owning the chat
   (preserving in-flight work, queued messages, cancellation handles, and
-  any usage-limit pause). Successful enqueues increment the room's
+  any pause). Successful enqueues increment the room's
   waiting count atomically before the worker can consume them, once each
   for fresh, normal, and replacement sends. Worker inbox-close and
   registry-removal guards are constructed before spawning and moved into
@@ -1435,8 +1435,7 @@ works as `/summary`, which carries a summary of this one into it
 "Keep going" button under tellm's offer, keeps the conversation and closes
 the offer; `/new answer`, a button under tellm's question about a full chat,
 starts over with the message that waits (§ Full chats); any other `/new`
-argument is refused,
-so a mistyped `summary` never ends a conversation. `/id`
+argument is refused, so a mistyped `summary` never ends a conversation. `/id`
 replies with the current Telegram chat id,
 `/mode [chat|message]`, `/model [key]` (the model the room already uses
 changes nothing, so the conversation goes on), `/role [text]`
@@ -1892,11 +1891,11 @@ only, so a restart drops a pause and what it held.
   (three bytes to a token, 768 tokens to a picture, which is Ollama's own
   count) leaves less room for the answer than a summary gets for its notes (§
   Summaries), or when the message alone has more words than the window has
-  tokens (§ Full chats). Models that Ollama runs with MLX (`details.format` `safetensors`)
-  are never cut, so they have no window to compare with. Neither have cloud
-  models, known by their tag (`cloud` or `…-cloud`): loading one would be a
-  paid request (all checked 2026-12-22 against docs.ollama.com and the source
-  of Ollama 0.40.25).
+  tokens (§ Full chats). Models that Ollama runs with MLX (`details.format`
+  `safetensors`) are never cut, so they have no window to compare with.
+  Neither have cloud models, known by their tag (`cloud` or `…-cloud`):
+  loading one would be a paid request (all checked 2026-12-22 against
+  docs.ollama.com and the source of Ollama 0.40.25).
   A tellm-started Ollama child is
   stopped during tellm shutdown, including terminal `exit`/`quit`, Telegram
   `/shutdown`, SIGINT, SIGTERM, and ordinary panic unwinds, after tellm asks
@@ -2036,8 +2035,3 @@ are written. Network fallback chains get a small mocked-Telegram harness.
 1. Anthropic web_fetch: include with web search toggle or leave out.
 2. Rich-message availability detection: probe once at startup vs per-send
    fallback (parent does per-send; tellm currently implements per-send).
-
-Resolved: per-chat ordered dispatch = one tokio mpsc task per chat
-(2026-07-04, see § Runtime).
-Resolved: Gemini Interactions API mapping and native client implementation
-(2026-07-04, see § Unified parameter set).
