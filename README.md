@@ -535,6 +535,9 @@ final word.
   - It sends the older part to the model once more, in one request, or in two
     if one isn't enough. When two aren't enough either, tellm says so, and
     another `/summary` goes on from there.
+  - If one exchange is so large that a summary has no room for it, tellm
+    leaves out only that one and says so in a reply to your message. Reply to
+    the same message to bring it back.
   - tellm never summarizes on its own.
 - **Attachments:** up to 20 MB each, the most Telegram lets bots download.
   - Text files of any kind (notes, Markdown, CSV, code, subtitles) work with

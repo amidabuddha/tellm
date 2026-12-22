@@ -773,6 +773,25 @@ pub(crate) fn message_text(message: &IncomingMessage) -> Option<&str> {
     message.text.as_deref().or(message.caption.as_deref())
 }
 
+/// What tellm calls a message when it speaks about it: its file's name, or
+/// how its text begins.
+pub(crate) fn message_name(message: &IncomingMessage) -> String {
+    const LONGEST: usize = 40;
+    let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut files = std::iter::once(message)
+        .chain(&message.album)
+        .flat_map(attachments::files);
+    if let Some(name) = files.find_map(|(_, file)| file.file_name.as_deref()) {
+        return one_line(name);
+    }
+    let text = one_line(message_text(message).unwrap_or_default());
+    match text.char_indices().nth(LONGEST) {
+        _ if text.is_empty() => "without text".to_string(),
+        Some((end, _)) => format!("“{}…”", text[..end].trim_end()),
+        None => format!("“{text}”"),
+    }
+}
+
 /// The text a reply quotes of a message: its text or caption, or the text
 /// of a rich message, which is how the bot's replies arrive.
 pub(crate) fn quotable_text(message: &IncomingMessage) -> Option<&str> {
@@ -929,6 +948,39 @@ mod tests {
 
     use super::*;
     use crate::rooms::RoomSettings;
+
+    #[test]
+    fn a_message_is_named_by_its_file_or_its_first_words() {
+        let message = |fields: serde_json::Value| -> IncomingMessage {
+            let mut message = serde_json::json!({
+                "message_id": 1, "date": 1, "chat": { "id": 42, "type": "private" }
+            });
+            let fields = fields.as_object().unwrap().clone();
+            message.as_object_mut().unwrap().extend(fields);
+            serde_json::from_value(message).unwrap()
+        };
+        let long = "Write me a story about\na dog that learns to sail around the world";
+        for (fields, name) in [
+            (
+                serde_json::json!({
+                    "caption": "What is this?",
+                    "document": { "file_id": "f", "file_name": "year\nreport.pdf" }
+                }),
+                "year report.pdf",
+            ),
+            (serde_json::json!({ "text": "How so?" }), "“How so?”"),
+            (
+                serde_json::json!({ "text": long }),
+                "“Write me a story about a dog that learns…”",
+            ),
+            (
+                serde_json::json!({ "voice": { "file_id": "f" } }),
+                "without text",
+            ),
+        ] {
+            assert_eq!(message_name(&message(fields)), name);
+        }
+    }
 
     #[test]
     fn reset_notice_only_mentions_real_wire_format_switches() {

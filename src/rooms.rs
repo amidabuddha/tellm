@@ -139,7 +139,15 @@ pub enum SummaryOffer {
     Closed,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// The user's message that a turn answers, so tellm can say which one it
+/// means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asked {
+    pub message_id: i64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct HistoryTurn {
     item_count: usize,
     approx_bytes: usize,
@@ -150,6 +158,7 @@ struct HistoryTurn {
     /// Whether a summary that has begun has yet to cover this turn. The turns
     /// after those stay word for word.
     to_summarize: bool,
+    asked: Option<Asked>,
 }
 
 /// A conversation's size after each of its turns, oldest first (see
@@ -327,6 +336,18 @@ impl RoomState {
         }
     }
 
+    /// Notes which message the latest turn answers.
+    pub fn record_question(&mut self, asked: Asked) {
+        if let Some(turn) = self.history_turns.back_mut() {
+            turn.asked = Some(asked);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn name_turn(&mut self, index: usize, asked: Asked) {
+        self.history_turns[index].asked = Some(asked);
+    }
+
     /// The conversation's size for display, when known.
     pub fn context_size(&self) -> Option<ChatSize> {
         self.context_tokens.map(|tokens| ChatSize {
@@ -466,10 +487,45 @@ impl RoomState {
         })
     }
 
+    /// The turn that takes up more than half of the conversation, if one does,
+    /// as the number of turns after it. The model took the whole conversation,
+    /// so no other turn can be too large for a summary.
+    pub fn largest_turn(&self) -> Option<usize> {
+        let sizes = self.sizes().after;
+        let whole = sizes.last().copied()?;
+        let mut before = 0;
+        let largest = sizes.iter().position(|size| {
+            let turn = size - before;
+            before = *size;
+            turn > whole / 2
+        });
+        largest.map(|index| sizes.len() - 1 - index)
+    }
+
+    /// Whether the oldest turn, as measured, leaves a summary room for its
+    /// notes in the model's `window`.
+    pub fn oldest_fits(&self, window: Option<Window>) -> bool {
+        let measured = self.history_turns.front().and_then(|turn| turn.size_after);
+        match (window, measured) {
+            (Some(window), Some(size)) => size <= window.input_at_most(),
+            _ => true,
+        }
+    }
+
+    /// The message that the oldest turn answers.
+    pub fn oldest_question(&self) -> Option<Asked> {
+        self.history_turns.front()?.asked.clone()
+    }
+
     /// Puts `notes` in the place of the oldest `turns` turns and of any
     /// earlier summary. The turns after them stay.
     pub fn condense(&mut self, turns: usize, notes: String) {
         self.summary = Some(notes);
+        self.leave_out(turns);
+    }
+
+    /// Goes on without the oldest `turns` turns.
+    pub fn leave_out(&mut self, turns: usize) {
         self.drop_oldest(turns);
         self.at_limit = false;
         self.context_tokens = None;
@@ -1225,6 +1281,32 @@ mod tests {
 
         assert_eq!(room.sizes().measured, 0, "still not known");
         assert_eq!(room.next_summary_part(window), 1);
+    }
+
+    #[test]
+    fn at_most_one_turn_can_be_too_large_for_a_summary() {
+        let largest = |sizes: &[u64]| {
+            let turns = sizes.iter().map(|size| (10, Some(*size)));
+            room_with_turns(WireFormat::Compat, turns).largest_turn()
+        };
+        assert_eq!(largest(&[10, 20, 30, 40]), None);
+        assert_eq!(largest(&[10, 60, 100]), None, "exactly half is not more");
+        assert_eq!(largest(&[60, 80, 100]), Some(2));
+        assert_eq!(largest(&[10, 80, 100]), Some(1));
+        assert_eq!(largest(&[10, 20, 100]), Some(0));
+        assert_eq!(largest(&[]), None);
+    }
+
+    #[test]
+    fn only_a_measured_size_says_that_a_turn_has_no_room() {
+        let window = Some(Window::shared(1_000_000));
+        let fits =
+            |size, window| room_with_turns(WireFormat::Compat, [(10, size)]).oldest_fits(window);
+        assert!(fits(Some(984_000), window));
+        assert!(!fits(Some(984_001), window));
+        assert!(fits(Some(2_000_000), None));
+        assert!(fits(None, window));
+        assert!(RoomState::new(RoomSettings::default()).oldest_fits(window));
     }
 
     #[test]

@@ -192,18 +192,50 @@ pub fn carried_reply(notes: &str, kept: usize) -> String {
     format!("Summary carried into a new chat{kept}:\n\n{notes}")
 }
 
+/// What the chat gets, as a reply to the message, when a summary had no room
+/// for it and its answer.
+pub fn left_out_notice(name: &str) -> String {
+    format!(
+        "I left this message ({name}) and its answer out of the chat: they take up so much of \
+         the model's context window that a summary has no room for them. Everything else is \
+         still there. Reply to that message to bring it back."
+    )
+}
+
+/// Why a summary stopped before it covered all it was to cover.
+#[derive(Debug, Clone, Copy)]
+pub enum Stopped<'a> {
+    /// The last request failed with this error.
+    Failed(&'a str),
+    OutOfRequests,
+    /// It has no room for the next exchange and can't leave it out.
+    NoRoom,
+}
+
+const NO_ROOM: &str = "an exchange takes up so much of the model's context window that a summary \
+    has no room for it";
+
+/// What the chat gets when a summary can't even start.
+pub fn no_room_reply() -> String {
+    format!("This chat can't be summarized: {NO_ROOM}. It goes on unchanged. /new starts fresh.")
+}
+
 /// What the chat gets when a summary covered only a part of what it was to
-/// cover: its last request failed with `error`, or its requests are used up.
-/// The notes are in place already, and `/summary` goes on after them.
-pub fn partly_done_reply(notes: &str, error: Option<&str>) -> String {
-    let why = match error {
-        Some(error) => format!("The last request failed: {error}"),
-        None => format!("One summary takes at most {MAX_REQUESTS} requests, and both are used."),
+/// cover. The notes are in place already.
+pub fn partly_done_reply(notes: &str, stopped: Stopped) -> String {
+    let again = " Running /summary again goes on from there with a new request that may incur \
+        another charge or use more plan quota.";
+    let (again, why) = match stopped {
+        Stopped::Failed(error) => (again, format!("The last request failed: {error}")),
+        Stopped::OutOfRequests => (
+            again,
+            format!("One summary takes at most {MAX_REQUESTS} requests, and both are used."),
+        ),
+        Stopped::NoRoom => ("", format!("The summary stopped there: {NO_ROOM}.")),
     };
     format!(
         "Only the oldest part of this chat is summarized so far; everything after it stays \
-         word for word. Running /summary again goes on from there with a new request that may \
-         incur another charge or use more plan quota.\n{why}\n\n\
+         word for word.{again}\n{why}\n\n\
          Notes so far:\n\n{notes}"
     )
 }
@@ -300,7 +332,7 @@ mod tests {
              word:\n\nNotes."
         );
         assert_eq!(
-            partly_done_reply("Notes.", Some("api error 500: boom")),
+            partly_done_reply("Notes.", Stopped::Failed("api error 500: boom")),
             "Only the oldest part of this chat is summarized so far; everything after it stays \
              word for word. Running /summary again goes on from there with a new request that \
              may incur another charge or use more plan quota.\n\
@@ -308,7 +340,7 @@ mod tests {
              Notes so far:\n\nNotes."
         );
         assert!(
-            partly_done_reply("Notes.", None)
+            partly_done_reply("Notes.", Stopped::OutOfRequests)
                 .contains("\nOne summary takes at most 2 requests, and both are used.\n\nNotes")
         );
         assert_eq!(

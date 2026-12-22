@@ -828,6 +828,17 @@ calls a billing API and never fetches prices.
   message as over the window (§ Unified parameter set). From then on the
   conversation's last size stands in for the window, since the provider took
   that much.
+- One turn can be too large for any summary: its measured size leaves less
+  than 16,000 tokens (a 32nd of a window under 512,000, but at least 4,000, or
+  a quarter of a small one) for the notes, or the provider turns it down on
+  its own. Only that turn is left out. It has to be more than half of the
+  conversation, since the model took in all of it together. It goes at the
+  moment the notes on the turns around it are stored, or when nothing else was
+  to be summarized, so a request that fails loses nothing. tellm says so in a
+  reply to the user's message, and a reply to that message sends it to the
+  model again. A turn that is all there is stays, and so does everything when
+  another turn has no room, which happens when Ollama loads the model with a
+  smaller window than before. The chat then says why it can't be summarized.
 - A summary takes at most two requests that the model answers, all told: the
   answer after a refused research call and the rest of a paused reply
   (`pause_turn`) count too. If the provider turns an input down as over the

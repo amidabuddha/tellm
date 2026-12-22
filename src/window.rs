@@ -108,8 +108,20 @@ impl Window {
     /// The most input that leaves room for a full reply: a sixteenth of the
     /// window, or 4,000 tokens (a quarter of a small one) if that is more.
     pub(crate) fn input_with_room(self) -> u64 {
-        let room = (self.tokens / 16).max(4_000.min(self.tokens / 4));
+        let room = (self.tokens / 16).max(self.least_room());
         self.max_input.min(self.tokens - room)
+    }
+
+    /// The most input of a request that can't be made smaller. It leaves
+    /// 16,000 tokens for the reply, or a 32nd of a window under 512,000, and
+    /// never less than [`Self::least_room`].
+    pub(crate) fn input_at_most(self) -> u64 {
+        let room = (self.tokens / 32).min(16_000).max(self.least_room());
+        self.max_input.min(self.tokens - room)
+    }
+
+    fn least_room(self) -> u64 {
+        4_000.min(self.tokens / 4)
     }
 
     /// What the server would leave out of `message` and the `chat` before it,
@@ -184,17 +196,20 @@ mod tests {
 
     #[test]
     fn the_input_leaves_room_for_the_reply() {
-        for (tokens, input) in [
-            (1_000_000, 937_500),
-            (500_000, 468_750),
-            (32_000, 28_000),
-            (4_096, 3_072),
+        for (tokens, with_room, at_most) in [
+            (1_000_000, 937_500, 984_000),
+            (500_000, 468_750, 484_375),
+            (32_000, 28_000, 28_000),
+            (4_096, 3_072, 3_072),
         ] {
-            assert_eq!(Window::shared(tokens).input_with_room(), input);
+            let window = Window::shared(tokens);
+            assert_eq!(window.input_with_room(), with_room);
+            assert_eq!(window.input_at_most(), at_most);
         }
         // OpenAI keeps the reply's 128,000 tokens free by its input limit.
         let astra = documented(&model("gpt-6.3-astra")).unwrap();
         assert_eq!(astra.input_with_room(), 922_000);
+        assert_eq!(astra.input_at_most(), 922_000);
     }
 
     #[test]
