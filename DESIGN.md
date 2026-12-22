@@ -958,8 +958,8 @@ calls a billing API and never fetches prices.
   explain that running `/summary` again sends a new request that may incur
   another charge or use more plan quota.
 - Every summary request, a second one or a smaller one included, first checks
-  that the chat still wants it, as a turn with research does; one no longer
-  wanted ends the summary without a notice.
+  that the chat still wants it, as every request of a turn does (§ Research);
+  one no longer wanted ends the summary without a notice.
 
 ### Full chats
 
@@ -1099,10 +1099,11 @@ since a failed turn is rolled back.
 - One turn: every request of the turn and every answer are stored as one
   turn of the history, so a summary never splits them. The
   reply's text is each request's text, joined by a blank line. Before each
-  round of research, and again before the room's model gets the findings,
-  tellm checks that the chat still wants the turn (no reset, revocation or
-  shutdown in between); if not, it stops without sending the request, and
-  the generation guard applies at commit as for any turn.
+  request to the room's model, the first one included, and before each round
+  of research, tellm checks that the chat still wants the turn (no reset,
+  revocation or shutdown meanwhile, such as while Ollama loaded the model);
+  if not, it stops without sending the request, and the generation guard
+  applies at commit as for any turn.
 - History: the calls and answers are stored in the room model's own shape
   (Responses `function_call` and `function_call_output` items; Anthropic
   `tool_use` blocks in assistant messages and `tool_result` blocks in user

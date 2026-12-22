@@ -157,9 +157,10 @@ pub(crate) struct Researched {
 /// Runs one turn of the room's model, answering its research calls until it
 /// replies without one. `dispatch` sends a request to a model; `still_wanted`
 /// says whether the turn should go on (the chat wasn't reset, revoked or
-/// shut down) and is asked before each round of research and again before
-/// the room's model gets its findings, since a round can take minutes.
-/// Returns `None` when the turn is no longer wanted.
+/// shut down). It is asked before each request to the room's model and before
+/// each round of research, since what comes before them, such as loading a
+/// local model, can take minutes. Returns `None` when the turn is no longer
+/// wanted.
 ///
 /// If any of the room model's requests reports no usage, the turn's usage is
 /// `None`: a partial sum would understate the cost. An error carries what the
@@ -199,6 +200,9 @@ where
         };
         if taken >= limits.main_requests {
             break;
+        }
+        if !still_wanted().await {
+            return Ok(None);
         }
         // The new message goes out once: a continuation finds it among the
         // turn's items.
@@ -261,9 +265,6 @@ where
         .await;
         if let Some(round) = round {
             add_spend(spend.get_or_insert_with(ResearchSpend::default), round);
-        }
-        if !still_wanted().await {
-            return Ok(None);
         }
 
         request.history = history.iter().chain(&turn_items).cloned().collect();
@@ -1115,44 +1116,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_turn_no_longer_wanted_stops_before_researching() {
-        let (sent, dispatch) = scripted(vec![calling(0, &[Some("x")])]);
-        let done = complete_turn(
-            &astra(),
-            request(),
-            Some(&sol()),
-            Limits::MESSAGE,
-            dispatch,
-            || async { false },
-        )
-        .await
-        .unwrap();
-        assert!(done.is_none());
-        assert_eq!(sent.lock().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn a_turn_reset_during_research_sends_no_findings() {
-        let (sent, dispatch) = scripted(vec![calling(0, &[Some("x")])]);
-        // Wanted when the research starts, reset while it runs.
-        let mut asks = 0;
-        let done = complete_turn(
-            &astra(),
-            request(),
-            Some(&sol()),
-            Limits::MESSAGE,
-            dispatch,
-            move || {
-                asks += 1;
-                std::future::ready(asks == 1)
-            },
-        )
-        .await
-        .unwrap();
-        assert!(done.is_none());
-        let sent = sent.lock().unwrap();
-        let models: Vec<&str> = sent.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(models, ["gpt-6.2-astra", "gpt-6.2-sol"]);
+    async fn a_turn_no_longer_wanted_sends_nothing_more() {
+        // Reset before the first request, during it, and during the research.
+        for (wanted, expected) in [
+            (0, &[][..]),
+            (1, &["gpt-6.2-astra"]),
+            (2, &["gpt-6.2-astra", "gpt-6.2-sol"]),
+        ] {
+            let (sent, dispatch) = scripted(vec![calling(0, &[Some("x")])]);
+            let mut asks = 0;
+            let done = complete_turn(
+                &astra(),
+                request(),
+                Some(&sol()),
+                Limits::MESSAGE,
+                dispatch,
+                move || {
+                    asks += 1;
+                    std::future::ready(asks <= wanted)
+                },
+            )
+            .await
+            .unwrap();
+            assert!(done.is_none());
+            let sent = sent.lock().unwrap();
+            let models: Vec<&str> = sent.iter().map(|(name, _)| name.as_str()).collect();
+            assert_eq!(models, expected);
+        }
     }
 
     #[tokio::test]

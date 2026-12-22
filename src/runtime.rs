@@ -1876,6 +1876,7 @@ async fn process_message(
                 let origin = handles.for_message(&paused.stopped);
                 let question = Question {
                     about: paused.stopped.message_id,
+                    conversation: paused.conversation,
                     waits: Waits::Still,
                 };
                 ask_about_full_chat(chat_id, question, &origin, cancelled).await;
@@ -1939,6 +1940,7 @@ async fn pause_or_report(
     let reply = model_turn::provider_error_reply(error);
     let question = Question {
         about: message.message_id,
+        conversation,
         waits: if error.context_window {
             Waits::NoRoom {
                 error: &error.message,
@@ -1956,6 +1958,8 @@ async fn pause_or_report(
 struct Question<'a> {
     /// The message's id.
     about: i64,
+    /// The conversation it waits in.
+    conversation: u64,
     waits: Waits<'a>,
 }
 
@@ -1983,9 +1987,12 @@ async fn ask_about_full_chat(
         Some(model) => (handles.window)(model).await.unwrap_or_default(),
         None => None,
     };
-    let (text, conversation, earlier, reset_rx) = {
+    let (text, earlier, reset_rx) = {
         let mut rooms = handles.rooms.lock().await;
         let room = rooms.get_or_default(chat_id);
+        if room.conversation() != question.conversation {
+            return;
+        }
         let text = FullChat {
             waits: question.waits,
             no_summary: match room.can_be_summarized(window) {
@@ -2000,12 +2007,7 @@ async fn ask_about_full_chat(
                 .map(|asked| asked.name.clone()),
         };
         let earlier = std::mem::replace(&mut room.summary_offer, SummaryOffer::Closed);
-        (
-            text,
-            room.conversation(),
-            earlier,
-            handles.reset_epoch.subscribe(),
-        )
+        (text, earlier, handles.reset_epoch.subscribe())
     };
     if let SummaryOffer::Open { message_id, .. } = earlier {
         remove_buttons(chat_id, message_id, handles).await;
@@ -2024,7 +2026,7 @@ async fn ask_about_full_chat(
         Ok(Some(message_id)) => {
             let mut rooms = handles.rooms.lock().await;
             let room = rooms.get_mut(chat_id);
-            if let Some(room) = room.filter(|room| room.conversation() == conversation) {
+            if let Some(room) = room.filter(|room| room.conversation() == question.conversation) {
                 room.summary_offer = SummaryOffer::Open {
                     chat_id,
                     message_id,
@@ -2084,6 +2086,7 @@ async fn answer_waiting(
             let paused = reconcile_pause(chat_id, paused, &origin, cancelled, ready).await?;
             let question = Question {
                 about: paused.stopped.message_id,
+                conversation: paused.conversation,
                 waits: Waits::Still,
             };
             ask_about_full_chat(chat_id, question, &origin, cancelled).await;
@@ -4085,17 +4088,13 @@ async fn summarize_part(
 
     // The request keeps the conversation's tools, research included, so the
     // provider's cache still matches; a research call is refused.
-    let still_wanted = || turn_still_wanted(chat_id, generation, handles, cancelled);
-    if !still_wanted().await {
-        return Ok(SummaryPart::Superseded);
-    }
     let done = research::complete_turn(
         &model_config,
         prepared.request,
         None,
         research::Limits::summary(limits.requests),
         dispatch_fn(handles),
-        still_wanted,
+        || turn_still_wanted(chat_id, generation, handles, cancelled),
     )
     .await;
     let response = match done {
@@ -11271,6 +11270,57 @@ mod tests {
         assert_eq!(asked_with_buttons(&telegram).len(), 1);
         let texts = sent_texts(&telegram);
         assert!(texts[0].contains("this message on its own is too large"));
+    }
+
+    /// Handles whose chats are all reset while a local model is loaded for
+    /// the `nth` time. It gets a window of 8,192 tokens.
+    fn reset_during_load(handles: &mut RuntimeHandles, nth: u64) {
+        let (rooms, loads) = (handles.rooms.clone(), AtomicU64::new(0));
+        handles.window = Arc::new(move |_| {
+            let resets = loads.fetch_add(1, Ordering::Relaxed) + 1 == nth;
+            let rooms = rooms.clone();
+            Box::pin(async move {
+                if resets {
+                    rooms.lock().await.reset_all_history();
+                }
+                Ok(Some(Window::cutting(8_192)))
+            })
+        });
+    }
+
+    #[tokio::test]
+    async fn nothing_is_sent_after_a_reset_while_the_model_was_loaded() {
+        let telegram = telegram_mock();
+        let (mut handles, sent) = scripted_handles(&telegram, Vec::new());
+        fill_chat(&handles, &[100, 200]).await;
+        reset_during_load(&mut handles, 1);
+
+        let message = new_message(7, "Hi");
+        let pause = process(&handles, message, None, &mut VecDeque::new()).await;
+
+        assert!(pause.is_none());
+        assert!(sent.lock().unwrap().is_empty());
+        assert!(sent_texts(&telegram).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reset_chat_is_not_asked_about_a_message_from_before() {
+        let telegram = telegram_mock_with_offer_ids(30);
+        let (mut handles, _) = scripted_handles(&telegram, Vec::new());
+        fill_chat(&handles, &[3_000, 7_500]).await;
+        reset_during_load(&mut handles, 2);
+        let mut ready = VecDeque::new();
+
+        let pause = process(&handles, new_message(7, "Hi"), None, &mut ready).await;
+
+        assert!(asked_with_buttons(&telegram).is_empty());
+        let next = new_message(8, "/status");
+        assert!(process(&handles, next, pause, &mut ready).await.is_none());
+        let texts = sent_texts(&telegram);
+        assert!(
+            texts[1].contains("the message that stopped was dropped"),
+            "{texts:?}"
+        );
     }
 
     #[tokio::test]
