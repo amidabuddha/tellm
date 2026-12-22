@@ -153,7 +153,7 @@ impl Renderer<'_> {
             Event::End(_) => self.end(),
             Event::Text(text) | Event::Html(text) => self.push_text(&text),
             Event::SoftBreak | Event::HardBreak => self.push_text("\n"),
-            Event::Code(code) => self.push_inline(json!({ "type": "code", "text": &*code })),
+            Event::Code(code) => self.push_leaf(json!({ "type": "code", "text": &*code }), &code),
             Event::InlineHtml(html) => self.inline_html(&html),
             // `$5-$10` is two prices, not a formula.
             Event::InlineMath(_)
@@ -164,16 +164,16 @@ impl Renderer<'_> {
             {
                 self.push_text(&source[range]);
             }
-            Event::InlineMath(formula) => self.push_inline(math(&formula)),
+            Event::InlineMath(formula) => self.push_leaf(math(&formula), &source[range]),
             Event::DisplayMath(formula) => {
                 if matches!(self.top().kind, Kind::Group | Kind::Item { .. }) {
                     self.push_block(math(&formula));
                 } else {
-                    self.push_inline(math(&formula));
+                    self.push_leaf(math(&formula), &source[range]);
                 }
             }
             Event::FootnoteReference(name) => {
-                self.push_inline(json!({ "type": "superscript", "text": &*name }));
+                self.push_leaf(json!({ "type": "superscript", "text": &*name }), &name);
             }
             Event::Rule => self.push_block(json!({ "type": "divider" })),
             Event::TaskListMarker(checked) => {
@@ -273,10 +273,16 @@ impl Renderer<'_> {
             }
             Kind::Quote | Kind::List { .. } => {}
             Kind::Item { number, done } => {
-                self.count += 1;
+                // An empty item gets a blank paragraph.
+                self.count += 1 + usize::from(blocks.is_empty());
                 self.top_mut().blocks.push(list_item(blocks, number, done));
             }
-            Kind::Footnote(name) => self.push_finished(footnote(&name, blocks)),
+            Kind::Footnote(name) => {
+                let written = blocks.len();
+                let blocks = footnote(&name, blocks);
+                self.count += blocks.len() - written;
+                self.push_finished(blocks);
+            }
             Kind::Details(details) => {
                 let mut block = json!({
                     "type": "details",
@@ -367,6 +373,16 @@ impl Renderer<'_> {
         match (texts.last_mut(), text) {
             (Some(Value::String(last)), Value::String(more)) => last.push_str(&more),
             (_, text) => texts.push(text),
+        }
+    }
+
+    /// Adds formatting that nothing nests in, or only its text where Telegram
+    /// takes no further level.
+    fn push_leaf(&mut self, leaf: Value, text: &str) {
+        if self.frames.len() < MAX_NESTING {
+            self.push_inline(leaf);
+        } else {
+            self.push_text(text);
         }
     }
 
@@ -1126,6 +1142,27 @@ mod tests {
             assert!(nesting(&message) <= MAX_NESTING, "{}", nesting(&message));
             assert!(message.to_string().contains('x'));
         }
+        // Seven levels leave room for one kind of formatting, not for two.
+        let lists = |innermost: &str| {
+            let outer: String = (0..6)
+                .map(|level| format!("{}- a\n", "  ".repeat(level)))
+                .collect();
+            format!("{outer}{}- {innermost}\n", "  ".repeat(6))
+        };
+        for (innermost, shown) in [
+            ("**`x`**", "x"),
+            ("**$x$**", "$x$"),
+            ("**$$x$$**", "$$x$$"),
+            ("[`x`](https://example.com)", "x"),
+            ("**a[^1]**", "1"),
+        ] {
+            let message = blocks(&lists(innermost));
+            assert_eq!(nesting(&message), MAX_NESTING, "{innermost}: {message}");
+            assert!(
+                shown_text(&message).contains(shown),
+                "{innermost}: {message}"
+            );
+        }
         // Six levels of lists with formatted text still fit.
         let list = "- a\n  - b\n    - c\n      - d\n        - e\n          - **f**\n";
         assert!(types(&blocks(list)).contains("bold"));
@@ -1166,6 +1203,15 @@ mod tests {
             }
         }
         assert_eq!(numbers, (1..1_001).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn blocks_that_nobody_wrote_count_too() {
+        // A list, two items and the blank paragraph in each.
+        assert_eq!(render("-\n-\n").1, 5);
+        // The mark of a footnote that starts with code is its own paragraph.
+        assert_eq!(render("a[^1]\n\n[^1]:\n    ```\n    x\n    ```\n").1, 3);
+        assert!(rich_parts(&"-\n".repeat(300), 32_000).len() > 1);
     }
 
     #[test]
