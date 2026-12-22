@@ -154,7 +154,8 @@ pub(crate) struct Researched {
 /// Returns `None` when the turn is no longer wanted.
 ///
 /// If any of the room model's requests reports no usage, the turn's usage is
-/// `None`: a partial sum would understate the cost.
+/// `None`: a partial sum would understate the cost. An error carries what the
+/// requests before it reported.
 pub(crate) async fn complete_turn<D, Fut, W, WFut>(
     main: &ModelConfig,
     mut request: ChatRequest,
@@ -176,9 +177,7 @@ where
     let mut turn_items: Vec<Arc<serde_json::Value>> = Vec::new();
     let mut texts: Vec<String> = Vec::new();
     let mut images = Vec::new();
-    let mut usage: Option<Usage> = None;
-    let mut usage_known = true;
-    let mut main_request_usages: Vec<Usage> = Vec::new();
+    let mut answered: Vec<Option<Usage>> = Vec::new();
     let mut spend: Option<ResearchSpend> = None;
     let mut calls_left = limits.calls;
     let mut sources = Vec::new();
@@ -192,21 +191,15 @@ where
             input,
             ..request.clone()
         };
-        let response = dispatch(main.clone(), sent).await?;
+        let response = match dispatch(main.clone(), sent).await {
+            Ok(response) => response,
+            Err(error) => return Err(error.after(answered)),
+        };
+        answered.extend(response.answered_requests());
         add_sources(
             &mut sources,
             own_search_sources(main.wire_format, &response),
         );
-        match response.usage {
-            Some(request_usage) => {
-                main_request_usages.extend_from_slice(response.billable_usages());
-                match usage.as_mut() {
-                    Some(total) => total.add(&request_usage),
-                    None => usage = Some(request_usage),
-                }
-            }
-            None => usage_known = false,
-        }
         turn_items.extend(shared(response.turn_items));
         if !response.text.trim().is_empty() {
             texts.push(response.text);
@@ -227,12 +220,8 @@ where
                     },
                     images,
                     turn_items: turn_items.into_iter().map(Arc::unwrap_or_clone).collect(),
-                    usage: usage.filter(|_| usage_known),
-                    request_usages: if usage_known {
-                        main_request_usages
-                    } else {
-                        Vec::new()
-                    },
+                    usage: Usage::of_requests(&answered).0,
+                    request_usages: answered,
                     research_calls: Vec::new(),
                     incomplete: response.incomplete,
                 },
@@ -263,11 +252,11 @@ where
         request.history = history.iter().chain(&turn_items).cloned().collect();
         request.research_results = results;
     }
-    Err(format!(
+    let error = format!(
         "the model was still calling research after {} requests, so this turn was not saved",
         limits.main_requests
-    )
-    .into())
+    );
+    Err(TurnError::from(error).after(answered))
 }
 
 /// Adds one round of calls to the turn's spend. Usage covers the successful
@@ -378,7 +367,7 @@ where
             Ok(response) => {
                 match response.usage {
                     Some(more) => {
-                        request_usages.extend_from_slice(response.billable_usages());
+                        request_usages.extend(response.billable_usages());
                         match usage_sum.as_mut() {
                             Some(sum) => sum.add(&more),
                             None => usage_sum = Some(more),
@@ -1032,10 +1021,10 @@ mod tests {
     #[test]
     fn a_failed_research_call_names_only_the_kind_of_failure() {
         let error = |context_window, usage_limit, temporary| TurnError {
-            message: "provider text".to_string(),
             context_window,
             usage_limit,
             temporary,
+            ..TurnError::from("provider text".to_string())
         };
         assert_eq!(
             failure_reason(&error(false, true, false)),

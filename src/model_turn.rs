@@ -6,7 +6,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use tellm_anthropic::Anthropic;
 use tellm_compat::Compat;
 use tellm_config::{Config, ModelAuth, ModelConfig, WireFormat, secrets};
-use tellm_core::{ChatRequest, ChatResponse, ContentPart, GeneratedImage, Provider, ProviderError};
+use tellm_core::{
+    ChatRequest, ChatResponse, ContentPart, GeneratedImage, Provider, ProviderError, Usage,
+};
 use tellm_gemini::Gemini;
 use tellm_openai::Responses;
 use tellm_openai::chatgpt::USAGE_SETTINGS_URL;
@@ -175,18 +177,40 @@ fn reset_notice(reset: HistoryReset) -> Option<String> {
     }
 }
 
-/// Why a model turn failed. A request the provider said is over the model's
-/// context window is told apart, so the chat can suggest `/summary` and
-/// a summary request can be retried with fewer turns. So is a used-up
-/// usage limit, which no retry fixes until the provider resets it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Why a model turn failed. A turn that filled the model's context window is
+/// told apart, so the chat can suggest `/summary`. So is a used-up usage
+/// limit, which no retry fixes until the provider resets it.
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TurnError {
     pub(crate) message: String,
     pub(crate) context_window: bool,
+    /// The provider turned the input down as over the context window, by an
+    /// HTTP error status instead of a reply (see
+    /// [`TurnError::only_input_too_large`]).
+    pub(crate) input_refused: bool,
     pub(crate) usage_limit: bool,
     /// A transport or temporary service failure can keep an existing
     /// pause waiting. It never starts one.
     pub(crate) temporary: bool,
+    /// What each request the model answered before the failure reported;
+    /// `None` where one reported nothing. Any of them was probably billed.
+    pub(crate) answered: Vec<Option<Usage>>,
+}
+
+impl TurnError {
+    /// Whether all that happened is that the provider turned the input down
+    /// as too large. Nothing ran, so it cost nothing, and a smaller request
+    /// may follow without asking. A reply that filled the window was billed.
+    pub(crate) fn only_input_too_large(&self) -> bool {
+        self.input_refused && self.answered.is_empty()
+    }
+
+    /// This error as one that came after the turn's earlier requests.
+    pub(crate) fn after(mut self, mut answered: Vec<Option<Usage>>) -> Self {
+        answered.append(&mut self.answered);
+        self.answered = answered;
+        self
+    }
 }
 
 impl From<String> for TurnError {
@@ -194,18 +218,25 @@ impl From<String> for TurnError {
         Self {
             message,
             context_window: false,
+            input_refused: false,
             usage_limit: false,
             temporary: false,
+            answered: Vec::new(),
         }
     }
 }
 
 impl From<ProviderError> for TurnError {
     fn from(error: ProviderError) -> Self {
+        let cause = error.cause();
         Self {
-            context_window: matches!(error, ProviderError::ContextWindowExceeded { .. }),
-            usage_limit: matches!(error, ProviderError::UsageLimit { .. }),
-            temporary: match &error {
+            context_window: matches!(cause, ProviderError::ContextWindowExceeded { .. }),
+            input_refused: matches!(
+                cause,
+                ProviderError::ContextWindowExceeded { status: 400.., .. }
+            ),
+            usage_limit: matches!(cause, ProviderError::UsageLimit { .. }),
+            temporary: match cause {
                 ProviderError::Http(_)
                 | ProviderError::Api {
                     status: 500..=599, ..
@@ -218,6 +249,10 @@ impl From<ProviderError> for TurnError {
                 _ => false,
             },
             message: error.to_string(),
+            answered: match error {
+                ProviderError::AfterAnswers { usages, .. } => usages,
+                _ => Vec::new(),
+            },
         }
     }
 }

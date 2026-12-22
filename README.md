@@ -583,7 +583,8 @@ final word.
   output limit before producing any text) is rejected so a fragment or cutoff
   notice never replaces your chat; your conversation stays intact, and running
   `/summary` again sends a new request that may incur another charge or use
-  more plan quota. Safety-blocked
+  more plan quota. What the failed one used is shown under the notice and counts
+  toward the chat's cost. Safety-blocked
   Gemini responses are reported as refusals without saving, and replies that
   require background execution or a continuation token (such as decodes past
   64K output tokens) fail with an unsupported follow-up error.

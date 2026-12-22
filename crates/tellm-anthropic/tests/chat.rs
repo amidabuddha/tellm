@@ -335,7 +335,7 @@ async fn refusal_stop_reason_returns_refusal_error() {
     let error = client(&mock).chat(&request()).await.unwrap_err();
 
     assert!(
-        matches!(error, ProviderError::Refusal(message) if message == "I can't help with that.")
+        matches!(error.cause(), ProviderError::Refusal(message) if message == "I can't help with that.")
     );
 }
 
@@ -356,7 +356,7 @@ async fn pre_output_refusal_uses_stop_details_message() {
     let error = client(&mock).chat(&request()).await.unwrap_err();
 
     assert!(
-        matches!(error, ProviderError::Refusal(message) if message == "The request was declined by safety policy.")
+        matches!(error.cause(), ProviderError::Refusal(message) if message == "The request was declined by safety policy.")
     );
 }
 
@@ -400,7 +400,7 @@ async fn max_tokens_stop_before_any_text_is_an_error_not_an_empty_turn() {
     let error = client(&mock).chat(&request()).await.unwrap_err();
 
     assert!(
-        matches!(error, ProviderError::Api { status: 200, message } if message == OUTPUT_LIMIT_BEFORE_TEXT)
+        matches!(error.cause(), ProviderError::Api { status: 200, message } if message == OUTPUT_LIMIT_BEFORE_TEXT)
     );
 }
 
@@ -430,16 +430,62 @@ async fn context_window_stop_before_any_text_is_a_context_window_error() {
         200,
         json!({
             "content": [{ "type": "thinking", "thinking": "", "signature": "sig-1" }],
-            "stop_reason": "model_context_window_exceeded"
+            "stop_reason": "model_context_window_exceeded",
+            "usage": { "input_tokens": 990_000, "output_tokens": 10_000 }
         }),
     )]);
 
     let error = client(&mock).chat(&request()).await.unwrap_err();
 
     assert!(
-        matches!(&error, ProviderError::ContextWindowExceeded { status: 200, message } if message == CONTEXT_FULL_BEFORE_TEXT),
+        matches!(error.cause(), ProviderError::ContextWindowExceeded { status: 200, message } if message == CONTEXT_FULL_BEFORE_TEXT),
         "{error:?}"
     );
+    let answered = answered_before(&error);
+    assert_eq!(answered.len(), 1, "the model ran, so it was billed");
+    assert_eq!(answered[0].unwrap().output_tokens, 10_000);
+}
+
+/// What each request answered before the failure reported.
+fn answered_before(error: &ProviderError) -> &[Option<tellm_core::Usage>] {
+    match error {
+        ProviderError::AfterAnswers { usages, .. } => usages,
+        _ => &[],
+    }
+}
+
+#[tokio::test]
+async fn a_failed_continuation_reports_the_paused_request_before_it() {
+    let mock = MockAnthropic::start(vec![
+        MockResponse::json(
+            200,
+            json!({
+                "content": [{ "type": "text", "text": "Part one. " }],
+                "stop_reason": "pause_turn",
+                "usage": { "input_tokens": 900, "output_tokens": 40 }
+            }),
+        ),
+        MockResponse::json(
+            400,
+            json!({ "error": {
+                "type": "invalid_request_error",
+                "message": "prompt is too long: 1000001 tokens > 1000000 maximum"
+            }}),
+        ),
+    ]);
+
+    let error = client(&mock).chat(&request()).await.unwrap_err();
+
+    assert!(
+        matches!(
+            error.cause(),
+            ProviderError::ContextWindowExceeded { status: 400, .. }
+        ),
+        "{error:?}"
+    );
+    let answered = answered_before(&error);
+    assert_eq!(answered.len(), 1);
+    assert_eq!(answered[0].unwrap().input_tokens, 900);
 }
 
 #[tokio::test]
@@ -1084,7 +1130,7 @@ async fn a_call_cut_off_by_the_output_limit_is_an_error() {
 
         let error = client(&mock).chat(&research_request()).await.unwrap_err();
 
-        let message = match &error {
+        let message = match error.cause() {
             ProviderError::Api { message, .. } => message,
             ProviderError::ContextWindowExceeded { message, .. } => {
                 assert_eq!(stop_reason, "model_context_window_exceeded");
@@ -1109,7 +1155,7 @@ async fn a_tool_call_without_an_id_is_an_error() {
     let error = client(&mock).chat(&research_request()).await.unwrap_err();
 
     assert!(
-        matches!(&error, ProviderError::Api { message, .. } if message.contains("without an id")),
+        matches!(error.cause(), ProviderError::Api { message, .. } if message.contains("without an id")),
         "{error:?}"
     );
 }

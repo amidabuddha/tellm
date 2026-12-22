@@ -222,6 +222,20 @@ impl Usage {
         self.context_tokens = Some(other.context_size());
     }
 
+    /// What requests that belong together used: their sum, and each on its
+    /// own. Both are unknown when one of them reported nothing, since a
+    /// partial sum would understate the rest.
+    pub fn of_requests(answered: &[Option<Usage>]) -> (Option<Usage>, Vec<Usage>) {
+        let Some(usages) = answered.iter().copied().collect::<Option<Vec<_>>>() else {
+            return (None, Vec::new());
+        };
+        let sum = usages.iter().copied().reduce(|mut sum, usage| {
+            sum.add(&usage);
+            sum
+        });
+        (sum, usages)
+    }
+
     pub fn used_web(&self) -> bool {
         self.web_searches > 0 || self.other_web_actions > 0
     }
@@ -257,11 +271,12 @@ pub struct ChatResponse {
     /// [`Usage::context_size`] gives the conversation's size after it.
     /// `None` when the provider sent no usage block.
     pub usage: Option<Usage>,
-    /// Per-request usage for each provider request that produced this reply,
-    /// so request-scoped price tiers (such as long-context multipliers) apply
-    /// to each request separately before summing costs. When empty and
-    /// [`Self::usage`] is `Some(u)`, the reply came from a single request.
-    pub request_usages: Vec<Usage>,
+    /// What each provider request behind this reply reported, in order, so
+    /// request-scoped price tiers (such as long-context multipliers) apply to
+    /// each request separately before summing costs; `None` where one
+    /// reported nothing. Empty for a reply that took a single request, which
+    /// [`Self::usage`] describes.
+    pub request_usages: Vec<Option<Usage>>,
     /// Research calls the model made, in its order. When there are any, the
     /// turn is unfinished: `turn_items` end with the calls, and the runtime
     /// must answer every one of them in a continuation request before the
@@ -277,18 +292,18 @@ pub struct ChatResponse {
 }
 
 impl ChatResponse {
-    /// The individual provider request usages that make up this reply's
-    /// [`Self::usage`], or an empty slice when usage is unknown (`None`).
-    /// Single-request replies that left [`Self::request_usages`] empty yield
-    /// their single [`Self::usage`] entry.
-    pub fn billable_usages(&self) -> &[Usage] {
-        if self.usage.is_none() {
-            &[]
-        } else if !self.request_usages.is_empty() {
-            &self.request_usages
+    /// What each of the reply's requests reported, one entry per request.
+    pub fn answered_requests(&self) -> Vec<Option<Usage>> {
+        if self.request_usages.is_empty() {
+            vec![self.usage]
         } else {
-            self.usage.as_slice()
+            self.request_usages.clone()
         }
+    }
+
+    /// The usages that make up [`Self::usage`], or none when it is unknown.
+    pub fn billable_usages(&self) -> Vec<Usage> {
+        Usage::of_requests(&self.answered_requests()).1
     }
 }
 
@@ -440,6 +455,44 @@ pub enum ProviderError {
     Refusal(String),
     #[error("not supported by this provider: {0}")]
     Unsupported(String),
+    /// `error`, but only after the model had run: its reply can't be used,
+    /// or a later request of the same reply failed. A request turned down
+    /// before the model ran costs nothing; this one was probably billed, so
+    /// nothing sends it again on its own.
+    #[error("{error}")]
+    AfterAnswers {
+        error: Box<ProviderError>,
+        /// What each request the model answered reported, in order; `None`
+        /// where a reply carried no usage.
+        usages: Vec<Option<Usage>>,
+    },
+}
+
+impl ProviderError {
+    /// This error as one that came after the model had answered requests.
+    /// Without any it stays as it is.
+    pub fn after_answers(self, mut usages: Vec<Option<Usage>>) -> Self {
+        let error = match self {
+            Self::AfterAnswers {
+                error,
+                usages: later,
+            } => {
+                usages.extend(later);
+                error
+            }
+            error if usages.is_empty() => return error,
+            error => Box::new(error),
+        };
+        Self::AfterAnswers { error, usages }
+    }
+
+    /// What went wrong, whether or not the model had run.
+    pub fn cause(&self) -> &Self {
+        match self {
+            Self::AfterAnswers { error, .. } => error,
+            error => error,
+        }
+    }
 }
 
 /// A transport error followed by its causes. reqwest's own message names
@@ -742,6 +795,39 @@ mod tests {
                 "input": [{ "role": "user", "content": "hi" }]
             })
         );
+    }
+
+    #[test]
+    fn an_error_after_answers_keeps_its_text_and_every_answers_usage() {
+        let error = || ProviderError::Api {
+            status: 500,
+            message: "boom".to_string(),
+        };
+        let usage = |input_tokens| {
+            Some(Usage {
+                input_tokens,
+                ..Usage::default()
+            })
+        };
+
+        assert!(matches!(
+            error().after_answers(Vec::new()),
+            ProviderError::Api { .. }
+        ));
+
+        let error = error()
+            .after_answers(vec![usage(2)])
+            .after_answers(Vec::new())
+            .after_answers(vec![usage(1), None]);
+        assert_eq!(error.to_string(), "api error 500: boom");
+        assert!(matches!(
+            error.cause(),
+            ProviderError::Api { status: 500, .. }
+        ));
+        let ProviderError::AfterAnswers { usages, .. } = error else {
+            panic!("{error:?}");
+        };
+        assert_eq!(usages, [usage(1), None, usage(2)], "in order");
     }
 
     #[test]

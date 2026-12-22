@@ -257,7 +257,7 @@ async fn refusal_field_returns_refusal_error() {
     let error = client(&mock).chat(&request()).await.unwrap_err();
 
     assert!(
-        matches!(error, ProviderError::Refusal(message) if message == "I can't help with that.")
+        matches!(error.cause(), ProviderError::Refusal(message) if message == "I can't help with that.")
     );
 }
 
@@ -290,7 +290,7 @@ async fn length_finish_before_any_text_is_an_error() {
     let error = client(&mock).chat(&request()).await.unwrap_err();
 
     assert!(
-        matches!(&error, ProviderError::Api { status: 200, message } if message == OUTPUT_LIMIT_BEFORE_TEXT),
+        matches!(error.cause(), ProviderError::Api { status: 200, message } if message == OUTPUT_LIMIT_BEFORE_TEXT),
         "{error:?}"
     );
 }
@@ -500,7 +500,8 @@ async fn a_success_without_choices_reports_the_providers_error() {
                     "message": { "role": "assistant", "content": "Half an ans" },
                     "finish_reason": "error",
                     "error": { "message": "provider disconnected", "code": 502 }
-                }]
+                }],
+                "usage": { "prompt_tokens": 1200, "completion_tokens": 30 }
             }),
         ),
     ]);
@@ -510,17 +511,21 @@ async fn a_success_without_choices_reports_the_providers_error() {
     let partial = client(&mock).chat(&request()).await.unwrap_err();
 
     assert!(
-        matches!(&gateway, ProviderError::Api { status: 200, message } if message == "upstream provider overloaded"),
+        matches!(gateway.cause(), ProviderError::Api { status: 200, message } if message == "upstream provider overloaded"),
         "{gateway:?}"
     );
     assert!(
-        matches!(&bare, ProviderError::Api { status: 200, message } if message == NO_CHOICES),
+        matches!(bare.cause(), ProviderError::Api { status: 200, message } if message == NO_CHOICES),
         "{bare:?}"
     );
     assert!(
-        matches!(&partial, ProviderError::Api { status: 200, message } if message == "provider disconnected"),
+        matches!(partial.cause(), ProviderError::Api { status: 200, message } if message == "provider disconnected"),
         "{partial:?}"
     );
+    let ProviderError::AfterAnswers { usages, .. } = &partial else {
+        panic!("the model wrote half an answer: {partial:?}");
+    };
+    assert_eq!(usages[0].unwrap().output_tokens, 30);
 }
 
 #[tokio::test]

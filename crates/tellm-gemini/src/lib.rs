@@ -204,6 +204,20 @@ pub fn is_image_generation_model(model_name: &str) -> bool {
 
 impl Provider for Gemini {
     async fn chat(&self, request: &ChatRequest) -> Result<ChatResponse, ProviderError> {
+        let mut answered = Vec::new();
+        let reply = self.reply(request, &mut answered).await;
+        reply.map_err(|error| error.after_answers(answered))
+    }
+}
+
+impl Gemini {
+    /// Asks for one reply. `answered` gets its usage once the model has
+    /// answered, also when the reply then fails.
+    async fn reply(
+        &self,
+        request: &ChatRequest,
+        answered: &mut Vec<Option<Usage>>,
+    ) -> Result<ChatResponse, ProviderError> {
         if request.research || !request.research_results.is_empty() {
             return Err(ProviderError::Unsupported(
                 "Gemini Interactions does not support tellm's research function".to_string(),
@@ -228,6 +242,8 @@ impl Provider for Gemini {
                     .collect(),
             })
             .await?;
+        let usage = usage_from_response(&response_body);
+        answered.push(usage);
         let steps = response_body
             .get("steps")
             .and_then(Value::as_array)
@@ -294,7 +310,6 @@ impl Provider for Gemini {
             }
         }
 
-        let usage = usage_from_response(&response_body);
         let mut turn_items = Vec::with_capacity(1 + steps.len());
         turn_items.push(user_step);
         turn_items.extend(steps);

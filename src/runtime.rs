@@ -3445,10 +3445,10 @@ async fn send_best_effort(handles: &RuntimeHandles, chat_id: i64, text: &str) {
 /// starts a new conversation that carries them and the newest turns
 /// (`/summary`, also the "Summarize" button under the offer). A part that
 /// one request can't take in is split over two. The summary is the old
-/// conversation's last reply: its cost joins that conversation's total. A
-/// failed request leaves the conversation as it was, with the notes of the
-/// part before it, if any. Returns whether a new conversation now continues
-/// from a summary.
+/// conversation's last reply: what its requests cost, failed ones included,
+/// joins that conversation's total. A failed request leaves the conversation
+/// as it was, with the notes of the part before it, if any. Returns whether a
+/// new conversation now continues from a summary.
 async fn summarize_into_new_chat(
     chat_id: i64,
     handles: &RuntimeHandles,
@@ -3473,6 +3473,7 @@ async fn summarize_into_new_chat(
 
     let typing = AbortOnDrop(spawn_typing_indicator(handles.telegram.clone(), chat_id));
     let mut spent = SummarySpend::default();
+    let mut stored_parts = 0;
     let mut most_turns = usize::MAX;
     let failure = loop {
         let turns = PartTurns { keep, most_turns };
@@ -3480,7 +3481,7 @@ async fn summarize_into_new_chat(
         let part = match part.await {
             Ok(part) => part,
             // Such as a model that was removed from the config meanwhile.
-            Err(error) if spent.requests > 0 => SummaryPart::Failed {
+            Err(error) if stored_parts > 0 => SummaryPart::Failed {
                 error: SummaryError {
                     turn: error.into(),
                     incomplete: false,
@@ -3495,23 +3496,25 @@ async fn summarize_into_new_chat(
                 finished,
             } => {
                 generation = stored;
+                stored_parts += 1;
                 most_turns = usize::MAX;
-                if finished || spent.requests == summary::MAX_REQUESTS {
+                if finished || stored_parts == summary::MAX_REQUESTS {
                     break None;
                 }
             }
-            SummaryPart::Failed { error, turns } if error.turn.context_window && turns > 1 => {
+            SummaryPart::Failed { error, turns }
+                if error.turn.only_input_too_large() && turns > 1 =>
+            {
                 log::info!(
                     target: "tellm::model",
-                    "summary request over the context window; sending half of it turns={turns}"
+                    "summary input over the context window; sending half of it turns={turns}"
                 );
                 most_turns = turns / 2;
             }
             SummaryPart::Failed { error, .. } => {
                 log::warn!(
                     target: "tellm::model",
-                    "summary failed chat_id={chat_id} stored_parts={} error={:?}",
-                    spent.requests,
+                    "summary failed chat_id={chat_id} stored_parts={stored_parts} error={:?}",
                     error.turn.message
                 );
                 break Some(error);
@@ -3541,13 +3544,13 @@ async fn summarize_into_new_chat(
         };
         let cost_line = spent.model_config.as_ref().and_then(|model_config| {
             let shown = room.settings.shows_cost(false);
-            room.cost
-                .record_reply(&spent.cost(model_config), model_config, shown, None)
+            let cost = cost::ReplyCost::for_summary(&spent.answered, model_config);
+            room.cost.record_reply(&cost, model_config, shown, None)
         });
         let notes = room.summary.as_deref().unwrap_or_default();
         let mut reply = match &failure {
             None => summary::carried_reply(notes, room.turn_count()),
-            Some(error) if spent.requests > 0 => {
+            Some(error) if stored_parts > 0 => {
                 summary::partly_done_reply(notes, &error.turn.message)
             }
             Some(error) if error.incomplete => summary::incomplete_reply(),
@@ -3577,36 +3580,22 @@ async fn summarize_into_new_chat(
     }
 }
 
-/// What the finished requests of one summary used together. A usage that one
-/// of them didn't report makes the sum unknown.
+/// What the requests of one summary used together, whether or not their
+/// replies were any use.
 #[derive(Default)]
 struct SummarySpend {
-    requests: usize,
+    /// What each request the model answered reported.
+    answered: Vec<Option<tellm_core::Usage>>,
     /// The model that answered them.
     model_config: Option<ModelConfig>,
-    usage: Option<tellm_core::Usage>,
-    usage_unknown: bool,
-    request_usages: Vec<tellm_core::Usage>,
 }
 
 impl SummarySpend {
-    fn add(&mut self, response: &ChatResponse, model_config: ModelConfig) {
-        self.requests += 1;
-        self.model_config = Some(model_config);
-        match (&mut self.usage, response.usage) {
-            (Some(sum), Some(usage)) => sum.add(&usage),
-            (sum, Some(usage)) => *sum = Some(usage),
-            (_, None) => self.usage_unknown = true,
+    fn add(&mut self, answered: Vec<Option<tellm_core::Usage>>, model_config: ModelConfig) {
+        if !answered.is_empty() {
+            self.answered.extend(answered);
+            self.model_config = Some(model_config);
         }
-        self.request_usages
-            .extend_from_slice(response.billable_usages());
-    }
-
-    fn cost(&self, model_config: &ModelConfig) -> cost::ReplyCost {
-        if self.usage_unknown {
-            return cost::ReplyCost::for_requests(None, &[], model_config);
-        }
-        cost::ReplyCost::for_requests(self.usage, &self.request_usages, model_config)
     }
 }
 
@@ -3640,9 +3629,9 @@ struct PartTurns {
 /// Sends one summary request with as many of the conversation's oldest turns
 /// as fit. It is built exactly like a turn in the room (model, system
 /// prompt, history, tools and effort), so only its user message differs from
-/// what the provider has cached. The notes are stored and `spent` counts
-/// them at once, so that a failure of the next request neither loses them
-/// nor bills them again.
+/// what the provider has cached. The notes are stored at once, so that a
+/// failure of the next request neither loses them nor bills them again, and
+/// `spent` counts whatever the model answered.
 async fn summarize_part(
     chat_id: i64,
     generation: u64,
@@ -3697,6 +3686,7 @@ async fn summarize_part(
         Ok(Some(done)) => done.response,
         Ok(None) => return Ok(SummaryPart::Superseded),
         Err(turn) => {
+            spent.add(turn.answered.clone(), model_config);
             let error = SummaryError {
                 turn,
                 incomplete: false,
@@ -3704,6 +3694,7 @@ async fn summarize_part(
             return Ok(SummaryPart::Failed { error, turns });
         }
     };
+    spent.add(response.answered_requests(), model_config);
     let notes = response.text.trim().to_string();
     if response.incomplete || notes.is_empty() {
         let message = if response.incomplete {
@@ -3728,7 +3719,6 @@ async fn summarize_part(
         return Ok(SummaryPart::Superseded);
     };
     room.condense(turns, notes);
-    spent.add(&response, model_config);
     Ok(SummaryPart::Stored {
         generation: room.generation(),
         finished: room.turn_count() <= keep,
@@ -8777,10 +8767,9 @@ mod tests {
     /// The error of a request over the model's context window.
     fn too_long() -> model_turn::TurnError {
         model_turn::TurnError {
-            message: "too long".to_string(),
             context_window: true,
-            usage_limit: false,
-            temporary: false,
+            input_refused: true,
+            ..model_turn::TurnError::from("too long".to_string())
         }
     }
 
@@ -9007,6 +8996,8 @@ mod tests {
         let failed = |message: &str| Err(model_turn::TurnError::from(message.to_string()));
         let mut cut_off = model_answer("partial", 1_000, 10).unwrap();
         cut_off.incomplete = true;
+        let used = |text: String, out| format!("{text}\n\nTokens 1k in · {out} out · no price set");
+        let empty = summary::failed_reply(summary::EMPTY_SUMMARY_ERROR);
         for (answers, requests, expected) in [
             (
                 vec![Err(too_long()), Err(too_long()), Err(too_long())],
@@ -9014,12 +9005,8 @@ mod tests {
                 summary::failed_reply("too long"),
             ),
             (vec![failed("boom")], 1, summary::failed_reply("boom")),
-            (
-                vec![model_answer(" \n", 1_000, 0)],
-                1,
-                summary::failed_reply(summary::EMPTY_SUMMARY_ERROR),
-            ),
-            (vec![Ok(cut_off)], 1, summary::incomplete_reply()),
+            (vec![model_answer(" \n", 1_000, 0)], 1, used(empty, 0)),
+            (vec![Ok(cut_off)], 1, used(summary::incomplete_reply(), 10)),
         ] {
             let telegram = telegram_mock();
             let (handles, sent) = scripted_handles(&telegram, answers);
@@ -9035,6 +9022,93 @@ mod tests {
             let room = rooms.get(42).unwrap();
             assert_eq!(room.history, before);
             assert_eq!(room.summary, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_summary_that_filled_the_window_is_paid_for_and_not_sent_again() {
+        let telegram = telegram_mock();
+        let provider = MockHttpServer::start(vec![MockResponse::json(
+            200,
+            serde_json::json!({
+                "content": [{ "type": "thinking", "thinking": "", "signature": "sig-1" }],
+                "stop_reason": "model_context_window_exceeded",
+                "usage": { "input_tokens": 8_000, "output_tokens": 500 }
+            }),
+        )]);
+        let mut handles = mock_handles(&telegram, &provider);
+        handles.dispatch = dummy_key_provider_dispatcher();
+        {
+            let mut model = test_model(WireFormat::Anthropic);
+            model.base_url = Some(provider.base_url().to_string());
+            let mut config = handles.config.lock().await;
+            config.models.insert("local".to_string(), model);
+            let mut rooms = handles.rooms.lock().await;
+            let room = rooms.get_or_default(42);
+            for turn in 1..=4 {
+                room.append_turn(
+                    WireFormat::Anthropic,
+                    compat_turn(&format!("q{turn}"), &format!("a{turn}")),
+                );
+            }
+        }
+
+        let carried = summarize_into_new_chat(42, &handles, &AtomicBool::new(false)).await;
+
+        assert_eq!(carried, Ok(false));
+        assert_eq!(provider.requests().len(), 1, "the model ran, so it cost");
+        let texts = sent_texts(&telegram);
+        assert_eq!(texts.len(), 1);
+        assert!(
+            texts[0].contains("continues unchanged")
+                && texts[0].ends_with("Tokens 8k in · 500 out · no price set"),
+            "{texts:?}"
+        );
+        let rooms = handles.rooms.lock().await;
+        let room = rooms.get(42).unwrap();
+        assert_eq!(room.turn_count(), 4);
+        assert!(room.at_limit, "the next summary leaves room for the notes");
+        assert_eq!(room.cost.output_tokens, 500);
+    }
+
+    #[tokio::test]
+    async fn a_summary_counts_every_answered_request_of_a_part_that_failed() {
+        let calls = |calls: &[&str]| {
+            let item = serde_json::json!({ "round": 1 });
+            Ok(main_reply("", item, 1_000, 20, calls))
+        };
+        let refused_later = vec![calls(&["prices"]), Err(too_long())];
+        let mut unreported = main_reply("", serde_json::json!({}), 0, 0, &["prices"]);
+        unreported.usage = None;
+        let cut_off = || {
+            let mut answer = model_answer("Half", 1_000, 20).unwrap();
+            answer.incomplete = true;
+            answer
+        };
+        for (answers, line) in [
+            (refused_later, "Tokens 1k in · 20 out · no price set"),
+            (
+                vec![calls(&["prices"]), Ok(cut_off())],
+                "Tokens 2k in · 40 out · no price set",
+            ),
+            (
+                vec![Ok(unreported), Ok(cut_off())],
+                "Tokens ≥ 1k in · ≥ 20 out · no price set",
+            ),
+        ] {
+            let telegram = telegram_mock();
+            let requests = answers.len();
+            let (handles, sent) = scripted_handles(&telegram, answers);
+            fill_chat(&handles, &[1_000, 2_000, 3_000, 4_000]).await;
+
+            let carried = summarize_into_new_chat(42, &handles, &AtomicBool::new(false)).await;
+
+            assert_eq!(carried, Ok(false));
+            assert_eq!(sent.lock().unwrap().len(), requests, "nothing goes again");
+            let texts = sent_texts(&telegram);
+            assert!(texts[0].ends_with(line), "{line}: {texts:?}");
+            let rooms = handles.rooms.lock().await;
+            assert_eq!(rooms.get(42).unwrap().turn_count(), 4, "{line}");
         }
     }
 
@@ -12021,6 +12095,17 @@ mod tests {
     #[tokio::test]
     async fn incomplete_summary_keeps_conversation_intact_across_providers() {
         let expected_cutoff_reply = summary::incomplete_reply();
+        let used = |before: cost::ChatCost, usage: Option<(u64, u64)>| {
+            let usage = usage.map(|(input_tokens, output_tokens)| tellm_core::Usage {
+                input_tokens,
+                output_tokens,
+                ..Default::default()
+            });
+            let mut after = before;
+            let model = test_model(WireFormat::Gemini);
+            after.record(&cost::ReplyCost::for_summary(&[usage], &model));
+            after
+        };
         let initial_reply_cost = cost::ReplyCost::new(
             Some(tellm_core::Usage {
                 input_tokens: 100,
@@ -12115,7 +12200,7 @@ mod tests {
                 "content": [{ "type": "text", "text": "Remembered." }]
             }),
         ];
-        let cost_before = {
+        let mut cost_before = {
             let mut rooms = handles.rooms.lock().await;
             let room = rooms.get_or_default(42);
             room.append_turn(WireFormat::Gemini, existing_turn.clone());
@@ -12124,7 +12209,8 @@ mod tests {
         };
         let cancelled = AtomicBool::new(false);
 
-        // Incomplete image-only summary: must hit mock once, notify cutoff, and keep history + cost.
+        // Incomplete image-only summary: must hit mock once, notify cutoff, keep
+        // the history and count what it used.
         handle_allowed_message(42, text_message("/summary"), &handles, &cancelled)
             .await
             .unwrap();
@@ -12141,14 +12227,12 @@ mod tests {
                 room.summary, None,
                 "cutoff notice must not become room summary"
             );
-            assert_eq!(
-                room.cost, cost_before,
-                "incomplete image summary must leave room cost unchanged"
-            );
+            cost_before = used(cost_before, Some((50, 20)));
+            assert_eq!(room.cost, cost_before);
         }
         assert_eq!(
             sent_texts(&telegram).last().unwrap(),
-            &expected_cutoff_reply,
+            &format!("{expected_cutoff_reply}\n\nTokens 50 in · 20 out · no price set"),
             "user must be told the summary was cut off and the conversation continues unchanged"
         );
         let cutoff_notice = sent_texts(&telegram).last().unwrap().clone();
@@ -12161,7 +12245,7 @@ mod tests {
             "incomplete summary notice must explain intact history and manual retry cost/quota: {cutoff_notice}"
         );
 
-        // Incomplete text summary: must hit mock once more, notify cutoff, and keep history + cost.
+        // Incomplete text summary: the same with one more request.
         handle_allowed_message(42, text_message("/summary"), &handles, &cancelled)
             .await
             .unwrap();
@@ -12175,14 +12259,11 @@ mod tests {
                 "incomplete text summary must not clear original history"
             );
             assert_eq!(room.summary, None);
-            assert_eq!(
-                room.cost, cost_before,
-                "incomplete text summary must leave room cost unchanged"
-            );
+            assert_eq!(room.cost, used(cost_before, Some((60, 25))));
         }
         assert_eq!(
             sent_texts(&telegram).last().unwrap(),
-            &expected_cutoff_reply,
+            &format!("{expected_cutoff_reply}\n\nTokens 60 in · 25 out · no price set"),
             "user must receive the specific cutoff notice on incomplete text summary"
         );
 
@@ -12294,8 +12375,10 @@ mod tests {
                 "{label}: mock provider must receive the summary request (not fail before dispatch)"
             );
             assert_eq!(
-                sent_texts(&tg).last().map(String::as_str),
-                Some(expected_cutoff_reply.as_str()),
+                sent_texts(&tg).last(),
+                Some(&format!(
+                    "{expected_cutoff_reply}\n\nCost unknown: the provider reported no usage"
+                )),
                 "{label}: user must receive the specific incomplete-summary cutoff notice"
             );
             let rooms = h.rooms.lock().await;
@@ -12309,10 +12392,7 @@ mod tests {
                 room.summary, None,
                 "{label}: incomplete summary must not set room.summary"
             );
-            assert_eq!(
-                room.cost, case_cost_before,
-                "{label}: failed incomplete summary must leave chat cost unchanged"
-            );
+            assert_eq!(room.cost, used(case_cost_before, None), "{label}");
         }
 
         // 3. Unrelated provider failure (HTTP 500) keeps failed_reply wording
@@ -12485,9 +12565,11 @@ mod tests {
                 "{label}: history must stay intact"
             );
             assert_eq!(room.summary, None, "{label}: summary must stay unset");
+            assert_eq!(room.cost.replies, cost_before.replies + 1, "{label}");
             assert_eq!(
-                room.cost, cost_before,
-                "{label}: failed summary must leave room cost unchanged"
+                (room.cost.usd(), room.cost.costed_replies),
+                (cost_before.usd(), cost_before.costed_replies),
+                "{label}: what it cost is unknown, so the total is a lower bound now"
             );
         }
     }

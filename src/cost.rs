@@ -34,15 +34,33 @@ pub(crate) enum CostSource {
 pub(crate) struct ReplyCost {
     /// The conversation model's usage, summed over the requests of the turn.
     pub(crate) usage: Option<Usage>,
+    /// Whether one of the requests reported nothing, so that `usage` and what
+    /// is priced from it are lower bounds.
+    pub(crate) partial: bool,
     /// API spend and its source. Unavailable for plan replies.
     pub(crate) cost: Option<(f64, CostSource)>,
+    /// What a plan reply would have cost through the API.
+    equivalent: plan::Equivalent,
     /// What the turn's research calls used, when it made any.
     pub(crate) research: Option<ResearchCost>,
 }
 
 impl ReplyCost {
     pub(crate) fn for_response(response: &ChatResponse, model: &ModelConfig) -> Self {
-        Self::for_requests(response.usage, response.billable_usages(), model)
+        Self::for_requests(response.usage, &response.billable_usages(), model)
+    }
+
+    /// What a summary used: every request its model answered, also when the
+    /// reply was no use. One that reported nothing leaves the rest a lower
+    /// bound.
+    pub(crate) fn for_summary(answered: &[Option<Usage>], model: &ModelConfig) -> Self {
+        let known = answered.iter().copied().filter(Option::is_some);
+        let known = known.collect::<Vec<_>>();
+        let (usage, requests) = Usage::of_requests(&known);
+        Self {
+            partial: !known.is_empty() && known.len() < answered.len(),
+            ..Self::for_requests(usage, &requests, model)
+        }
     }
 
     #[cfg(test)]
@@ -55,17 +73,20 @@ impl ReplyCost {
         requests: &[Usage],
         model: &ModelConfig,
     ) -> Self {
-        match model.auth {
-            ModelAuth::ApiKey => Self {
-                usage,
-                cost: priced_requests(usage, requests, model.price.as_ref()),
-                research: None,
-            },
-            ModelAuth::ChatGpt => Self {
-                usage,
-                cost: None,
-                research: None,
-            },
+        let price = model.price.as_ref();
+        let (cost, equivalent) = match model.auth {
+            ModelAuth::ApiKey => (
+                priced_requests(usage, requests, price),
+                plan::Equivalent::default(),
+            ),
+            ModelAuth::ChatGpt => (None, plan::Equivalent::of(usage, requests, price)),
+        };
+        Self {
+            usage,
+            partial: false,
+            cost,
+            equivalent,
+            research: None,
         }
     }
 
@@ -73,7 +94,9 @@ impl ReplyCost {
     pub(crate) fn new(usage: Option<Usage>, price: Option<&ModelPrice>) -> Self {
         Self {
             usage,
+            partial: false,
             cost: priced(usage, price),
+            equivalent: plan::Equivalent::default(),
             research: None,
         }
     }
@@ -85,7 +108,7 @@ impl ReplyCost {
 
     /// The whole turn's cost, research included, when every part is known.
     fn total(&self) -> Option<(f64, CostSource)> {
-        let (usd, source) = self.cost?;
+        let (usd, source) = self.cost.filter(|_| !self.partial)?;
         match self.research {
             None => Some((usd, source)),
             Some(research) => {
@@ -238,19 +261,23 @@ fn priced_requests(
     price: Option<&ModelPrice>,
 ) -> Option<(f64, CostSource)> {
     let summary_usage = summary_usage?;
-    let slice = if requests.is_empty() {
-        std::slice::from_ref(&summary_usage)
-    } else {
-        requests
-    };
     let mut total_usd = 0.0;
     let mut source = CostSource::Reported;
-    for request in slice {
+    for request in each_request(&summary_usage, requests) {
         let (usd, req_source) = priced_request(request, price)?;
         total_usd += usd;
         source = combined(source, req_source);
     }
     Some((total_usd, source))
+}
+
+/// The requests behind a reply's usage. An empty list stands for one.
+fn each_request<'a>(usage: &'a Usage, requests: &'a [Usage]) -> &'a [Usage] {
+    if requests.is_empty() {
+        std::slice::from_ref(usage)
+    } else {
+        requests
+    }
 }
 
 fn combined(left: CostSource, right: CostSource) -> CostSource {
@@ -305,7 +332,7 @@ impl ChatCost {
     ) -> Option<String> {
         self.record(reply);
         if model.auth == ModelAuth::ChatGpt {
-            let estimate = self.plan.record(model.price.as_ref(), reply.usage);
+            let estimate = self.plan.record(reply);
             shown.then(|| plan::footer(self, reply.usage, estimate))
         } else {
             shown.then(|| cost_line(reply, self, context, model.summary_token_threshold()))
@@ -398,8 +425,9 @@ pub(crate) fn cost_line(
     };
     let mut line = match reply.cost {
         None => {
+            let least = if reply.partial { "≥ " } else { "" };
             let mut line = format!(
-                "Tokens {} in · {} out · no price set",
+                "Tokens {least}{} in · {least}{} out · no price set",
                 format_tokens(usage.total_input_tokens()),
                 format_tokens(usage.output_tokens),
             );
@@ -1234,6 +1262,49 @@ mod tests {
         );
         assert!(detail.contains("2 other web actions"), "{detail}");
         assert!(detail.contains("10k cache writes"), "{detail}");
+
+        // A summary in two parts: each request keeps its own rate, and one
+        // that reported nothing leaves the totals partial.
+        let part = Some(usage(200_000, 0, 1_000, 0));
+        let mut chat = ChatCost::default();
+        for (answered, line) in [
+            (vec![part, part], "API equivalent ≈ $3.28 this reply"),
+            (vec![part, None], "(1 of 2 replies)"),
+        ] {
+            let reply = ReplyCost::for_summary(&answered, &model);
+            let footer = chat.record_reply(&reply, &model, true, None).unwrap();
+            assert!(footer.contains(line), "{footer}");
+        }
+    }
+
+    #[test]
+    fn a_summarys_cost_is_a_lower_bound_when_a_request_reported_nothing() {
+        let mut model = ModelConfig {
+            price: Some(sol_price()),
+            ..toml::from_str("wire_format = \"responses\"\nmodel_name = \"m\"").unwrap()
+        };
+        let part = Some(usage(100_000, 0, 1_000, 0));
+        let line = |answered: &[Option<Usage>], model: &ModelConfig| {
+            let mut chat = ChatCost::default();
+            let reply = ReplyCost::for_summary(answered, model);
+            chat.record_reply(&reply, model, true, None).unwrap()
+        };
+        let full = line(&[part], &model);
+        let at_least = line(&[None, part], &model);
+        let amount = full
+            .strip_prefix("Cost ≈ ")
+            .and_then(|rest| rest.split_once(' '))
+            .unwrap()
+            .0;
+        assert_eq!(at_least, format!("Cost ≥ {amount} · this chat ≥ {amount}"));
+        assert_eq!(line(&[None], &model), UNKNOWN_COST_LINE);
+        model.price = None;
+        let at_least = line(&[part, None], &model);
+        assert_eq!(at_least, "Tokens ≥ 100k in · ≥ 1k out · no price set");
+        assert_eq!(
+            without_cost_line(&format!("Notes.\n\n{at_least}")),
+            "Notes."
+        );
     }
 
     #[test]

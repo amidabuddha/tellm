@@ -367,6 +367,13 @@ Notes:
   becomes `ProviderError::ContextWindowExceeded`: the chat's error reply
   suggests `/summary`, and a summary request goes out again with the older
   half of its turns (§ Summaries).
+- An error is told apart by whether the model had run. A request turned down by
+  an HTTP error status cost nothing. A reply that arrived but is no use (a
+  refusal, one cut off before any text, one that broke off), or a later request
+  of the same reply that failed, was probably billed: it becomes
+  `ProviderError::AfterAnswers`, which holds the error and what each answered
+  request reported. tellm never sends such a request again on its own, not even
+  a smaller one.
 - A reply with neither text nor an image is a failed turn in every wire
   format: nothing is stored and the chat gets an error. Stored, it would be
   replayed as a question without a visible answer, and a reasoning-only turn
@@ -706,7 +713,10 @@ calls a billing API and never fetches prices.
   summarizes, and the conversation that carries it starts at zero. The total starts over with the conversation: `/new`, `/model`,
   `/role`, `/mode message`, and the terminal `reset`. A failed reply is not
   counted even though the provider may have billed it, so the provider's own
-  billing stays the source of truth.
+  billing stays the source of truth. A summary is counted in full, since it can
+  take more than one request: every request its model answered, also when the
+  reply was no use. One that reported no usage makes the line a lower bound
+  (`≥`).
 - A research turn (§ Research) adds the research model's share: its usage
   priced with its own `price` table, shown beside the amount, for example
   `Cost ≈ $0.062 (2 searches, research ≈ $0.033)`. The searches count both
@@ -803,14 +813,16 @@ calls a billing API and never fetches prices.
   quarter of a small one) if that is more. A second request then goes on where
   the first one stopped, with the first notes in its system prompt; a turn too
   large for that room goes alone. There are at most two, and no turn is sent in
-  both. If a request is over the window all the same, the older half of its
-  turns goes first.
+  both. If the provider turns the input down as over the window all the same,
+  which costs nothing, the older half of its turns goes next. After any other
+  failure, a reply that filled the window included, only the user sends the
+  summary again.
 - The notes of each request replace the turns they cover at once. When the
   second one fails, the chat goes on with the first notes and everything after
   them, says so, and `/summary` goes on from there.
-- The summary is the old conversation's last reply: what its requests cost
-  joins that conversation's total and gets the usual cost line, without a chat
-  size, but it is not stored as a turn. The room keeps the notes in memory
+- The summary is the old conversation's last reply: what its requests cost,
+  failed ones included, joins that conversation's total and gets the usual cost
+  line, without a chat size, but it is not stored as a turn. The room keeps the notes in memory
   only, like the conversation. The kept turns now follow a different history,
   so they go through their wire-format crate (§ Opaque provider state).
 - The new conversation's system prompt is the role, the memory block as of its
@@ -826,7 +838,7 @@ calls a billing API and never fetches prices.
   request is sent at most twice.
 - A chat without history, or in message mode, has nothing to summarize and
   is told so. A failed summary request, or a reply without text, leaves the
-  conversation unchanged, and the chat says so.
+  conversation unchanged, and the chat says so, with what it cost.
 - Budget: after each committed chat-mode reply the room records the
   conversation's size, that reply's input tokens in every bucket (ordinary,
   cache reads, cache writes) plus its output tokens, as the provider

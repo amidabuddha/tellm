@@ -223,6 +223,20 @@ fn build_http_client(request_timeout: Duration) -> reqwest::Client {
 
 impl Provider for Responses {
     async fn chat(&self, request: &ChatRequest) -> Result<ChatResponse, ProviderError> {
+        let mut answered = Vec::new();
+        let reply = self.reply(request, &mut answered).await;
+        reply.map_err(|error| error.after_answers(answered))
+    }
+}
+
+impl Responses {
+    /// Asks for one reply. `answered` gets its usage once the model has
+    /// answered, also when the reply then fails.
+    async fn reply(
+        &self,
+        request: &ChatRequest,
+        answered: &mut Vec<Option<Usage>>,
+    ) -> Result<ChatResponse, ProviderError> {
         let is_xai = self.is_xai_request(request);
         let is_meta = self.is_meta_model_api_request(request);
         if is_xai && request.image_generation {
@@ -314,6 +328,8 @@ impl Provider for Responses {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        let usage = responses_usage(&response_body, &output, !is_xai && !is_meta);
+        answered.push(usage);
 
         if let Some(refusal) = extract_refusal(&output) {
             return Err(ProviderError::Refusal(refusal));
@@ -341,7 +357,6 @@ impl Provider for Responses {
             incomplete = true;
             text.push_str(note);
         }
-        let usage = responses_usage(&response_body, &output, !is_xai && !is_meta);
         let mut turn_items = Vec::with_capacity(1 + call_outputs.len() + output.len());
         turn_items.extend(user_message);
         turn_items.extend(call_outputs);
@@ -1075,8 +1090,11 @@ impl PlanStream {
                 Some(Ok(response))
             }
             Some("response.failed") => {
-                let error = payload.pointer("/response/error").unwrap_or(&Value::Null);
-                Some(Err(plan_error(200, error)))
+                let response = payload.get("response").unwrap_or(&Value::Null);
+                let error = response.get("error").unwrap_or(&Value::Null);
+                let usage = responses_usage(response, &self.items, true);
+                let answered = usage.map(Some).into_iter().collect();
+                Some(Err(plan_error(200, error).after_answers(answered)))
             }
             Some("error") => Some(Err(plan_error(200, &payload))),
             _ => None,

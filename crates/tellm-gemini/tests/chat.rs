@@ -446,7 +446,7 @@ async fn non_completed_status_is_reported_unsupported() {
     let error = client(&mock).chat(&request()).await.unwrap_err();
 
     assert!(
-        matches!(error, ProviderError::Unsupported(message) if message.contains("requires_action"))
+        matches!(error.cause(), ProviderError::Unsupported(message) if message.contains("requires_action"))
     );
 }
 
@@ -1031,15 +1031,29 @@ async fn incomplete_reply_without_usable_content_is_an_api_error() {
             }),
             "Output token limit reached.",
         ),
+        (
+            "reported usage",
+            json!({
+                "status": "incomplete",
+                "steps": [],
+                "usage": { "total_input_tokens": 7, "total_thought_tokens": 65536 }
+            }),
+            INCOMPLETE_BEFORE_TEXT,
+        ),
     ];
 
     for (label, payload, expected_substring) in cases {
         let mock = MockGemini::start(vec![MockResponse::json(200, payload)]);
         let error = client(&mock).chat(&request()).await.unwrap_err();
         assert!(
-            matches!(&error, ProviderError::Api { status: 200, message } if message.contains(expected_substring)),
+            matches!(error.cause(), ProviderError::Api { status: 200, message } if message.contains(expected_substring)),
             "{label}: expected Api 200 containing {expected_substring:?}, got {error:?}"
         );
+        let ProviderError::AfterAnswers { usages, .. } = &error else {
+            panic!("{label}: the model ran: {error:?}");
+        };
+        let output = usages[0].map(|usage| usage.output_tokens);
+        assert_eq!(output, (label == "reported usage").then_some(65_536));
     }
 }
 
@@ -1064,7 +1078,7 @@ async fn failed_interaction_reports_api_error_or_safety_refusal() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&err, ProviderError::Api { status: 200, message }
+        matches!(err.cause(), ProviderError::Api { status: 200, message }
             if message.contains("failed") && message.contains("Backend execution failed.")),
         "{err:?}"
     );
@@ -1078,7 +1092,7 @@ async fn failed_interaction_reports_api_error_or_safety_refusal() {
         .await
         .unwrap_err();
     assert!(
-        matches!(&err, ProviderError::Api { status: 200, message } if message.contains("failed")),
+        matches!(err.cause(), ProviderError::Api { status: 200, message } if message.contains("failed")),
         "{err:?}"
     );
 
@@ -1107,7 +1121,7 @@ async fn failed_interaction_reports_api_error_or_safety_refusal() {
         )]);
         let err = client(&mock).chat(&request()).await.unwrap_err();
         assert!(
-            matches!(&err, ProviderError::Refusal(message) if message == "Response blocked by safety filter."),
+            matches!(err.cause(), ProviderError::Refusal(message) if message == "Response blocked by safety filter."),
             "{label}: expected Refusal, got {err:?}"
         );
     }
@@ -1129,7 +1143,7 @@ async fn cancelled_interaction_reports_api_error_not_unsupported() {
     let error = client(&mock).chat(&request()).await.unwrap_err();
 
     assert!(
-        matches!(&error, ProviderError::Api { status: 200, message } if message.contains("cancelled")),
+        matches!(error.cause(), ProviderError::Api { status: 200, message } if message.contains("cancelled")),
         "{error:?}"
     );
 }
@@ -1156,7 +1170,7 @@ async fn unsupported_follow_up_statuses_report_unsupported() {
         let mock = MockGemini::start(vec![MockResponse::json(200, payload)]);
         let error = client(&mock).chat(&request()).await.unwrap_err();
         assert!(
-            matches!(&error, ProviderError::Unsupported(message) if message.contains(&expected_status)),
+            matches!(error.cause(), ProviderError::Unsupported(message) if message.contains(&expected_status)),
             "status {expected_status}: expected Unsupported, got {error:?}"
         );
     }

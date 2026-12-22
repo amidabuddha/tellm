@@ -449,7 +449,7 @@ async fn refusal_content_returns_refusal_error() {
     let error = client(&mock).chat(&req).await.unwrap_err();
 
     assert!(
-        matches!(error, ProviderError::Refusal(message) if message == "I can't help with that.")
+        matches!(error.cause(), ProviderError::Refusal(message) if message == "I can't help with that.")
     );
 }
 
@@ -494,9 +494,14 @@ async fn incomplete_reply_at_the_output_limit_is_marked_as_cut_off() {
 
 #[tokio::test]
 async fn incomplete_reply_with_only_reasoning_is_an_error() {
-    let mock = MockOpenAi::start(vec![incomplete(
-        "max_output_tokens",
-        json!([{ "type": "reasoning", "id": "rs_1", "summary": [] }]),
+    let mock = MockOpenAi::start(vec![MockResponse::json(
+        200,
+        json!({
+            "status": "incomplete",
+            "incomplete_details": { "reason": "max_output_tokens" },
+            "output": [{ "type": "reasoning", "id": "rs_1", "summary": [] }],
+            "usage": { "input_tokens": 50, "output_tokens": 128_000 }
+        }),
     )]);
     let mut req = request();
     req.image_generation = false;
@@ -504,9 +509,13 @@ async fn incomplete_reply_with_only_reasoning_is_an_error() {
     let error = client(&mock).chat(&req).await.unwrap_err();
 
     assert!(
-        matches!(&error, ProviderError::Api { status: 200, message } if message == OUTPUT_LIMIT_BEFORE_TEXT),
+        matches!(error.cause(), ProviderError::Api { status: 200, message } if message == OUTPUT_LIMIT_BEFORE_TEXT),
         "{error:?}"
     );
+    let ProviderError::AfterAnswers { usages, .. } = &error else {
+        panic!("the model ran: {error:?}");
+    };
+    assert_eq!(usages[0].unwrap().output_tokens, 128_000);
 }
 
 #[tokio::test]
@@ -529,7 +538,7 @@ async fn incomplete_reply_stopped_by_the_content_filter_is_a_refusal() {
     let error = client(&mock).chat(&req).await.unwrap_err();
 
     assert!(
-        matches!(&error, ProviderError::Refusal(message) if message == CONTENT_FILTER_REFUSAL),
+        matches!(error.cause(), ProviderError::Refusal(message) if message == CONTENT_FILTER_REFUSAL),
         "{error:?}"
     );
 }
@@ -1134,7 +1143,7 @@ async fn an_unfinished_reply_holding_a_call_is_an_error() {
     let error = client(&mock).chat(&research_request()).await.unwrap_err();
 
     assert!(
-        matches!(&error, ProviderError::Api { message, .. } if message.contains("calling research")),
+        matches!(error.cause(), ProviderError::Api { message, .. } if message.contains("calling research")),
         "{error:?}"
     );
 }
@@ -1149,7 +1158,7 @@ async fn a_call_without_a_call_id_is_an_error() {
     let error = client(&mock).chat(&research_request()).await.unwrap_err();
 
     assert!(
-        matches!(&error, ProviderError::Api { message, .. } if message.contains("call_id")),
+        matches!(error.cause(), ProviderError::Api { message, .. } if message.contains("call_id")),
         "{error:?}"
     );
 }

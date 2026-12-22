@@ -258,6 +258,20 @@ pub fn request_timeout_for(base: Duration, max_tokens: u32) -> Duration {
 
 impl Provider for Anthropic {
     async fn chat(&self, request: &ChatRequest) -> Result<ChatResponse, ProviderError> {
+        let mut answered = Vec::new();
+        let reply = self.reply(request, &mut answered).await;
+        reply.map_err(|error| error.after_answers(answered))
+    }
+}
+
+impl Anthropic {
+    /// Asks for one reply. `answered` gets the usage of each request the
+    /// model answered, also when the reply then fails.
+    async fn reply(
+        &self,
+        request: &ChatRequest,
+        answered: &mut Vec<Option<Usage>>,
+    ) -> Result<ChatResponse, ProviderError> {
         if request.image_generation {
             return Err(ProviderError::Unsupported(
                 "Anthropic Messages does not support image generation".to_string(),
@@ -280,9 +294,6 @@ impl Provider for Anthropic {
 
         let mut assistant_messages: Vec<Value> = Vec::new();
         let mut text_parts = Vec::new();
-        let mut usage: Option<Usage> = None;
-        let mut usage_known = true;
-        let mut request_usages: Vec<Usage> = Vec::new();
 
         for continuation in 0..=MAX_PAUSE_TURN_CONTINUATIONS {
             let mut messages: Vec<Outgoing> = request
@@ -307,16 +318,7 @@ impl Provider for Anthropic {
                     conversation: messages,
                 })
                 .await?;
-            match usage_from_response(&response_body) {
-                Some(request_usage) => {
-                    request_usages.push(request_usage);
-                    match usage.as_mut() {
-                        Some(total) => total.add(&request_usage),
-                        None => usage = Some(request_usage),
-                    }
-                }
-                None => usage_known = false,
-            }
+            answered.push(usage_from_response(&response_body));
 
             let stop_reason = response_body
                 .get("stop_reason")
@@ -406,12 +408,8 @@ impl Provider for Anthropic {
                     text: text_parts.join(""),
                     images: Vec::new(),
                     turn_items,
-                    usage: usage.filter(|_| usage_known),
-                    request_usages: if usage_known {
-                        request_usages
-                    } else {
-                        Vec::new()
-                    },
+                    usage: Usage::of_requests(answered).0,
+                    request_usages: std::mem::take(answered),
                     research_calls: calls,
                     incomplete: false,
                 });
@@ -444,12 +442,8 @@ impl Provider for Anthropic {
                 text,
                 images: Vec::<GeneratedImage>::new(),
                 turn_items,
-                usage: usage.filter(|_| usage_known),
-                request_usages: if usage_known {
-                    request_usages
-                } else {
-                    Vec::new()
-                },
+                usage: Usage::of_requests(answered).0,
+                request_usages: std::mem::take(answered),
                 research_calls: Vec::new(),
                 incomplete: cut_off || context_full,
             });

@@ -118,6 +118,20 @@ impl Compat {
 
 impl Provider for Compat {
     async fn chat(&self, request: &ChatRequest) -> Result<ChatResponse, ProviderError> {
+        let mut answered = Vec::new();
+        let reply = self.reply(request, &mut answered).await;
+        reply.map_err(|error| error.after_answers(answered))
+    }
+}
+
+impl Compat {
+    /// Asks for one reply. `answered` gets its usage once the model has
+    /// answered, also when the reply then fails.
+    async fn reply(
+        &self,
+        request: &ChatRequest,
+        answered: &mut Vec<Option<Usage>>,
+    ) -> Result<ChatResponse, ProviderError> {
         validate_supported(request)?;
 
         let user_message = user_message(&request.input);
@@ -143,6 +157,11 @@ impl Provider for Compat {
                     .collect(),
             })
             .await?;
+        let usage = usage_from_response(
+            &response_body,
+            is_openrouter_url(&self.chat_completions_url),
+        );
+        answered.push(usage);
         // Checked 2026-11-27 against openrouter.ai (API errors): a provider
         // that fails after the headers went out yields a 200 whose body holds
         // only an `error` object and no `choices`, and one that fails partway
@@ -204,10 +223,6 @@ impl Provider for Compat {
             incomplete = true;
             text.push_str(CUT_OFF_NOTE);
         }
-        let usage = usage_from_response(
-            &response_body,
-            is_openrouter_url(&self.chat_completions_url),
-        );
         Ok(ChatResponse {
             text,
             images: Vec::<GeneratedImage>::new(),

@@ -2,16 +2,39 @@
 //! spend, including when a plan model does research for an API model.
 
 use super::{
-    ChatCost, ChatSize, ModelPrice, NANO_USD_PER_DOLLAR, Usage, format_tokens, format_usd,
-    nano_usd, plural, searches, token_breakdown,
+    ChatCost, ChatSize, ModelPrice, NANO_USD_PER_DOLLAR, ReplyCost, Usage, each_request,
+    format_tokens, format_usd, nano_usd, plural, searches, token_breakdown,
 };
 use tellm_openai::chatgpt::USAGE_SETTINGS_URL;
 
-// A plan reply is one Responses request. Apply the configured rates to
-// each reply separately, so a busy chat never crosses a price tier just
-// because it has accumulated a lot of usage. The optional tier in the
-// README matches the standard API rates checked 2026-12-16 against
-// developers.openai.com/api/docs/models/gpt-6.3-astra and API pricing.
+/// What a reply's requests would have cost through the API.
+// The rates apply to each request separately, so neither a summary in two
+// parts nor a busy chat crosses a price tier just because its usage adds up.
+// The optional tier in the README matches the standard API rates checked
+// 2026-12-16 against developers.openai.com/api/docs/models/gpt-6.3-astra and
+// API pricing.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct Equivalent {
+    usd: Option<f64>,
+    long_requests: u64,
+}
+
+impl Equivalent {
+    pub(super) fn of(usage: Option<Usage>, requests: &[Usage], price: Option<&ModelPrice>) -> Self {
+        let (Some(usage), Some(price)) = (usage, price) else {
+            return Self::default();
+        };
+        let requests = each_request(&usage, requests);
+        let long = requests
+            .iter()
+            .filter(|usage| price.long_context_for(usage).is_some());
+        Self {
+            usd: Some(requests.iter().map(|usage| price.cost_usd(usage)).sum()),
+            long_requests: long.count() as u64,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Comparison {
     reported: u64,
@@ -22,24 +45,20 @@ pub(super) struct Comparison {
 }
 
 impl Comparison {
-    pub(super) fn record(
-        &mut self,
-        price: Option<&ModelPrice>,
-        usage: Option<Usage>,
-    ) -> Option<f64> {
-        let usage = usage?;
-        self.reported = self.reported.saturating_add(1);
+    pub(super) fn record(&mut self, reply: &ReplyCost) -> Option<f64> {
+        let usage = reply.usage?;
+        // One that reported only a part of its usage leaves the totals partial.
+        self.reported = self.reported.saturating_add(u64::from(!reply.partial));
         self.other_web_actions = self
             .other_web_actions
             .saturating_add(usage.other_web_actions);
         if usage.cached_input_tokens > 0 {
             self.cache_hits = self.cache_hits.saturating_add(1);
         }
-        let price = price?;
-        let usd = price.cost_usd(&usage);
-        if price.long_context_for(&usage).is_some() {
-            self.long_requests = self.long_requests.saturating_add(1);
-        }
+        let usd = reply.equivalent.usd?;
+        self.long_requests = self
+            .long_requests
+            .saturating_add(reply.equivalent.long_requests);
         self.nano_usd = Some(self.nano_usd.unwrap_or(0).saturating_add(nano_usd(usd)));
         Some(usd)
     }

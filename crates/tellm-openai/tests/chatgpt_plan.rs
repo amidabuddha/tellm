@@ -231,6 +231,34 @@ async fn a_usage_limit_mid_stream_is_a_usage_limit_error() {
 }
 
 #[tokio::test]
+async fn a_reply_that_fails_mid_stream_keeps_the_usage_it_reported() {
+    let failed = |usage: Value| {
+        stream_response(&[json!({
+            "type": "response.failed",
+            "response": {
+                "status": "failed",
+                "error": { "code": "server_error", "message": "boom" },
+                "usage": usage
+            }
+        })])
+    };
+    let server = MockHttpServer::start(vec![
+        failed(json!({ "input_tokens": 70, "output_tokens": 5 })),
+        failed(Value::Null),
+    ]);
+    let client = plan(&server);
+
+    let error = client.chat(&request()).await.unwrap_err();
+    let ProviderError::AfterAnswers { usages, .. } = &error else {
+        panic!("the reply reported usage: {error:?}");
+    };
+    assert_eq!(usages[0].unwrap().output_tokens, 5);
+
+    let error = client.chat(&request()).await.unwrap_err();
+    assert!(matches!(error, ProviderError::Api { .. }), "{error:?}");
+}
+
+#[tokio::test]
 async fn a_usage_limit_before_the_stream_is_a_usage_limit_error() {
     let server = MockHttpServer::start(vec![MockResponse::json(
         429,
