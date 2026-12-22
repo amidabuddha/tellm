@@ -466,7 +466,7 @@ On other routes a reply ends with a line such as
   For other providers tellm multiplies the token counts by the model's price
   table.
 - **This chat:** everything since the conversation started. It starts over with
-  `/new`, `/model`, `/role` and `/mode message`.
+  `/new`, `/summary`, `/model`, `/role` and `/mode message`.
 - **Tokens:** the conversation's size against the model's `summary_tokens`
   threshold (150k by default). Reaching it makes a one-time offer to
   summarize the chat into a fresh one. After the model's own web search on

@@ -945,12 +945,12 @@ calls a billing API and never fetches prices.
   For local Ollama models, `ollama show` reports the model's maximum
   context length rather than what Ollama loads into memory; `ollama ps`
   shows the loaded window, which a `summary_tokens` value should stay below.
-- A summary that fails — including one the provider returned empty, stopped
-  at its output limit before producing any text, or marked `incomplete`
-  (cut off before finishing on any wire format) — leaves the original
-  conversation, history, and cost intact and tells the user so, without
-  making extra provider calls or storing a local cutoff notice as the next
-  conversation's summary. Both the incomplete-summary notice and the
+- A summary request that fails — including one the provider returned empty,
+  stopped at its output limit before producing any text, or marked
+  `incomplete` (cut off before finishing on any wire format) — leaves the
+  conversation as it was and tells the user so, without making extra provider
+  calls or storing a local cutoff notice as the next conversation's summary.
+  What it cost joins the total. Both the incomplete-summary notice and the
   generic summary failure notice (which preserves the provider diagnostic)
   explain that running `/summary` again sends a new request that may incur
   another charge or use more plan quota.
