@@ -2283,20 +2283,24 @@ async fn outdated_choice(
 ) -> Option<String> {
     let mut rooms = handles.rooms.lock().await;
     let room = rooms.get_or_default(chat_id);
-    let (command, loses) = match action {
+    let chat = "the chat as it is";
+    let (command, loses, what) = match action {
         CommandAction::Forget { .. } => {
             return Some("This list is out of date. Send /forget for a new one.".to_string());
         }
-        CommandAction::SetModel { .. } => ("/model", room.has_conversation()),
+        CommandAction::SetModel { .. } => ("/model", room.has_conversation(), chat),
         CommandAction::SetMode {
             mode: ChatMode::Message,
-        } => ("/mode", room.has_conversation()),
-        CommandAction::SetRole { role: None } => ("/role", true),
+        } => ("/mode", room.has_conversation(), chat),
+        // Another role may be set by now, with or without a conversation.
+        CommandAction::SetRole { role: None } => {
+            ("/role", true, "the role and the chat as they are")
+        }
         _ => return None,
     };
     (loses && !room.is_current_menu(menu_id)).then(|| {
         format!(
-            "This menu is from earlier, and this button would clear the chat as it is now. \
+            "This menu is from earlier, and this button would clear {what} now. \
              Send {command} for a new menu."
         )
     })
@@ -7677,10 +7681,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_menu_from_before_the_latest_answer_cannot_clear_the_chat() {
-        for (menu, choice, kept) in [
-            ("/model", "/model other", "Keeping other."),
-            ("/mode", "/mode message", "Keeping message mode."),
-            ("/role", "/role clear", "No role is set."),
+        let chat = "the chat as it is";
+        for (menu, choice, loses, kept) in [
+            ("/model", "/model other", chat, "Keeping other."),
+            ("/mode", "/mode message", chat, "Keeping message mode."),
+            (
+                "/role",
+                "/role clear",
+                "the role and the chat as they are",
+                "No role is set.",
+            ),
         ] {
             let telegram = telegram_mock_with_offer_ids(30);
             let provider = MockHttpServer::start(vec![completion("Yes.", 10, 5)]);
@@ -7700,8 +7710,8 @@ mod tests {
             let refused = serde_json::json!({
                 "callback_query_id": "query-7",
                 "text": format!(
-                    "This menu is from earlier, and this button would clear the chat as it is \
-                     now. Send {menu} for a new menu."
+                    "This menu is from earlier, and this button would clear {loses} now. \
+                     Send {menu} for a new menu."
                 ),
                 "show_alert": true
             });
