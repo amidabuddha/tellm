@@ -1,8 +1,9 @@
 //! Lifecycle management for the narrowly recognized local Ollama endpoint.
 //!
-//! This module owns all process-global Ollama state, readiness checks, model
-//! unload requests, and tellm-started child cleanup. The runtime only decides
-//! when those operations belong in a chat or shutdown flow.
+//! This module owns all process-global Ollama state, readiness checks,
+//! loading a model to read its window, model unload requests, and
+//! tellm-started child cleanup. The runtime only decides when those operations
+//! belong in a chat or shutdown flow.
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
@@ -11,9 +12,14 @@ use std::process::{Child, Command as ProcessCommand, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use serde_json::{Value, json};
+use tellm_compat::PROVIDER_REQUEST_TIMEOUT;
+use tellm_core::ChatResponse;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::spawn_blocking;
 use tokio::time::{Instant as TokioInstant, sleep};
+
+use crate::window::{Window, text_tokens};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 const START_WAIT: Duration = Duration::from_secs(15);
@@ -235,6 +241,103 @@ async fn require_vision_at(show_url: &str, model: &str) -> Result<(), String> {
          (reported capabilities: {reported}); choose a model whose `ollama show` output includes \
          `vision`"
     ))
+}
+
+/// The window Ollama runs a local model with. A model that isn't loaded gets
+/// loaded for it, as the chat request after this would do anyway: how large
+/// the window is depends on the free memory at that moment. `None` when there
+/// is nothing to compare a request with (see [`window_at`]), and for a model
+/// that Ollama runs in its cloud, where loading it would be a paid request.
+pub(crate) async fn loaded_window(base_url: &str, model: &str) -> Result<Option<Window>, String> {
+    let Some(addr) = local_addr(base_url).filter(|_| !runs_in_the_cloud(model)) else {
+        return Ok(None);
+    };
+    ensure_ready(base_url).await?;
+    remember_model(base_url, model);
+    window_at(&format!("http://{addr}"), model).await
+}
+
+/// Whether a model's tag names a cloud model. Checked 2026-12-22 against
+/// docs.ollama.com/cloud and Ollama's source (internal/modelref).
+fn runs_in_the_cloud(model: &str) -> bool {
+    let tag = model.rsplit_once(':').map(|(_, tag)| tag.to_lowercase());
+    tag.is_some_and(|tag| tag == "cloud" || tag.ends_with("-cloud") && !tag.contains('/'))
+}
+
+/// Loads `model` and reads the window it got. Checked 2026-12-22 against
+/// docs.ollama.com (api/generate and the FAQ for loading a model, api/ps)
+/// and the source of Ollama 0.40.25: a chat-completions request can't set the
+/// window, so it uses the one a plain load gets. The models Ollama runs with
+/// MLX (`safetensors`) are never cut, and `context_length` is only advice
+/// for them.
+async fn window_at(server: &str, model: &str) -> Result<Option<Window>, String> {
+    let loading = |error| format!("local Ollama could not load {model:?}: {error}");
+    let loaded = model_info_http()
+        .post(format!("{server}/api/generate"))
+        .timeout(PROVIDER_REQUEST_TIMEOUT)
+        .json(&json!({ "model": model }))
+        .send()
+        .await
+        .map_err(loading)?;
+    if !loaded.status().is_success() {
+        // The chat request reports it in its own words.
+        return Ok(None);
+    }
+    loaded.bytes().await.map_err(loading)?;
+
+    let running = model_info_http().get(format!("{server}/api/ps"));
+    let running = match running.send().await {
+        Ok(running) => running.json::<Value>().await.ok(),
+        Err(_) => None,
+    };
+    let entry = running
+        .as_ref()
+        .and_then(|running| running["models"].as_array())
+        .and_then(|models| {
+            models.iter().find(|entry| {
+                let name = entry["model"].as_str().or(entry["name"].as_str());
+                name.is_some_and(|name| is_same_model(name, model))
+            })
+        });
+    let window = entry
+        .filter(|entry| entry["details"]["format"] != "safetensors")
+        .and_then(|entry| entry["context_length"].as_u64())
+        .filter(|tokens| *tokens > 0);
+    if window.is_none() {
+        log::debug!(target: "tellm::ollama", "no window to go by model={model:?}");
+    }
+    Ok(window.map(Window::cutting))
+}
+
+/// Ollama lists a model with its tag, which is `latest` where a name has none.
+fn is_same_model(listed: &str, model: &str) -> bool {
+    let [listed, model] = [listed, model].map(|name| {
+        let name = name.to_lowercase();
+        name.strip_suffix(":latest")
+            .map(str::to_string)
+            .unwrap_or(name)
+    });
+    listed == model
+}
+
+/// Sizes the conversation after a local model's reply without its thinking,
+/// which the reply's tokens include. Most of Ollama's templates leave earlier
+/// thinking out of the next prompt (checked 2026-12-22 in the source of
+/// Ollama 0.40.25, model/renderers). With the few that repeat it, the next
+/// reply measures it.
+pub(crate) fn leave_out_thinking(response: &mut ChatResponse) {
+    let thinks = |item: &Value| {
+        let thinking = item["reasoning"].as_str();
+        thinking.is_some_and(|thinking| !thinking.is_empty())
+    };
+    if !response.turn_items.iter().any(thinks) {
+        return;
+    }
+    let answer = text_tokens(&response.text);
+    if let Some(usage) = &mut response.usage {
+        let input = usage.context_size() - usage.output_tokens;
+        usage.context_tokens = Some(input + usage.output_tokens.min(answer));
+    }
 }
 
 fn model_info_http() -> &'static reqwest::Client {
@@ -785,6 +888,117 @@ mod tests {
             assert_eq!(request.method, "POST");
             assert_eq!(request.path, "/api/show");
             assert_eq!(request.json_body(), serde_json::json!({ "model": model }));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_that_is_not_loaded_is_loaded_to_read_its_window() {
+        let entry = |name: &str, format: &str, tokens: u64| {
+            serde_json::json!({
+                "name": name,
+                "model": name,
+                "details": { "format": format },
+                "context_length": tokens
+            })
+        };
+        let other = entry("qwen3:32b", "gguf", 262_144);
+        for (listed, window) in [
+            (
+                vec![other.clone(), entry("Gemma4:latest", "gguf", 4_096)],
+                Some(4_096),
+            ),
+            (vec![entry("gemma4:latest", "safetensors", 4_096)], None),
+            (vec![entry("gemma4:latest", "gguf", 0)], None),
+            (vec![entry("gemma4:31b", "gguf", 4_096), other], None),
+        ] {
+            let ollama = MockHttpServer::start(vec![
+                MockResponse::json(
+                    200,
+                    serde_json::json!({ "done": true, "done_reason": "load" }),
+                ),
+                MockResponse::json(200, serde_json::json!({ "models": listed })),
+            ]);
+
+            let found = window_at(ollama.base_url(), "gemma4").await;
+
+            assert_eq!(found, Ok(window.map(Window::cutting)), "{listed:?}");
+            let requests = ollama.requests();
+            let sent = requests
+                .iter()
+                .map(|request| (request.method.as_str(), request.path.as_str()));
+            assert_eq!(
+                sent.collect::<Vec<_>>(),
+                [("POST", "/api/generate"), ("GET", "/api/ps")]
+            );
+            assert_eq!(
+                requests[0].json_body(),
+                serde_json::json!({ "model": "gemma4" })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_ollama_cannot_load_is_left_to_the_chat_request() {
+        let ollama = MockHttpServer::start(vec![MockResponse::json(
+            404,
+            serde_json::json!({ "error": "model 'gemma4' not found" }),
+        )]);
+        let base_url = ollama.base_url().to_string();
+        assert_eq!(window_at(&base_url, "gemma4").await, Ok(None));
+        assert_eq!(ollama.requests().len(), 1);
+
+        drop(ollama);
+        let error = window_at(&base_url, "gemma4").await.unwrap_err();
+        assert!(
+            error.starts_with("local Ollama could not load \"gemma4\": "),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn cloud_models_are_known_by_their_tag() {
+        for name in ["glm-5.2:cloud", "gpt-oss:120b-cloud", "team/big:120B-Cloud"] {
+            assert!(runs_in_the_cloud(name), "{name}");
+        }
+        for name in [
+            "gemma4",
+            "gemma4:31b",
+            "cloud",
+            "cloud:latest",
+            "my-cloud",
+            "localhost:5000/team/my-cloud",
+        ] {
+            assert!(!runs_in_the_cloud(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn thinking_does_not_count_toward_the_next_prompt() {
+        let response = |reasoning: &str| {
+            let message = serde_json::json!({
+                "role": "assistant", "content": "Yes, it is.", "reasoning": reasoning
+            });
+            ChatResponse {
+                text: "Yes, it is.".to_string(),
+                images: Vec::new(),
+                turn_items: vec![message],
+                usage: Some(tellm_core::Usage {
+                    input_tokens: 1_000,
+                    cached_input_tokens: 500,
+                    output_tokens: 800,
+                    ..Default::default()
+                }),
+                request_usages: Vec::new(),
+                research_calls: Vec::new(),
+                incomplete: false,
+            }
+        };
+        for (reasoning, size) in [("Let me think.", 1_504), ("", 2_300)] {
+            let mut response = response(reasoning);
+            leave_out_thinking(&mut response);
+            let usage = response.usage.unwrap();
+            assert_eq!(usage.context_size(), size);
+            assert_eq!(usage.output_tokens, 800, "the reply's own count stays");
         }
     }
 

@@ -821,7 +821,8 @@ calls a billing API and never fetches prices.
   that is more. A second request then goes on where the first one stopped,
   with the first notes in its system prompt; a turn too large for that room
   goes alone. No turn is sent in both.
-- `window.rs` lists the windows that providers document for their models. For
+- `window.rs` lists the windows that providers document for their models, and
+  Ollama says which window it loaded a local model with (§ Configuration). For
   other models, and on the ChatGPT plan, whose windows OpenAI doesn't
   document, a request leaves nothing free until the provider has refused a
   message as over the window (§ Unified parameter set). From then on the
@@ -860,7 +861,9 @@ calls a billing API and never fetches prices.
 - Budget: after each committed chat-mode reply the room records the
   conversation's size, that reply's input tokens in every bucket (ordinary,
   cache reads, cache writes) plus its output tokens, as the provider
-  reported them; for a reply that took several requests, the last one's.
+  reported them; for a reply that took several requests, the last one's. A
+  local Ollama reply counts without its thinking, which most of Ollama's
+  templates leave out of the next prompt.
   Unknown usage records no size, and message mode records none. A reply
   whose provider ran its own web search inside the request on the Responses
   or Anthropic wire format measures nothing: after each search the model
@@ -938,9 +941,8 @@ calls a billing API and never fetches prices.
   at 150,000; and Gemini 4 Carbon and Neon (1M window) and Muse Wonder 1.0
   (1M window) have flat pricing and no documented compaction threshold.
   For local Ollama models, `ollama show` reports the model's maximum
-  context length rather than what Ollama loads into memory; check the
-  actual loaded context window (`ollama ps` / `GET /api/ps`) before
-  choosing a `summary_tokens` value.
+  context length rather than what Ollama loads into memory; `ollama ps`
+  shows the loaded window, which a `summary_tokens` value should stay below.
 - A summary that fails — including one the provider returned empty, stopped
   at its output limit before producing any text, or marked `incomplete`
   (cut off before finishing on any wire format) — leaves the original
@@ -1829,7 +1831,25 @@ only, so a restart drops a pause and what it held.
   or metadata API failure rejects the turn before inference (checked 2026-08-02
   against docs.ollama.com/api-reference/show-model-details). This dynamic check
   applies only to the recognized local Ollama endpoint; other compat endpoints
-  retain their provider-defined image behavior. A tellm-started Ollama child is
+  retain their provider-defined image behavior.
+  Ollama never says that a chat is over the window: it leaves out the oldest
+  messages, and a part of a message that is too large on its own, and answers
+  the rest. A chat-completions request can't set the window, and Ollama picks
+  one by the free memory when it loads the model. So before each request tellm
+  loads the model the documented way (`POST /api/generate` with only its
+  name), which changes nothing when it is loaded already, and reads
+  `context_length` from `GET /api/ps`. A failed connection or a timeout fails
+  the turn; an error reply is left to the chat request, which reports it. A
+  message isn't sent when the conversation's measured size plus the message
+  (three bytes to a token, 768 tokens to a picture, which is Ollama's own
+  count) leaves less room for the answer than a summary gets for its notes (§
+  Summaries), or when the message alone has more words than the window has
+  tokens. Models that Ollama runs with MLX (`details.format` `safetensors`)
+  are never cut, so they have no window to compare with. Neither have cloud
+  models, known by their tag (`cloud` or `…-cloud`): loading one would be a
+  paid request (all checked 2026-12-22 against docs.ollama.com and the source
+  of Ollama 0.40.25).
+  A tellm-started Ollama child is
   stopped during tellm shutdown, including terminal `exit`/`quit`, Telegram
   `/shutdown`, SIGINT, SIGTERM, and ordinary panic unwinds, after tellm asks
   Ollama to unload every local model whose request began in the current tellm

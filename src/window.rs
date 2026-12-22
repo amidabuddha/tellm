@@ -1,6 +1,9 @@
 //! How much a model takes in at once (DESIGN.md § Summaries).
 
-use tellm_config::{ModelAuth, ModelConfig};
+use tellm_config::{ModelAuth, ModelConfig, WireFormat};
+use tellm_core::ContentPart;
+
+use crate::ollama;
 
 /// A model's context window in tokens, which the input shares with the reply
 /// and the thinking before it.
@@ -9,6 +12,18 @@ pub(crate) struct Window {
     tokens: u64,
     /// The most input, where a provider limits that on its own.
     max_input: u64,
+    /// Whether the server leaves out what doesn't fit and answers the rest,
+    /// instead of turning the request down.
+    cuts: bool,
+}
+
+/// What a server that cuts would leave out of a request.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Loss {
+    /// The oldest messages of the chat.
+    Chat,
+    /// A part of the new message.
+    Message,
 }
 
 /// The windows providers document, by how the model's id starts. All checked
@@ -31,6 +46,7 @@ const DOCUMENTED: &[(&str, Window)] = &[
         Window {
             tokens: 1_050_000,
             max_input: 922_000,
+            cuts: false,
         },
     ),
     // docs.x.ai, Grok 4.7.
@@ -44,9 +60,20 @@ const DOCUMENTED: &[(&str, Window)] = &[
     ("gemini-4-neon", Window::shared(1_048_576)),
 ];
 
+/// The window of `model`: the one Ollama loaded a local model with, or else
+/// the documented one.
+pub(crate) async fn of(model: &ModelConfig) -> Result<Option<Window>, String> {
+    match &model.base_url {
+        Some(base_url) if model.wire_format == WireFormat::Compat && ollama::is_local(base_url) => {
+            ollama::loaded_window(base_url, &model.model_name).await
+        }
+        _ => Ok(documented(model)),
+    }
+}
+
 /// The window documented for `model`. OpenAI names none for its models on a
 /// ChatGPT plan.
-pub(crate) fn documented(model: &ModelConfig) -> Option<Window> {
+fn documented(model: &ModelConfig) -> Option<Window> {
     if model.auth == ModelAuth::ChatGpt {
         return None;
     }
@@ -62,7 +89,20 @@ impl Window {
         Self {
             tokens,
             max_input: tokens,
+            cuts: false,
         }
+    }
+
+    /// The window of a server that leaves out what doesn't fit.
+    pub(crate) const fn cutting(tokens: u64) -> Self {
+        Self {
+            cuts: true,
+            ..Self::shared(tokens)
+        }
+    }
+
+    pub(crate) fn tokens(self) -> u64 {
+        self.tokens
     }
 
     /// The most input that leaves room for a full reply: a sixteenth of the
@@ -70,6 +110,42 @@ impl Window {
     pub(crate) fn input_with_room(self) -> u64 {
         let room = (self.tokens / 16).max(4_000.min(self.tokens / 4));
         self.max_input.min(self.tokens - room)
+    }
+
+    /// What the server would leave out of `message` and the `chat` before it,
+    /// given that one's measured size. The estimate for the message may be
+    /// too high, so on its own a message is too large only when it has more
+    /// words than the window has tokens.
+    pub(crate) fn loss(self, chat: Option<u64>, message: &[ContentPart]) -> Option<Loss> {
+        let words = message.iter().map(|part| match part {
+            ContentPart::Text { text } => text.split_whitespace().count() as u64,
+            ContentPart::Image { .. } | ContentPart::Document { .. } => 0,
+        });
+        if !self.cuts {
+            None
+        } else if words.sum::<u64>() > self.tokens {
+            Some(Loss::Message)
+        } else {
+            let needed = chat? + message.iter().map(part_tokens).sum::<u64>();
+            (needed > self.input_with_room()).then_some(Loss::Chat)
+        }
+    }
+}
+
+/// About how many tokens a text takes: at least three bytes make one in any
+/// language.
+pub(crate) fn text_tokens(text: &str) -> u64 {
+    text.len() as u64 / 3 + 1
+}
+
+/// About how many tokens a part of a message takes on a chat-completions
+/// server, which gets no documents. Ollama counts 768 for a picture when it
+/// decides what fits (checked 2026-12-22 in its source, server/prompt.go).
+fn part_tokens(part: &ContentPart) -> u64 {
+    match part {
+        ContentPart::Text { text } => text_tokens(text),
+        ContentPart::Image { .. } => 768,
+        ContentPart::Document { .. } => 0,
     }
 }
 
@@ -119,5 +195,39 @@ mod tests {
         // OpenAI keeps the reply's 128,000 tokens free by its input limit.
         let astra = documented(&model("gpt-6.3-astra")).unwrap();
         assert_eq!(astra.input_with_room(), 922_000);
+    }
+
+    #[test]
+    fn only_a_server_that_cuts_would_lose_part_of_a_chat_or_message() {
+        let text = |text: String| vec![ContentPart::Text { text }];
+        let image = || ContentPart::Image {
+            media_type: "image/png".to_string(),
+            base64: "AAAA".to_string(),
+        };
+        let short = text("How so?".to_string());
+        let long = text("word ".repeat(5_000));
+        let ollama = Window::cutting(4_096);
+        for (chat, message, loss) in [
+            (Some(3_000), &short, None),
+            (Some(3_070), &short, Some(Loss::Chat)),
+            (Some(2_000), &vec![image()], None),
+            (Some(2_000), &vec![image(), image()], Some(Loss::Chat)),
+            (None, &text("дума ".repeat(4_000)), None),
+            (None, &long, Some(Loss::Message)),
+            (Some(100), &long, Some(Loss::Message)),
+        ] {
+            assert_eq!(ollama.loss(chat, message), loss, "{chat:?}");
+            assert_eq!(Window::shared(4_096).loss(chat, message), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_elsewhere_is_not_asked_for_its_window() {
+        let mut elsewhere = model("gemma4");
+        elsewhere.base_url = Some("http://192.0.2.1:11434/v1".to_string());
+        assert_eq!(of(&elsewhere).await, Ok(None));
+        let mut cloud = model("gemma4:31b-cloud");
+        cloud.base_url = Some("http://localhost:11434/v1".to_string());
+        assert_eq!(of(&cloud).await, Ok(None));
     }
 }

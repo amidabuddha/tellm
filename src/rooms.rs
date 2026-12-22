@@ -11,7 +11,7 @@ use tellm_config::{ConfigError, ModelAuth, WireFormat};
 
 use crate::cost::{ChatCost, ChatSize};
 use crate::summary;
-use crate::window::Window;
+use crate::window::{Window, text_tokens};
 
 const ROOMS_FILE: &str = "rooms.toml";
 /// A memory safety net for the opaque history, not its usual bound. History
@@ -335,6 +335,13 @@ impl RoomState {
         })
     }
 
+    /// The stored turns' size in tokens up to the latest measurement, if any.
+    pub fn measured_size(&self) -> Option<u64> {
+        let sizes = self.sizes();
+        let last = sizes.measured.checked_sub(1)?;
+        Some(sizes.after[last])
+    }
+
     /// Whether tellm should now offer to summarize the conversation into a
     /// new one, and why: its context reached the model's `summary_tokens`
     /// threshold, or its history passed the byte cap. Only a chat-mode
@@ -539,13 +546,12 @@ impl RoomState {
         }
     }
 
-    /// About how many tokens the system prompt takes: at least three bytes
-    /// make one in any language.
+    /// About how many tokens the system prompt takes.
     fn prompt_tokens(&self) -> u64 {
         [&self.settings.role, &self.memory, &self.summary]
             .into_iter()
             .flatten()
-            .map(|text| text.len() as u64 / 3 + 1)
+            .map(|text| text_tokens(text))
             .sum()
     }
 

@@ -33,7 +33,7 @@ use crate::research;
 use crate::rooms::{self, ChatMode, RoomState, RoomStates, SummaryOffer};
 use crate::summary;
 use crate::usage_pause;
-use crate::window;
+use crate::window::{self, Window};
 
 const LONG_POLL_TIMEOUT_S: u32 = 20;
 const POLL_BACKOFF_INITIAL: Duration = Duration::from_secs(2);
@@ -105,6 +105,7 @@ struct RuntimeHandles {
     /// Sends one request to a model: [`provider_dispatcher`] in production,
     /// mock providers in tests.
     dispatch: Dispatcher,
+    window: WindowLookup,
     /// Reads and writes secrets through the secret facade (mockable in tests).
     secrets: RuntimeSecrets,
     /// Monotonic counter incremented under the `rooms` lock on terminal
@@ -238,6 +239,15 @@ fn provider_dispatcher() -> Dispatcher {
     Arc::new(|model, request| {
         Box::pin(async move { model_turn::dispatch_provider(&model, &request).await })
     })
+}
+
+type WindowReply =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Window>, String>> + Send>>;
+type WindowLookup = Arc<dyn Fn(ModelConfig) -> WindowReply + Send + Sync>;
+
+/// Finds out how much a model takes in at once, which may load a local one.
+fn window_lookup() -> WindowLookup {
+    Arc::new(|model| Box::pin(async move { window::of(&model).await }))
 }
 
 /// The dispatcher as the plain function [`research::complete_turn`] takes.
@@ -805,6 +815,7 @@ impl Runtime {
             queue_full_notices: Arc::new(StdMutex::new(BTreeSet::new())),
             menus: Arc::default(),
             dispatch: provider_dispatcher(),
+            window: window_lookup(),
             secrets: RuntimeSecrets::default(),
             reset_epoch: Arc::new(tokio::sync::watch::channel(0).0),
             #[cfg(test)]
@@ -3115,15 +3126,20 @@ async fn run_model_turn(
     // One turn may take several requests when the model calls research; it
     // is stored and billed as one, and only once every call is answered.
     let generation = prepared.generation;
-    let completed = research::complete_turn(
-        &prepared.model_config,
-        std::mem::take(&mut prepared.request),
-        prepared.researcher.as_ref(),
-        research::Limits::MESSAGE,
-        dispatch_fn(handles),
-        || turn_still_wanted(chat_id, generation, handles, cancelled),
-    )
-    .await;
+    let completed = match refuse_a_cut_request(&prepared, handles).await {
+        Ok(()) => {
+            research::complete_turn(
+                &prepared.model_config,
+                std::mem::take(&mut prepared.request),
+                prepared.researcher.as_ref(),
+                research::Limits::MESSAGE,
+                dispatch_fn(handles),
+                || turn_still_wanted(chat_id, generation, handles, cancelled),
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
     typing.abort();
     let (response, research_spend) = match completed {
         Ok(Some(done)) => (
@@ -3281,6 +3297,22 @@ async fn run_model_turn(
                 }
             }
         }
+    }
+}
+
+/// Fails for a request that the model's server would cut to its window and
+/// then answer as if nothing was missing.
+async fn refuse_a_cut_request(
+    prepared: &PreparedChatRequest,
+    handles: &RuntimeHandles,
+) -> Result<(), model_turn::TurnError> {
+    let model = &prepared.model_config;
+    let Some(window) = (handles.window)(model.clone()).await? else {
+        return Ok(());
+    };
+    match window.loss(prepared.history_tokens, &prepared.request.input) {
+        Some(loss) => Err(model_turn::cut_request(&model.model_name, window, loss)),
+        None => Ok(()),
     }
 }
 
@@ -3665,24 +3697,38 @@ async fn summarize_part(
         text: summary::SUMMARY_REQUEST.to_string(),
     }];
     let mut prepared = build_chat_request(chat_id, input, handles).await?;
-    let window = window::documented(&prepared.model_config);
-    let turns = {
+    if prepared.rollback.is_some() {
+        // Preparing the request took the history out for the new wire format.
+        // The next ordinary turn announces that reset.
         let mut rooms = handles.rooms.lock().await;
-        let Some(room) = rooms
+        let restored = rooms
             .get_mut(chat_id)
-            .filter(|room| room.generation() == prepared.generation)
-        else {
+            .is_some_and(|room| room.restore_failed_turn(prepared.generation, prepared.rollback));
+        return Ok(if restored {
+            SummaryPart::NothingToReplay
+        } else {
+            SummaryPart::Superseded
+        });
+    }
+    if prepared.generation != generation {
+        return Ok(SummaryPart::Superseded);
+    }
+    let window = match (handles.window)(prepared.model_config.clone()).await {
+        Ok(window) => window,
+        Err(error) => {
+            let error = SummaryError {
+                turn: error.into(),
+                incomplete: false,
+            };
+            return Ok(SummaryPart::Failed { error, turns: 0 });
+        }
+    };
+    let turns = {
+        let rooms = handles.rooms.lock().await;
+        let room = rooms.get(chat_id);
+        let Some(room) = room.filter(|room| room.generation() == generation) else {
             return Ok(SummaryPart::Superseded);
         };
-        if prepared.rollback.is_some() {
-            // Preparing the request took the history out for the new wire
-            // format. The next ordinary turn announces that reset.
-            room.restore_failed_turn(prepared.generation, prepared.rollback);
-            return Ok(SummaryPart::NothingToReplay);
-        }
-        if prepared.generation != generation {
-            return Ok(SummaryPart::Superseded);
-        }
         let turns = room.next_summary_part(window).min(limits.most_turns);
         prepared.request.history = room.oldest_turns(turns);
         turns
@@ -5234,6 +5280,7 @@ mod tests {
             queue_full_notices: Arc::new(StdMutex::new(BTreeSet::new())),
             menus: Arc::default(),
             dispatch: provider_dispatcher(),
+            window: window_lookup(),
             secrets: RuntimeSecrets::default(),
             reset_epoch: Arc::new(tokio::sync::watch::channel(0).0),
             #[cfg(test)]
@@ -5320,6 +5367,7 @@ mod tests {
             queue_full_notices: Arc::new(StdMutex::new(BTreeSet::new())),
             menus: Arc::default(),
             dispatch: provider_dispatcher(),
+            window: window_lookup(),
             secrets: RuntimeSecrets::default(),
             reset_epoch: Arc::new(tokio::sync::watch::channel(0).0),
             #[cfg(test)]
@@ -5446,6 +5494,7 @@ mod tests {
             queue_full_notices: Arc::new(StdMutex::new(BTreeSet::new())),
             menus: Arc::default(),
             dispatch: provider_dispatcher(),
+            window: window_lookup(),
             secrets: RuntimeSecrets::default(),
             reset_epoch: Arc::new(tokio::sync::watch::channel(0).0),
             #[cfg(test)]
@@ -8499,6 +8548,7 @@ mod tests {
             queue_full_notices: Arc::new(StdMutex::new(BTreeSet::new())),
             menus: Arc::default(),
             dispatch: provider_dispatcher(),
+            window: window_lookup(),
             secrets: RuntimeSecrets::default(),
             reset_epoch: Arc::new(tokio::sync::watch::channel(0).0),
             #[cfg(test)]

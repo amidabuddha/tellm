@@ -337,10 +337,10 @@ Model fields:
 - **`summary_tokens`** (optional, positive; not used on `auth = "chatgpt"`):
   context size in tokens at which tellm offers to summarize a chat into a
   fresh one, shown in the cost line and `/cost`. Defaults to 150000 when
-  unset. For local Ollama models, check the actually loaded context window
-  with `ollama ps` before choosing a value, because Ollama often allocates
-  less than the model's maximum. The check runs after each reply, so it
-  cannot guarantee that a large next message will fit.
+  unset. For local Ollama models, choose a value below the loaded context
+  window that `ollama ps` shows, because Ollama often allocates less than the
+  model's maximum. The check runs after each reply, so it cannot guarantee
+  that a large next message will fit.
 - **`researcher`** (`responses` and `anthropic`): the key of another model
   that does the web searches. See [Research model](#research-model).
 - **`[models.KEY.request]`** (optional; not used on `auth = "chatgpt"`):
@@ -519,6 +519,10 @@ final word.
   - On `localhost:11434`, tellm starts `ollama serve` when needed. On exit it
     unloads the models it used and stops the server it started.
   - Images go only to models that `ollama show` lists with `vision`.
+  - Ollama drops the oldest messages without saying so when a chat outgrows
+    the context window it loaded the model with. tellm compares the two before
+    each message, tells you instead of sending it, and doesn't lose anything.
+    Start Ollama with a larger `OLLAMA_CONTEXT_LENGTH` for longer chats.
 - **Conversation size:** at 4 MiB of history, and outside the ChatGPT plan
   at the model's `summary_tokens` threshold (150k by default), tellm asks
   once whether to summarize the chat into a fresh one. Buttons answer:

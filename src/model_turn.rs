@@ -22,12 +22,15 @@ use crate::ollama;
 use crate::research::ResearchModel;
 use crate::rooms::{ChatMode, FailedTurnRollback, HistoryReset, RoomState};
 use crate::summary;
+use crate::window::{Loss, Window};
 
 const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 
 pub(crate) struct PreparedChatRequest {
     pub(crate) model_config: ModelConfig,
     pub(crate) request: ChatRequest,
+    /// The history's size in tokens as last measured.
+    pub(crate) history_tokens: Option<u64>,
     pub(crate) rollback: Option<FailedTurnRollback>,
     pub(crate) generation: u64,
     pub(crate) reset_notice: Option<String>,
@@ -87,10 +90,12 @@ pub(crate) fn prepare_chat_request(
         summary.as_deref(),
     );
     let generation = room.generation();
+    let sends_history = !request.history.is_empty();
 
     PreparedChatRequest {
         model_config,
         request,
+        history_tokens: room.measured_size().filter(|_| sends_history),
         rollback: start.rollback,
         generation,
         reset_notice,
@@ -115,6 +120,7 @@ pub(crate) fn prepare_standalone_request(
     PreparedChatRequest {
         model_config,
         request,
+        history_tokens: None,
         rollback: None,
         generation: room.generation(),
         reset_notice: None,
@@ -256,6 +262,25 @@ impl From<ProviderError> for TurnError {
                 _ => Vec::new(),
             },
         }
+    }
+}
+
+/// The error of a request that Ollama would have cut to `window`. It wasn't
+/// sent, so it counts as turned down.
+pub(crate) fn cut_request(model: &str, window: Window, loss: Loss) -> TurnError {
+    let (what, chat) = match loss {
+        Loss::Chat => ("this chat", true),
+        Loss::Message => ("this message on its own", false),
+    };
+    let message = format!(
+        "{what} is too large for the {} tokens that Ollama loaded {model} with. Ollama would \
+         leave out a part of it without saying so, so nothing was sent",
+        window.tokens()
+    );
+    TurnError {
+        context_window: chat,
+        input_refused: chat,
+        ..TurnError::from(message)
     }
 }
 
@@ -424,13 +449,16 @@ pub(crate) async fn dispatch_provider(
             // Register before the request: an aborted task can still leave
             // Ollama loading the model after the HTTP future is dropped.
             ollama::remember_model(&base_url, &requested_model);
-            Compat::new(api_key, base_url)
+            let mut response = Compat::new(api_key, base_url.clone())
                 .with_max_effort(model.max_effort.clone())
                 .with_off_effort(model.off_effort.clone())
                 .with_request_fields(model.request_json())
                 .chat(request)
-                .await
-                .map_err(TurnError::from)
+                .await?;
+            if ollama::is_local(&base_url) {
+                ollama::leave_out_thinking(&mut response);
+            }
+            Ok(response)
         }
         WireFormat::Gemini => {
             let api_key = required_api_key(model).await?;
