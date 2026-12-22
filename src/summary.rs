@@ -49,56 +49,11 @@ pub enum Trigger {
 }
 
 impl Trigger {
-    fn offer_parts(self) -> (String, &'static str, String) {
-        let cap = MAX_HISTORY_BYTES / (1024 * 1024);
-        let files_note = " Files and pictures in the older part carry over only as what the notes say about them.";
-        let prune_note = format!(
-            "stay in this chat; before your next message I drop its oldest turns \
-             to get back under {cap} MiB."
-        );
-        match self {
-            Self::TokenBudget(threshold) => {
-                let tokens = format_tokens(threshold);
-                (
-                    format!(
-                        "This chat reached {tokens} tokens, so each reply now sends all of it again."
-                    ),
-                    "",
-                    "stay in this chat.".to_string(),
-                )
-            }
-            Self::HistoryBytes => (
-                format!("This chat's history reached {cap} MiB, mostly files and pictures."),
-                files_note,
-                prune_note,
-            ),
-            Self::Both(threshold) => {
-                let tokens = format_tokens(threshold);
-                (
-                    format!(
-                        "This chat reached {tokens} tokens (each reply now sends all of it again) \
-                         and its history reached {cap} MiB, mostly files and pictures."
-                    ),
-                    files_note,
-                    prune_note,
-                )
-            }
-        }
-    }
-
     /// The offer sent above its buttons: what each choice does and costs.
-    /// Text reaches the token budget long before the byte cap, so the cap
-    /// is nearly always reached by files, which a summary keeps only as
-    /// text, and which go first when the history is cut to the cap.
-    pub fn offer(self) -> String {
-        let (reached, summarized, kept) = self.offer_parts();
-        format!(
-            "{reached}\n\n\
-             Summarize: sends the older part once more to turn it into notes. A new chat \
-             continues from them and your latest messages, word for word.{summarized}\n\
-             New chat: start fresh, at no cost.\n\
-             Keep going: {kept} I won't ask again in this chat."
-        )
+    /// `kept` counts the newest turns that would stay word for word now; a
+    /// later press measures the chat again.
+    pub fn offer(self, kept: usize) -> String {
+        self.offer_text(kept, "Summarize", "New chat", "")
     }
 
     /// The text-only fallback when Telegram refuses the inline keyboard.
@@ -106,14 +61,67 @@ impl Trigger {
     /// command word (`/summary`), which would let tapping the free choice
     /// buy a summary (checked 2026-12-21 against
     /// core.telegram.org/bots/features#commands).
-    pub fn offer_fallback(self) -> String {
-        let (reached, summarized, kept) = self.offer_parts();
+    pub fn offer_fallback(self, kept: usize) -> String {
+        self.offer_text(kept, "/summary", "/new", " Just send your next message;")
+    }
+
+    /// Text reaches the token budget long before the byte cap, so the cap is
+    /// nearly always reached by files, which a summary keeps only as text,
+    /// and which go first when the history is cut to the cap.
+    fn offer_text(self, kept: usize, summarize: &str, new_chat: &str, going_on: &str) -> String {
+        let cap = MAX_HISTORY_BYTES / (1024 * 1024);
+        let reached = match self {
+            Self::TokenBudget(threshold) => format!(
+                "This chat reached {} tokens, so each reply now sends all of it again.",
+                format_tokens(threshold)
+            ),
+            Self::HistoryBytes => {
+                format!("This chat's history reached {cap} MiB, mostly files and pictures.")
+            }
+            Self::Both(threshold) => format!(
+                "This chat reached {} tokens (each reply now sends all of it again) and its \
+                 history reached {cap} MiB, mostly files and pictures.",
+                format_tokens(threshold)
+            ),
+        };
+        let over_cap = !matches!(self, Self::TokenBudget(_));
+        let (part, stays) = match kept {
+            0 => (
+                "the whole chat",
+                "nothing would stay word for word, because the latest exchange is over a \
+                 quarter of the chat"
+                    .to_string(),
+            ),
+            1 => (
+                "the older part",
+                "your latest exchange would stay word for word".to_string(),
+            ),
+            count => (
+                "the older part",
+                format!("your latest {count} exchanges would stay word for word"),
+            ),
+        };
+        let files = if over_cap {
+            format!(
+                " Files and pictures in {part} carry over only as what the notes say about them."
+            )
+        } else {
+            String::new()
+        };
+        let stay = if over_cap {
+            format!(
+                "stay in this chat; before your next message I drop its oldest turns to get back \
+                 under {cap} MiB."
+            )
+        } else {
+            "stay in this chat.".to_string()
+        };
         format!(
             "{reached}\n\n\
-             /summary: sends the older part once more to turn it into notes. A new chat \
-             continues from them and your latest messages, word for word.{summarized}\n\
-             /new: start fresh, at no cost.\n\
-             Keep going: {kept} Just send your next message; I won't ask again in this chat."
+             {summarize}: turns {part} into notes for a new chat. Right now, {stays}. This sends \
+             {part} once more, in one request, or in two if one isn't enough.{files}\n\
+             {new_chat}: start fresh, at no cost.\n\
+             Keep going: {stay}{going_on} I won't ask again in this chat."
         )
     }
 }
@@ -344,74 +352,54 @@ mod tests {
     #[test]
     fn an_offer_says_why_and_what_each_choice_does() {
         assert_eq!(
-            Trigger::TokenBudget(CONTEXT_SUMMARY_TOKENS).offer(),
+            Trigger::TokenBudget(CONTEXT_SUMMARY_TOKENS).offer(3),
             "This chat reached 150k tokens, so each reply now sends all of it again.\n\n\
-             Summarize: sends the older part once more to turn it into notes. A new chat \
-             continues from them and your latest messages, word for word.\n\
+             Summarize: turns the older part into notes for a new chat. Right now, your latest \
+             3 exchanges would stay word for word. This sends the older part once more, in one \
+             request, or in two if one isn't enough.\n\
              New chat: start fresh, at no cost.\n\
              Keep going: stay in this chat. I won't ask again in this chat."
         );
         assert_eq!(
-            Trigger::TokenBudget(24_000).offer(),
-            "This chat reached 24k tokens, so each reply now sends all of it again.\n\n\
-             Summarize: sends the older part once more to turn it into notes. A new chat \
-             continues from them and your latest messages, word for word.\n\
-             New chat: start fresh, at no cost.\n\
-             Keep going: stay in this chat. I won't ask again in this chat."
-        );
-        assert_eq!(
-            Trigger::HistoryBytes.offer(),
+            Trigger::HistoryBytes.offer(0),
             "This chat's history reached 4 MiB, mostly files and pictures.\n\n\
-             Summarize: sends the older part once more to turn it into notes. A new chat \
-             continues from them and your latest messages, word for word. Files and pictures in the \
-             older part carry over only as what the notes say about them.\n\
+             Summarize: turns the whole chat into notes for a new chat. Right now, nothing \
+             would stay word for word, because the latest exchange is over a quarter of the \
+             chat. This sends the whole chat once more, in one request, or in two if one isn't \
+             enough. Files and pictures in the whole chat carry over only as what the notes say \
+             about them.\n\
              New chat: start fresh, at no cost.\n\
              Keep going: stay in this chat; before your next message I drop its oldest turns \
              to get back under 4 MiB. I won't ask again in this chat."
         );
         assert_eq!(
-            Trigger::TokenBudget(CONTEXT_SUMMARY_TOKENS).offer_fallback(),
-            "This chat reached 150k tokens, so each reply now sends all of it again.\n\n\
-             /summary: sends the older part once more to turn it into notes. A new chat \
-             continues from them and your latest messages, word for word.\n\
-             /new: start fresh, at no cost.\n\
-             Keep going: stay in this chat. Just send your next message; I won't ask again in \
-             this chat."
-        );
-        assert_eq!(
-            Trigger::HistoryBytes.offer_fallback(),
-            "This chat's history reached 4 MiB, mostly files and pictures.\n\n\
-             /summary: sends the older part once more to turn it into notes. A new chat \
-             continues from them and your latest messages, word for word. Files and pictures in the \
-             older part carry over only as what the notes say about them.\n\
-             /new: start fresh, at no cost.\n\
-             Keep going: stay in this chat; before your next message I drop its oldest turns \
-             to get back under 4 MiB. Just send your next message; I won't ask again in this \
-             chat."
-        );
-        assert_eq!(
-            Trigger::Both(CONTEXT_SUMMARY_TOKENS).offer(),
-            "This chat reached 150k tokens (each reply now sends all of it again) and its \
+            Trigger::Both(24_000).offer(1),
+            "This chat reached 24k tokens (each reply now sends all of it again) and its \
              history reached 4 MiB, mostly files and pictures.\n\n\
-             Summarize: sends the older part once more to turn it into notes. A new chat \
-             continues from them and your latest messages, word for word. Files and pictures in the \
-             older part carry over only as what the notes say about them.\n\
+             Summarize: turns the older part into notes for a new chat. Right now, your latest \
+             exchange would stay word for word. This sends the older part once more, in one \
+             request, or in two if one isn't enough. Files and pictures in the older part carry \
+             over only as what the notes say about them.\n\
              New chat: start fresh, at no cost.\n\
              Keep going: stay in this chat; before your next message I drop its oldest turns \
              to get back under 4 MiB. I won't ask again in this chat."
         );
-        assert_eq!(
-            Trigger::Both(200_000).offer_fallback(),
-            "This chat reached 200k tokens (each reply now sends all of it again) and its \
-             history reached 4 MiB, mostly files and pictures.\n\n\
-             /summary: sends the older part once more to turn it into notes. A new chat \
-             continues from them and your latest messages, word for word. Files and pictures in the \
-             older part carry over only as what the notes say about them.\n\
-             /new: start fresh, at no cost.\n\
-             Keep going: stay in this chat; before your next message I drop its oldest turns \
-             to get back under 4 MiB. Just send your next message; I won't ask again in this \
-             chat."
-        );
+    }
+
+    #[test]
+    fn an_offer_without_buttons_names_the_commands_and_how_to_go_on() {
+        for trigger in [
+            Trigger::TokenBudget(200_000),
+            Trigger::HistoryBytes,
+            Trigger::Both(200_000),
+        ] {
+            let expected = trigger
+                .offer(2)
+                .replace("\nSummarize: ", "\n/summary: ")
+                .replace("\nNew chat: ", "\n/new: ")
+                .replace(" I won't ask", " Just send your next message; I won't ask");
+            assert_eq!(trigger.offer_fallback(2), expected);
+        }
     }
 
     #[test]

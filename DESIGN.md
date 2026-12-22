@@ -867,7 +867,9 @@ calls a billing API and never fetches prices.
   history passes the 4 MiB cap on any route, tellm offers a summary right
   after delivering that reply, once per conversation: a message that says
   which limit the chat reached and what each choice does and costs, with
-  three buttons. "Summarize" runs `/summary`, "New chat" runs `/new`, and
+  three buttons. For the summary it names how many of the latest exchanges
+  would stay word for word at that moment, even if none, and that it can take
+  two requests. "Summarize" runs `/summary`, "New chat" runs `/new`, and
   "Keep going" runs `/summary later`, which keeps the conversation and
   closes the offer. Nothing goes to the model until "Summarize" is pressed. A
   conversation that starts at its limit after a summary, by the size of the
@@ -894,13 +896,12 @@ calls a billing API and never fetches prices.
   Telegram didn't take leaves the conversation un-offered, so it is made
   again after a later reply if the chat is still at or over a limit; tellm
   never re-sends a model request to recover a missing notice. A pressed
-  summary that fails leaves the conversation unchanged and says so;
+  summary that fails says so and loses nothing of the conversation;
   `/summary` tries again. At the byte cap — including when a turn crosses
   both the token budget and the byte cap at once — the offer says that files
   and pictures in the older part carry over only as what the notes say about
-  them,
-  since files are nearly always what reaches the cap, and that the chat's
-  oldest turns are dropped before its next message when it keeps going.
+  them, since files are nearly always what reaches the cap, and that the
+  chat's oldest turns are dropped before its next message when it keeps going.
   Before every turn of the conversation a history over the cap is pruned
   to it; if a chat-mode conversation is pruned before any summary offer
   was delivered (for example after an undelivered byte-cap-only offer),

@@ -3342,12 +3342,12 @@ async fn offer_summary_when_due(
         let rooms = handles.rooms.lock().await;
         let due = rooms.get(chat_id).and_then(|room| {
             room.summary_offer_due(auth, summary_tokens)
-                .map(|trigger| (trigger, room.generation()))
+                .map(|trigger| (trigger, room.kept_by_summary(), room.generation()))
         });
         let reset_rx = due.is_some().then(|| handles.reset_epoch.subscribe());
         (due, reset_rx)
     };
-    let (Some((trigger, generation)), Some(reset_rx)) = (due, reset_rx) else {
+    let (Some((trigger, kept, generation)), Some(reset_rx)) = (due, reset_rx) else {
         return Ok(());
     };
     let message_id = match handles
@@ -3355,9 +3355,9 @@ async fn offer_summary_when_due(
         .with_retry_cancel(reset_rx)
         .send_buttons_with_fallback(
             chat_id,
-            &trigger.offer(),
+            &trigger.offer(kept),
             &buttons::summary_offer(),
-            &trigger.offer_fallback(),
+            &trigger.offer_fallback(kept),
         )
         .await
     {
@@ -9046,6 +9046,35 @@ mod tests {
         assert_eq!(questions(&room.history), ["q5"]);
     }
 
+    #[tokio::test]
+    async fn an_offer_names_the_exchanges_that_pressing_it_keeps() {
+        let telegram = telegram_mock();
+        let answers = vec![
+            model_answer("Fine.", 149_000, 1_000),
+            model_answer("- Notes.", 120_000, 100),
+        ];
+        let (handles, _) = scripted_handles(&telegram, answers);
+        let sizes = [20_000, 40_000, 60_000, 80_000, 100_000, 120_000, 140_000];
+        fill_chat(&handles, &sizes).await;
+
+        for message in [text_message("q8"), offer_press("/summary")] {
+            handle_allowed_message(42, message, &handles, &AtomicBool::new(false))
+                .await
+                .unwrap();
+        }
+
+        let offer = &request_bodies(&telegram, "sendMessage")[0]["text"];
+        let names_them = offer
+            .as_str()
+            .unwrap()
+            .contains("your latest 2 exchanges would stay word for word");
+        assert!(names_them, "{offer}");
+        let rooms = handles.rooms.lock().await;
+        let room = rooms.get(42).unwrap();
+        assert_eq!(room.turn_count(), 2);
+        assert_eq!(room.summary.as_deref(), Some("- Notes."));
+    }
+
     /// Runs a summary that uses up both its requests before it is done, and
     /// checks that the chat says so.
     async fn run_out_of_requests(handles: &RuntimeHandles, telegram: &MockHttpServer, notes: &str) {
@@ -9738,7 +9767,7 @@ mod tests {
         let fallback = &sent[1];
         assert_eq!(
             fallback,
-            &summary::Trigger::TokenBudget(summary::CONTEXT_SUMMARY_TOKENS).offer_fallback()
+            &summary::Trigger::TokenBudget(summary::CONTEXT_SUMMARY_TOKENS).offer_fallback(0)
         );
         assert!(
             !fallback.contains("/summary later"),
@@ -10135,7 +10164,7 @@ mod tests {
         assert_eq!(offers.len(), 1);
         assert_eq!(
             offers[0]["text"],
-            summary::Trigger::TokenBudget(summary::CONTEXT_SUMMARY_TOKENS).offer()
+            summary::Trigger::TokenBudget(summary::CONTEXT_SUMMARY_TOKENS).offer(0)
         );
         assert_eq!(
             buttons_of(&offers[0]),
@@ -10292,7 +10321,17 @@ mod tests {
 
         let offers = request_bodies(&telegram, "sendMessage");
         assert_eq!(offers.len(), 1);
-        assert_eq!(offers[0]["text"], summary::Trigger::HistoryBytes.offer());
+        let kept = handles
+            .rooms
+            .lock()
+            .await
+            .get(42)
+            .unwrap()
+            .kept_by_summary();
+        assert_eq!(
+            offers[0]["text"],
+            summary::Trigger::HistoryBytes.offer(kept)
+        );
         assert_eq!(
             handles.rooms.lock().await.get(42).unwrap().history.len(),
             4,
