@@ -11269,6 +11269,144 @@ mod tests {
         assert_eq!(room.cost, cost_err_before);
     }
 
+    #[tokio::test]
+    async fn empty_cutoff_summary_warns_about_retry_cost_across_all_providers() {
+        let initial_reply_cost = cost::ReplyCost::new(
+            Some(tellm_core::Usage {
+                input_tokens: 100,
+                output_tokens: 50,
+                reported_cost_usd: Some(0.05),
+                ..Default::default()
+            }),
+            None,
+        );
+        let cases = [
+            (
+                "gemini",
+                WireFormat::Gemini,
+                MockResponse::json(
+                    200,
+                    serde_json::json!({
+                        "status": "incomplete",
+                        "steps": [{ "type": "thought", "thought": "exhausted thinking" }]
+                    }),
+                ),
+                tellm_gemini::INCOMPLETE_BEFORE_TEXT,
+                vec![
+                    serde_json::json!({
+                        "type": "user_input",
+                        "content": [{ "type": "text", "text": "Keep this fact." }]
+                    }),
+                    serde_json::json!({
+                        "type": "model_output",
+                        "content": [{ "type": "text", "text": "Remembered." }]
+                    }),
+                ],
+            ),
+            (
+                "responses",
+                WireFormat::Responses,
+                MockResponse::json(
+                    200,
+                    serde_json::json!({
+                        "status": "incomplete",
+                        "incomplete_details": { "reason": "max_output_tokens" },
+                        "output": [{ "type": "reasoning", "summary": [] }]
+                    }),
+                ),
+                tellm_core::OUTPUT_LIMIT_BEFORE_TEXT,
+                compat_turn("Keep this fact.", "Remembered."),
+            ),
+            (
+                "anthropic",
+                WireFormat::Anthropic,
+                MockResponse::json(
+                    200,
+                    serde_json::json!({
+                        "stop_reason": "max_tokens",
+                        "content": [{ "type": "thinking", "thinking": "exhausted budget" }]
+                    }),
+                ),
+                tellm_anthropic::OUTPUT_LIMIT_BEFORE_TEXT,
+                compat_turn("Keep this fact.", "Remembered."),
+            ),
+            (
+                "compat",
+                WireFormat::Compat,
+                MockResponse::json(
+                    200,
+                    serde_json::json!({
+                        "choices": [{
+                            "finish_reason": "length",
+                            "message": { "role": "assistant", "content": "" }
+                        }]
+                    }),
+                ),
+                tellm_core::OUTPUT_LIMIT_BEFORE_TEXT,
+                compat_turn("Keep this fact.", "Remembered."),
+            ),
+        ];
+
+        let cancelled = AtomicBool::new(false);
+        for (label, wire_format, mock_reply, expected_diagnostic, turn) in cases {
+            let tg = telegram_mock();
+            let srv = MockHttpServer::start(vec![mock_reply]);
+            let mut handles = mock_handles(&tg, &srv);
+            handles.dispatch = dummy_key_provider_dispatcher();
+            {
+                let mut config = handles.config.lock().await;
+                let mut model = test_model(wire_format);
+                model.model_name = "test-model".to_string();
+                model.base_url = Some(match wire_format {
+                    WireFormat::Anthropic | WireFormat::Gemini => srv.base_url().to_string(),
+                    WireFormat::Responses | WireFormat::Compat => format!("{}/v1", srv.base_url()),
+                });
+                config.models.insert("local".to_string(), model);
+            }
+            let cost_before = {
+                let mut rooms = handles.rooms.lock().await;
+                let room = rooms.get_or_default(42);
+                room.append_turn(wire_format, turn.clone());
+                room.cost.record(&initial_reply_cost);
+                room.cost
+            };
+
+            handle_allowed_message(42, text_message("/summary"), &handles, &cancelled)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                srv.requests().len(),
+                1,
+                "{label}: mock provider must receive exactly one summary request"
+            );
+            let notice = sent_texts(&tg)
+                .last()
+                .cloned()
+                .expect("failure notice sent to user");
+            assert!(
+                notice.contains("continues unchanged")
+                    && notice.contains("/summary")
+                    && notice.contains("new request")
+                    && notice.contains("charge")
+                    && notice.contains("plan quota"),
+                "{label}: generic summary failure must warn about manual retry cost/quota: {notice}"
+            );
+            assert!(
+                notice.contains("Provider error:") && notice.contains(expected_diagnostic),
+                "{label}: generic summary failure must preserve provider diagnostic {expected_diagnostic:?}: {notice}"
+            );
+            let rooms = handles.rooms.lock().await;
+            let room = rooms.get(42).unwrap();
+            assert_eq!(room.history, turn, "{label}: history must stay intact");
+            assert_eq!(room.summary, None, "{label}: summary must stay unset");
+            assert_eq!(
+                room.cost, cost_before,
+                "{label}: failed summary must leave room cost unchanged"
+            );
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn cancelling_a_worker_before_its_first_poll_cleans_up_inbox_and_registry() {
         let telegram = telegram_mock();

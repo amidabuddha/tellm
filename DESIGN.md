@@ -833,15 +833,15 @@ calls a billing API and never fetches prices.
   context length rather than what Ollama loads into memory; check the
   actual loaded context window (`ollama ps` / `GET /api/ps`) before
   choosing a `summary_tokens` value.
-- A summary that fails — including one the provider returned empty or
-  marked `incomplete` (cut off before finishing on any wire format) —
-  leaves the original conversation, history, and cost intact and tells the
-  user so, without making extra provider calls or storing a local cutoff
-  notice as the next conversation's summary. For an incomplete summary, the
-  notice explains that conversation history is intact and that running
-  `/summary` again sends a new request that may incur another charge or use
-  more plan quota; unrelated summary errors keep their provider error
-  wording.
+- A summary that fails — including one the provider returned empty, stopped
+  at its output limit before producing any text, or marked `incomplete`
+  (cut off before finishing on any wire format) — leaves the original
+  conversation, history, and cost intact and tells the user so, without
+  making extra provider calls or storing a local cutoff notice as the next
+  conversation's summary. Both the incomplete-summary notice and the
+  generic summary failure notice (which preserves the provider diagnostic)
+  explain that running `/summary` again sends a new request that may incur
+  another charge or use more plan quota.
 - When the provider says a summary request is over the model's context
   window (see Notes in § Unified parameter set), the request is sent again
   with the older half of the turns left out, until it fits or a single turn

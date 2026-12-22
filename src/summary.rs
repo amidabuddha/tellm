@@ -176,10 +176,12 @@ pub fn carried_reply(summary: &str, left_out: usize) -> String {
 }
 
 /// What the chat gets when the summary request failed. The conversation is
-/// still the one it was.
+/// still the one it was, and retrying `/summary` sends a new provider request
+/// that may incur another charge or use more plan quota.
 pub fn failed_reply(error: &str) -> String {
     format!(
-        "Couldn't summarize this chat, so it continues unchanged. /summary tries again.\n\
+        "Couldn't summarize this chat, so it continues unchanged. Running /summary again \
+         sends a new request that may incur another charge or use more plan quota.\n\
          Provider error: {error}"
     )
 }
@@ -261,7 +263,8 @@ mod tests {
         );
         assert_eq!(
             failed_reply("api error 500: boom"),
-            "Couldn't summarize this chat, so it continues unchanged. /summary tries again.\n\
+            "Couldn't summarize this chat, so it continues unchanged. Running /summary again \
+             sends a new request that may incur another charge or use more plan quota.\n\
              Provider error: api error 500: boom"
         );
         assert_eq!(
