@@ -12,7 +12,7 @@
 
 use crate::buttons::cut;
 use crate::cost::format_tokens;
-use crate::rooms::MAX_HISTORY_BYTES;
+use crate::rooms::LARGE_HISTORY_BYTES;
 use crate::window::Window;
 
 /// Default context size in tokens at which tellm offers to summarize a
@@ -44,18 +44,17 @@ pub const CONTEXT_SUMMARY_TOKENS: u64 = tellm_config::DEFAULT_SUMMARY_TOKENS;
 pub enum Trigger {
     /// The chat's context reached the model's summary token threshold.
     TokenBudget(u64),
-    /// The stored history passed [`MAX_HISTORY_BYTES`].
+    /// The stored history passed [`LARGE_HISTORY_BYTES`].
     HistoryBytes,
-    /// Both the model's token budget and the history byte cap were reached.
-    Both(u64),
 }
 
 impl Trigger {
     /// The offer sent above its buttons: what each choice does and costs.
     /// `kept` counts the newest turns that would stay word for word now; a
-    /// later press measures the chat again.
-    pub fn offer(self, kept: usize) -> String {
-        self.offer_text(kept, "Summarize", "New chat", "")
+    /// later press measures the chat again. `files` tells whether the chat
+    /// holds some, which a summary keeps only as text.
+    pub fn offer(self, kept: usize, files: bool) -> String {
+        self.offer_text(kept, files, "Summarize", "New chat", "")
     }
 
     /// The text-only fallback when Telegram refuses the inline keyboard.
@@ -63,44 +62,32 @@ impl Trigger {
     /// command word (`/summary`), which would let tapping the free choice
     /// buy a summary (checked 2026-12-21 against
     /// core.telegram.org/bots/features#commands).
-    pub fn offer_fallback(self, kept: usize) -> String {
-        self.offer_text(kept, "/summary", "/new", " Just send your next message;")
+    pub fn offer_fallback(self, kept: usize, files: bool) -> String {
+        let going_on = " Just send your next message;";
+        self.offer_text(kept, files, "/summary", "/new", going_on)
     }
 
-    /// Text reaches the token budget long before the byte cap, so the cap is
-    /// nearly always reached by files, which a summary keeps only as text,
-    /// and which go first when the history is cut to the cap.
-    fn offer_text(self, kept: usize, summarize: &str, new_chat: &str, going_on: &str) -> String {
-        let cap = MAX_HISTORY_BYTES / (1024 * 1024);
+    fn offer_text(
+        self,
+        kept: usize,
+        files: bool,
+        summarize: &str,
+        new_chat: &str,
+        going_on: &str,
+    ) -> String {
         let reached = match self {
-            Self::TokenBudget(threshold) => format!(
-                "This chat reached {} tokens, so each reply now sends all of it again.",
-                format_tokens(threshold)
-            ),
-            Self::HistoryBytes => {
-                format!("This chat's history reached {cap} MiB, mostly files and pictures.")
-            }
-            Self::Both(threshold) => format!(
-                "This chat reached {} tokens (each reply now sends all of it again) and its \
-                 history reached {cap} MiB, mostly files and pictures.",
-                format_tokens(threshold)
+            Self::TokenBudget(threshold) => format!("{} tokens", format_tokens(threshold)),
+            Self::HistoryBytes => format!(
+                "{} MiB, mostly files and pictures",
+                LARGE_HISTORY_BYTES / (1024 * 1024)
             ),
         };
-        let over_cap = !matches!(self, Self::TokenBudget(_));
-        let summary = what_a_summary_does(kept, "", over_cap);
-        let stay = if over_cap {
-            format!(
-                "stay in this chat; before your next message I drop its oldest turns to get back \
-                 under {cap} MiB."
-            )
-        } else {
-            "stay in this chat.".to_string()
-        };
+        let summary = what_a_summary_does(kept, "", files);
         format!(
-            "{reached}\n\n\
+            "This chat reached {reached}, so each reply now sends all of it again.\n\n\
              {summarize}: {summary}\n\
              {new_chat}: start fresh, at no cost.\n\
-             Keep going: {stay}{going_on} I won't ask again in this chat."
+             Keep going: stay in this chat.{going_on} I won't ask again in this chat."
         )
     }
 }
@@ -365,38 +352,6 @@ pub fn incomplete_reply() -> String {
     )
 }
 
-/// What the chat gets when its history was cut to the byte cap.
-pub fn pruned_notice(dropped: usize) -> String {
-    format!(
-        "To keep this chat's history under {} MiB, I dropped its oldest {}; the model no longer sees them.",
-        MAX_HISTORY_BYTES / (1024 * 1024),
-        turns(dropped)
-    )
-}
-
-/// What the chat gets when its history was cut to the byte cap in chat mode
-/// before any summary offer had been delivered (for example after an
-/// undelivered byte-cap offer). Tells the user what was dropped without
-/// claiming dropped turns can be recovered by a summary.
-pub fn pruned_without_offer_notice(dropped: usize, has_remaining: bool) -> String {
-    let next = if has_remaining {
-        "/summary summarizes what remains into a new chat, or /new starts fresh."
-    } else {
-        "/new starts fresh."
-    };
-    format!(
-        "{} Dropped turns can't be included in a summary; {next}",
-        pruned_notice(dropped)
-    )
-}
-
-fn turns(count: usize) -> String {
-    match count {
-        1 => "turn".to_string(),
-        count => format!("{count} turns"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,28 +466,12 @@ mod tests {
             !failed_reply("api error 500: boom").contains("cut off"),
             "unrelated summary errors must keep their own wording"
         );
-        assert_eq!(
-            pruned_notice(1),
-            "To keep this chat's history under 4 MiB, I dropped its oldest turn; the model no longer sees them."
-        );
-        assert!(pruned_notice(2).contains("its oldest 2 turns;"));
-        assert_eq!(
-            pruned_without_offer_notice(1, true),
-            "To keep this chat's history under 4 MiB, I dropped its oldest turn; the model no \
-             longer sees them. Dropped turns can't be included in a summary; /summary summarizes \
-             what remains into a new chat, or /new starts fresh."
-        );
-        assert_eq!(
-            pruned_without_offer_notice(2, false),
-            "To keep this chat's history under 4 MiB, I dropped its oldest 2 turns; the model no \
-             longer sees them. Dropped turns can't be included in a summary; /new starts fresh."
-        );
     }
 
     #[test]
     fn an_offer_says_why_and_what_each_choice_does() {
         assert_eq!(
-            Trigger::TokenBudget(CONTEXT_SUMMARY_TOKENS).offer(3),
+            Trigger::TokenBudget(CONTEXT_SUMMARY_TOKENS).offer(3, false),
             "This chat reached 150k tokens, so each reply now sends all of it again.\n\n\
              Summarize: turns the older part into notes for a new chat. Right now, your latest \
              3 exchanges would stay word for word. This sends the older part once more, in one \
@@ -541,44 +480,38 @@ mod tests {
              Keep going: stay in this chat. I won't ask again in this chat."
         );
         assert_eq!(
-            Trigger::HistoryBytes.offer(0),
-            "This chat's history reached 4 MiB, mostly files and pictures.\n\n\
+            Trigger::HistoryBytes.offer(0, true),
+            "This chat reached 4 MiB, mostly files and pictures, so each reply now sends all of \
+             it again.\n\n\
              Summarize: turns the whole chat into notes for a new chat. Right now, nothing \
              would stay word for word, because the latest exchange is over a quarter of the \
              chat. This sends the whole chat once more, in one request, or in two if one isn't \
              enough. Files and pictures in the whole chat carry over only as what the notes say \
              about them.\n\
              New chat: start fresh, at no cost.\n\
-             Keep going: stay in this chat; before your next message I drop its oldest turns \
-             to get back under 4 MiB. I won't ask again in this chat."
+             Keep going: stay in this chat. I won't ask again in this chat."
         );
         assert_eq!(
-            Trigger::Both(24_000).offer(1),
-            "This chat reached 24k tokens (each reply now sends all of it again) and its \
-             history reached 4 MiB, mostly files and pictures.\n\n\
+            Trigger::TokenBudget(24_000).offer(1, true),
+            "This chat reached 24k tokens, so each reply now sends all of it again.\n\n\
              Summarize: turns the older part into notes for a new chat. Right now, your latest \
              exchange would stay word for word. This sends the older part once more, in one \
              request, or in two if one isn't enough. Files and pictures in the older part carry \
              over only as what the notes say about them.\n\
              New chat: start fresh, at no cost.\n\
-             Keep going: stay in this chat; before your next message I drop its oldest turns \
-             to get back under 4 MiB. I won't ask again in this chat."
+             Keep going: stay in this chat. I won't ask again in this chat."
         );
     }
 
     #[test]
     fn an_offer_without_buttons_names_the_commands_and_how_to_go_on() {
-        for trigger in [
-            Trigger::TokenBudget(200_000),
-            Trigger::HistoryBytes,
-            Trigger::Both(200_000),
-        ] {
+        for trigger in [Trigger::TokenBudget(200_000), Trigger::HistoryBytes] {
             let expected = trigger
-                .offer(2)
+                .offer(2, false)
                 .replace("\nSummarize: ", "\n/summary: ")
                 .replace("\nNew chat: ", "\n/new: ")
                 .replace(" I won't ask", " Just send your next message; I won't ask");
-            assert_eq!(trigger.offer_fallback(2), expected);
+            assert_eq!(trigger.offer_fallback(2, false), expected);
         }
     }
 

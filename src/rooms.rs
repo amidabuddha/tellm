@@ -14,13 +14,10 @@ use crate::summary;
 use crate::window::{Window, text_tokens};
 
 const ROOMS_FILE: &str = "rooms.toml";
-/// A memory safety net for the opaque history, not its usual bound. History
-/// is append-only within a conversation, and tellm offers to summarize a
-/// chat into a new one when its history passes this size or, outside the
-/// ChatGPT plan, its context reaches [`summary::CONTEXT_SUMMARY_TOKENS`].
-/// When the next message comes without a summary or a new chat,
-/// [`RoomState::prune_to_byte_cap`] drops the oldest whole turns.
-pub const MAX_HISTORY_BYTES: usize = 4 * 1024 * 1024;
+/// The history size at which files must make up most of it, since text alone
+/// would fill a model's context window by then. Where no token count tells how
+/// large a chat is, tellm offers to summarize it at this size.
+pub const LARGE_HISTORY_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -374,9 +371,8 @@ impl RoomState {
     }
 
     /// Whether tellm should now offer to summarize the conversation into a
-    /// new one, and why: its context reached the model's `summary_tokens`
-    /// threshold, or its history passed the byte cap. Only a chat-mode
-    /// conversation gets the offer, and only once.
+    /// new one, and why. Only a chat-mode conversation gets the offer, and only
+    /// once.
     pub fn summary_offer_due(
         &self,
         auth: ModelAuth,
@@ -391,48 +387,28 @@ impl RoomState {
         self.budget_reached(self.context_tokens, auth, summary_tokens)
     }
 
-    /// Which limit a conversation of `tokens` has reached.
+    /// Whether a conversation of `tokens` has reached its budget: the model's
+    /// `summary_tokens`, which keep API bills down and a chat within a small
+    /// window. A ChatGPT plan has no such bill, and some servers report no
+    /// tokens, or zeros. There, and where only a lower bound is known, the size
+    /// of the history tells.
     fn budget_reached(
         &self,
         tokens: Option<u64>,
         auth: ModelAuth,
         summary_tokens: u64,
     ) -> Option<summary::Trigger> {
-        // The token budget protects against rising API bills or a smaller
-        // loaded context window. Plan usage is illustrative, but the memory
-        // cap applies to every route.
-        let over_tokens =
-            auth != ModelAuth::ChatGpt && tokens.is_some_and(|tokens| tokens >= summary_tokens);
-        let over_bytes = self.history_bytes() > MAX_HISTORY_BYTES;
-        match (over_tokens, over_bytes) {
-            (true, true) => Some(summary::Trigger::Both(summary_tokens)),
-            (true, false) => Some(summary::Trigger::TokenBudget(summary_tokens)),
-            (false, true) => Some(summary::Trigger::HistoryBytes),
-            (false, false) => None,
+        let tokens = tokens.filter(|tokens| *tokens > 0 && auth != ModelAuth::ChatGpt);
+        if tokens.is_some_and(|tokens| tokens >= summary_tokens) {
+            return Some(summary::Trigger::TokenBudget(summary_tokens));
         }
+        let unknown = tokens.is_none() || self.context_at_least;
+        (unknown && self.holds_files()).then_some(summary::Trigger::HistoryBytes)
     }
 
-    /// The bound for a chat that went on without a summary or a new chat:
-    /// drops the oldest whole turns until the history fits in
-    /// [`MAX_HISTORY_BYTES`] and returns how many turns are gone, so the
-    /// caller can say so in the chat. The kept turns then follow a different
-    /// history, so their wire-format crate decides what is still replayable.
-    pub fn prune_to_byte_cap(&mut self) -> usize {
-        let turns_before = self.history_turns.len();
-        let mut bytes = self.history_bytes();
-        let over = self
-            .history_turns
-            .iter()
-            .take_while(|turn| {
-                let over = bytes > MAX_HISTORY_BYTES;
-                bytes = bytes.saturating_sub(turn.approx_bytes);
-                over
-            })
-            .count();
-        if over > 0 {
-            self.drop_oldest(over);
-        }
-        turns_before - self.history_turns.len()
+    /// Whether the history is so large that it must hold files.
+    pub fn holds_files(&self) -> bool {
+        self.history_bytes() > LARGE_HISTORY_BYTES
     }
 
     pub fn turn_count(&self) -> usize {
@@ -1108,7 +1084,7 @@ mod tests {
     }
 
     #[test]
-    fn history_is_append_only_however_many_turns_it_holds() {
+    fn history_is_append_only_however_much_it_holds() {
         let mut room = RoomState::new(RoomSettings::default());
         for turn in 0..100 {
             room.append_turn(
@@ -1120,67 +1096,28 @@ mod tests {
             );
         }
 
-        assert_eq!(room.history.len(), 200);
+        let file = "x".repeat(LARGE_HISTORY_BYTES);
+        room.append_turn(
+            WireFormat::Responses,
+            vec![serde_json::json!({ "turn": 100, "content": file })],
+        );
+
+        assert!(room.holds_files());
+        assert_eq!(room.history.len(), 201);
         assert_eq!(room.history[0]["turn"], 0);
-        assert_eq!(room.history.last().unwrap()["turn"], 99);
-        assert_eq!(room.prune_to_byte_cap(), 0);
+        assert_eq!(room.history.last().unwrap()["turn"], 100);
     }
 
     #[test]
-    fn the_byte_cap_backstop_never_keeps_half_a_provider_turn() {
+    fn anthropic_thinking_is_replayed_verbatim_until_a_summary_takes_earlier_turns() {
         let mut room = RoomState::new(RoomSettings::default());
-        let payload = "x".repeat(MAX_HISTORY_BYTES / 2);
-        room.append_turn(
-            WireFormat::Anthropic,
-            vec![
-                serde_json::json!({ "turn": 1, "content": payload }),
-                serde_json::json!({ "turn": 1, "marker": "complete" }),
-            ],
-        );
-        room.append_turn(
-            WireFormat::Anthropic,
-            vec![
-                serde_json::json!({ "turn": 2, "content": "y".repeat(MAX_HISTORY_BYTES / 2) }),
-                serde_json::json!({ "turn": 2, "marker": "complete" }),
-            ],
-        );
-        // Appending never drops anything; the runtime summarizes instead.
-        assert_eq!(room.history.len(), 4);
-        assert!(room.history_bytes() > MAX_HISTORY_BYTES);
-
-        assert_eq!(room.prune_to_byte_cap(), 1);
-
-        assert_eq!(room.history.len(), 2);
-        assert!(room.history.iter().all(|item| item["turn"] == 2));
-        assert!(room.history_bytes() <= MAX_HISTORY_BYTES);
-
-        // A single turn over the cap goes too: the bound is on memory.
-        room.append_turn(
-            WireFormat::Anthropic,
-            vec![serde_json::json!({ "turn": 3, "content": "z".repeat(MAX_HISTORY_BYTES) })],
-        );
-        assert_eq!(room.prune_to_byte_cap(), 2);
-        assert!(room.history.is_empty());
-    }
-
-    #[test]
-    fn anthropic_thinking_is_replayed_verbatim_until_the_backstop_prunes() {
-        let mut room = RoomState::new(RoomSettings::default());
-        let mut big_first_turn = anthropic_turn(0);
-        with_text(&mut big_first_turn, "z".repeat(MAX_HISTORY_BYTES / 2));
-        room.append_turn(WireFormat::Anthropic, big_first_turn);
-        for turn in 1..40 {
+        for turn in 0..41 {
             room.append_turn(WireFormat::Anthropic, anthropic_turn(turn));
         }
-        assert_eq!(thinking_blocks(&room.history), 40);
+        assert_eq!(thinking_blocks(&room.history), 41);
         assert_eq!(room.history[2..4], shared(anthropic_turn(1))[..]);
 
-        let mut big_last_turn = anthropic_turn(40);
-        with_text(&mut big_last_turn, "z".repeat(MAX_HISTORY_BYTES / 2));
-        room.append_turn(WireFormat::Anthropic, big_last_turn);
-        assert_eq!(thinking_blocks(&room.history), 41);
-
-        assert_eq!(room.prune_to_byte_cap(), 1);
+        room.condense(1, "Notes.".to_string());
 
         // The kept turns now follow a different history than the one their
         // thinking was produced after, so none of it may be replayed.
@@ -1545,7 +1482,7 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_gets_the_offer_once_at_the_token_budget_or_the_byte_cap() {
+    fn a_chat_gets_the_offer_once_at_its_budget() {
         let default = summary::CONTEXT_SUMMARY_TOKENS;
         let mut room = RoomState::new(RoomSettings::default());
         room.context_tokens = Some(default);
@@ -1579,7 +1516,7 @@ mod tests {
         assert_eq!(room.summary_offer_due(ModelAuth::ChatGpt, default), None);
         room.append_turn(
             WireFormat::Responses,
-            vec![serde_json::json!({ "content": "x".repeat(MAX_HISTORY_BYTES) })],
+            vec![serde_json::json!({ "content": "x".repeat(LARGE_HISTORY_BYTES) })],
         );
         assert_eq!(
             room.summary_offer_due(ModelAuth::ChatGpt, default),
@@ -1587,14 +1524,28 @@ mod tests {
         );
         assert_eq!(
             room.summary_offer_due(ModelAuth::ApiKey, default),
-            Some(summary::Trigger::Both(default)),
-            "crossing both limits includes the 4 MiB warning"
+            Some(summary::Trigger::TokenBudget(default))
         );
-        room.context_tokens = None;
+        room.context_tokens = Some(default - 1);
         assert_eq!(
             room.summary_offer_due(ModelAuth::ApiKey, default),
-            Some(summary::Trigger::HistoryBytes)
+            None,
+            "the tokens tell how large the chat is, whatever its bytes"
         );
+        room.context_at_least = true;
+        assert_eq!(
+            room.summary_offer_due(ModelAuth::ApiKey, default),
+            Some(summary::Trigger::HistoryBytes),
+            "a lower bound doesn't tell"
+        );
+        room.context_at_least = false;
+        for none in [None, Some(0)] {
+            room.context_tokens = none;
+            assert_eq!(
+                room.summary_offer_due(ModelAuth::ApiKey, default),
+                Some(summary::Trigger::HistoryBytes)
+            );
+        }
 
         room.summary_offer = SummaryOffer::Open {
             chat_id: 42,
@@ -1611,7 +1562,7 @@ mod tests {
         assert_eq!(room.summary_offer, SummaryOffer::NotMade);
         room.append_turn(
             WireFormat::Responses,
-            vec![serde_json::json!({ "content": "x".repeat(MAX_HISTORY_BYTES) })],
+            vec![serde_json::json!({ "content": "x".repeat(LARGE_HISTORY_BYTES) })],
         );
         assert_eq!(
             room.summary_offer_due(ModelAuth::ApiKey, default),
@@ -1710,7 +1661,7 @@ mod tests {
     }
 
     #[test]
-    fn thinking_only_turn_is_dropped_whole_and_pruning_stays_turn_aligned() {
+    fn a_turn_of_only_thinking_is_dropped_whole_and_the_others_stay_aligned() {
         let mut room = RoomState::new(RoomSettings::default());
         room.append_turn(WireFormat::Anthropic, anthropic_turn(0));
         room.append_turn(
@@ -1737,21 +1688,8 @@ mod tests {
         assert_eq!(room.history.len(), 4);
         assert_eq!(room.history[2]["content"][0]["text"], "question 2");
 
-        // Two turns are left. A turn that fills the byte cap together with
-        // the newer of them makes the backstop drop exactly the older one.
-        let kept_bytes = items_bytes(&room.history[2..]);
-        let mut big_turn = anthropic_turn(3);
-        with_text(&mut big_turn, String::new());
-        let overhead = big_turn.iter().map(approx_json_bytes).sum::<usize>();
-        big_turn[0]["content"][1]["text"] =
-            serde_json::json!("z".repeat(MAX_HISTORY_BYTES - kept_bytes - overhead));
-        room.append_turn(WireFormat::Anthropic, big_turn);
-        assert_eq!(
-            room.history_bytes(),
-            MAX_HISTORY_BYTES + items_bytes(&room.history[..2])
-        );
-
-        assert_eq!(room.prune_to_byte_cap(), 1);
+        room.append_turn(WireFormat::Anthropic, anthropic_turn(3));
+        room.condense(1, "Notes.".to_string());
 
         assert_eq!(room.history.len(), 4);
         assert_eq!(room.history[0]["role"], "user");

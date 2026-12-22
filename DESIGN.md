@@ -124,24 +124,20 @@ state, so:
 - Switching a room's wire format resets the opaque history (announced to the
   user).
 - History is append-only within a conversation. Dropping its oldest turns
-  would change the prefix every provider caches, so tellm offers to
-  summarize a conversation that grows too large into a new one instead (§
-  Summaries). About 4 MiB of history per room is a memory safety net:
-  passing it also brings the offer. When the next message comes without a
-  summary or a new chat, or a message-mode exchange alone is over the cap,
-  tellm prunes the oldest whole turns down to the cap before that turn, so a
-  request/response pair is never split, and it says in the chat how many
-  turns it dropped. The notice is best-effort: a Telegram failure is logged
-  and reported, but never skips the prune.
+  would lose what they say and change the prefix every provider caches. So
+  tellm offers to summarize a conversation that grows large (§ Summaries) and
+  asks what to do about a message that finds it full (§ Full chats). tellm sets
+  no limit of its own on a conversation's size: its model's context window and
+  its provider's limits on a request do. A room holds its history in memory
+  until the conversation ends.
 - Verbatim replay holds only while history is append-only. When the runtime
-  itself changes what precedes the kept turns (the last-resort pruning
-  above, a summary that takes the place of the turns before them, or a
-  `/websearch` toggle, which changes the tool list), it hands each kept turn
-  back to the wire-format crate that produced it and sends or stores what
-  that crate says is still replayable; a turn returned empty is dropped
-  whole. The runtime still never inspects the items. Anthropic removes
-  thinking blocks (see Notes); the other wire formats keep their turns
-  unchanged.
+  itself changes what precedes the kept turns (a summary that takes the place
+  of the turns before them, or a `/websearch` toggle, which changes the tool
+  list), it hands each kept turn back to the wire-format crate that produced
+  it and sends or stores what that crate says is still replayable; a turn
+  returned empty is dropped whole. The runtime still never inspects the items.
+  Anthropic removes thinking blocks (see Notes); the other wire formats keep
+  their turns unchanged.
 - A research turn's calls and their answers are stored with the turn in the
   wire format's own shape and replayed verbatim. A request that doesn't
   offer the research function sends them through the wire-format crate,
@@ -891,17 +887,19 @@ calls a billing API and never fetches prices.
   retrieved results, so its replies measure as usual, and a research turn's
   model never searches itself. When the size reaches the model's
   `summary_tokens` threshold (defaulting to `CONTEXT_SUMMARY_TOKENS`,
-  150,000, when unset) outside the ChatGPT plan, or the
-  history passes the 4 MiB cap on any route, tellm offers a summary right
-  after delivering that reply, once per conversation: a message that says
-  which limit the chat reached and what each choice does and costs, with
-  three buttons. For the summary it names how many of the latest exchanges
-  would stay word for word at that moment, even if none, and that it can take
-  two requests. "Summarize" runs `/summary`, "New chat" runs `/new`, and
-  "Keep going" runs `/summary later`, which keeps the conversation and
-  closes the offer. Nothing goes to the model until "Summarize" is pressed. A
-  conversation that starts at its limit after a summary, by the size of the
-  turns it kept, isn't offered another.
+  150,000, when unset), tellm offers a summary right after delivering that
+  reply, once per conversation: a message that says what size the chat reached
+  and what each choice does and costs, with three buttons. Where no token
+  count tells the size — on the ChatGPT plan, from a server that reports none
+  or zeros, or with only a lower bound below the threshold — 4 MiB of history
+  brings the offer, which in practice takes files. For the summary it names
+  how many of the latest exchanges would stay word for word at that moment,
+  even if none, and that it can take two requests. "Summarize" runs
+  `/summary`, "New chat" runs `/new`, and "Keep going" runs `/summary later`,
+  which keeps the conversation and closes the offer. Nothing goes to the model
+  until "Summarize" is pressed. A conversation that starts at that size after
+  a summary, by the turns it kept, isn't offered another. The offer is advice:
+  a conversation that keeps going keeps every turn.
   The same model threshold drives the offer copy, the reply cost footer, and
   `/cost`. Because the check runs after a reply completes, a warning
   threshold does not guarantee that a large next request will fit inside the
@@ -922,25 +920,16 @@ calls a billing API and never fetches prices.
   never lets an earlier offer's buttons act on a newer conversation; a
   stale press answers that the button no longer works. An offer that
   Telegram didn't take leaves the conversation un-offered, so it is made
-  again after a later reply if the chat is still at or over a limit; tellm
+  again after a later reply if the chat is still that large; tellm
   never re-sends a model request to recover a missing notice. A pressed
   summary that fails says so and loses nothing of the conversation;
-  `/summary` tries again. At the byte cap — including when a turn crosses
-  both the token budget and the byte cap at once — the offer says that files
-  and pictures in the older part carry over only as what the notes say about
-  them, since files are nearly always what reaches the cap, and that the
-  chat's oldest turns are dropped before its next message when it keeps going.
-  Before every turn of the conversation a history over the cap is pruned
-  to it; if a chat-mode conversation is pruned before any summary offer
-  was delivered (for example after an undelivered byte-cap-only offer),
-  the prune notice reports how many oldest turns were dropped, says
-  dropped turns can't be included in a summary, and points to `/summary`
-  for what remains (when earlier turns remain) or `/new` to start fresh,
-  without making a stale byte-cap offer after that reply.
+  `/summary` tries again. With over 4 MiB of history, the offer also says
+  that files and pictures in the older part carry over only as what the notes
+  say about them.
 - The ChatGPT plan has no token-triggered offer. OpenAI's compaction example
   gives a sample setting for server-side compaction, and the plan preview
   specifies no recommended threshold. A plan chat can still use `/summary`,
-  and the history byte cap and its offer apply. Its provider's context and
+  and the size of its history brings the offer. Its provider's context and
   usage limits still apply.
 - Other routes use each model's optional positive `summary_tokens` setting
   in `config.toml`, retaining 150,000 when unset (checked 2026-12-21).

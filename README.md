@@ -220,9 +220,10 @@ unavailable and offers only Upgrade or Cancel.
 
 `/websearch` uses OpenAI's own search. `/imagegen` isn't available on the
 plan. Use a model with an API key for images. Each reply shows its token
-usage and the totals for this chat. The plan has no token-triggered summary
-offer. Use `/summary` to carry a long conversation into a fresh chat. The 4 MiB
-history cap and OpenAI's context and usage limits still apply.
+usage and the totals for this chat. tellm offers a summary once the chat holds
+4 MiB, which takes files, and not at a number of tokens. Use `/summary` to
+carry a long conversation into a fresh chat at any time. OpenAI's context and
+usage limits still apply.
 
 For long replies on the plan, tellm waits up to an hour while ChatGPT
 keeps sending data. It times out after 10 minutes of silence. You still
@@ -523,11 +524,11 @@ final word.
     the context window it loaded the model with. tellm compares the two before
     each message and asks you first, as for any full chat (below). Start Ollama
     with a larger `OLLAMA_CONTEXT_LENGTH` for longer chats.
-- **Conversation size:** at 4 MiB of history, and outside the ChatGPT plan
-  at the model's `summary_tokens` threshold (150k by default), tellm asks
-  once whether to summarize the chat into a fresh one. Buttons answer:
-  Summarize, New chat (free) or Keep going. Keeping going past 4 MiB drops the
-  oldest turns before your next message.
+- **Conversation size:** tellm has no limit of its own. At the model's
+  `summary_tokens` threshold (150k by default) it asks once whether to
+  summarize the chat into a fresh one. On the ChatGPT plan, and for a server
+  that doesn't count tokens, it asks at 4 MiB instead. Buttons answer:
+  Summarize, New chat (free) or Keep going, which leaves the chat as it is.
 - **Summaries:** `/summary` works at any time, with or without that question.
   - It turns the older part of the chat into notes. Your latest exchanges go
     on word for word, as many as fit in a quarter of the chat. When the latest

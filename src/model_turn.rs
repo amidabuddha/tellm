@@ -20,7 +20,7 @@ use crate::cost;
 use crate::memory::ConversationMemory;
 use crate::ollama;
 use crate::research::ResearchModel;
-use crate::rooms::{ChatMode, FailedTurnRollback, HistoryReset, MAX_HISTORY_BYTES, RoomState};
+use crate::rooms::{ChatMode, FailedTurnRollback, HistoryReset, LARGE_HISTORY_BYTES, RoomState};
 use crate::summary;
 use crate::window::{Loss, Window};
 
@@ -74,7 +74,7 @@ impl PreparedChatRequest {
             .iter()
             .any(|part| !matches!(part, ContentPart::Text { .. }));
         let large = match has_file {
-            true => chat >= window / 8 || self.history_bytes >= MAX_HISTORY_BYTES,
+            true => chat >= window / 8 || self.history_bytes >= LARGE_HISTORY_BYTES,
             false => chat >= window / 2,
         };
         match large {
@@ -1041,7 +1041,7 @@ mod tests {
             ),
             (
                 Some(10),
-                MAX_HISTORY_BYTES,
+                LARGE_HISTORY_BYTES,
                 vec![picture()],
                 window,
                 ChatShare::Large,

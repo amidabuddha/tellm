@@ -1994,7 +1994,7 @@ async fn ask_about_full_chat(
             waits: question.waits,
             can_summarize: question.can_summarize && room.can_be_summarized(window),
             kept: room.kept_by_summary(),
-            files: room.history_bytes() > rooms::MAX_HISTORY_BYTES,
+            files: room.holds_files(),
             leaves_out: room
                 .left_out_by_summary(window)
                 .map(|asked| asked.name.clone()),
@@ -3373,10 +3373,6 @@ async fn run_model_turn(
     if !worker_can_reply(chat_id, handles, cancelled).await {
         return Ok(MessageOutcome::Superseded);
     }
-    if kind == TurnKind::Conversation {
-        keep_history_under_cap(chat_id, handles, cancelled).await;
-    }
-
     let mut prepared = match kind {
         TurnKind::Conversation => build_chat_request(chat_id, input, handles).await?,
         TurnKind::Standalone => build_standalone_request(chat_id, input, handles).await?,
@@ -3637,13 +3633,12 @@ async fn turn_still_wanted(
         .is_some_and(|room| room.generation() == generation)
 }
 
-/// Runs after each committed reply. A chat whose context reached its token
-/// budget, or whose history passed the byte cap, gets a one-time offer: a
-/// message with buttons to summarize it into a new one, start a new chat, or
-/// keep going. Nothing goes to the model until "Summarize" is pressed, since
-/// a summary is one more request over the whole conversation. An offer that
-/// couldn't be sent leaves the chat un-offered, so it is made again after a
-/// later reply if the chat is still at or over a limit.
+/// Runs after each committed reply. A chat that reached its budget gets a
+/// one-time offer: a message with buttons to summarize it into a new one, start
+/// a new chat, or keep going. Nothing goes to the model until "Summarize" is
+/// pressed, since a summary is one more request over the whole conversation. An
+/// offer that couldn't be sent leaves the chat un-offered, so it is made again
+/// after a later reply if the chat is still at its budget.
 async fn offer_summary_when_due(
     chat_id: i64,
     handles: &RuntimeHandles,
@@ -3657,24 +3652,22 @@ async fn offer_summary_when_due(
     let (due, reset_rx) = {
         let rooms = handles.rooms.lock().await;
         let due = rooms.get(chat_id).and_then(|room| {
-            room.summary_offer_due(auth, summary_tokens)
-                .map(|trigger| (trigger, room.kept_by_summary(), room.generation()))
+            let trigger = room.summary_offer_due(auth, summary_tokens)?;
+            let (kept, files) = (room.kept_by_summary(), room.holds_files());
+            let offer = trigger.offer(kept, files);
+            let fallback = trigger.offer_fallback(kept, files);
+            Some((offer, fallback, room.generation()))
         });
         let reset_rx = due.is_some().then(|| handles.reset_epoch.subscribe());
         (due, reset_rx)
     };
-    let (Some((trigger, kept, generation)), Some(reset_rx)) = (due, reset_rx) else {
+    let (Some((offer, fallback, generation)), Some(reset_rx)) = (due, reset_rx) else {
         return Ok(());
     };
     let message_id = match handles
         .telegram
         .with_retry_cancel(reset_rx)
-        .send_buttons_with_fallback(
-            chat_id,
-            &trigger.offer(kept),
-            &buttons::summary_offer(),
-            &trigger.offer_fallback(kept),
-        )
+        .send_buttons_with_fallback(chat_id, &offer, &buttons::summary_offer(), &fallback)
         .await
     {
         Ok(message_id) => message_id,
@@ -3707,43 +3700,6 @@ async fn offer_summary_when_due(
         remove_buttons(chat_id, message_id, handles).await;
     }
     Ok(())
-}
-
-/// Runs before each turn of a room's conversation. A history over the byte
-/// cap, which the chat went on with instead of a summary or a new chat,
-/// loses its oldest whole turns so the request stays under the cap, and
-/// the chat is told. When no summary offer had been delivered yet in chat
-/// mode (for instance after a failed byte-only offer), the notice also
-/// explains that dropped turns can't be included in a summary and points to
-/// `/summary` (for what remains) or `/new`.
-async fn keep_history_under_cap(chat_id: i64, handles: &RuntimeHandles, cancelled: &AtomicBool) {
-    let (dropped, without_offer, has_remaining) = {
-        let mut rooms = handles.rooms.lock().await;
-        match rooms.get_mut(chat_id) {
-            Some(room) => {
-                let without_offer = room.settings.mode == ChatMode::Chat
-                    && room.summary_offer == SummaryOffer::NotMade;
-                let dropped = room.prune_to_byte_cap();
-                (dropped, without_offer, !room.history.is_empty())
-            }
-            None => (0, false, false),
-        }
-    };
-    if dropped == 0 {
-        return;
-    }
-    log::warn!(
-        target: "tellm::history",
-        "history over the byte cap; oldest turns dropped chat_id={chat_id} turns={dropped}"
-    );
-    if worker_can_reply(chat_id, handles, cancelled).await {
-        let notice = if without_offer {
-            summary::pruned_without_offer_notice(dropped, has_remaining)
-        } else {
-            summary::pruned_notice(dropped)
-        };
-        send_best_effort(handles, chat_id, &notice).await;
-    }
 }
 
 /// Sends a notice whose loss must not stop the work around it; a failure
@@ -10417,7 +10373,8 @@ mod tests {
         let fallback = &sent[1];
         assert_eq!(
             fallback,
-            &summary::Trigger::TokenBudget(summary::CONTEXT_SUMMARY_TOKENS).offer_fallback(0)
+            &summary::Trigger::TokenBudget(summary::CONTEXT_SUMMARY_TOKENS)
+                .offer_fallback(0, false)
         );
         assert!(
             !fallback.contains("/summary later"),
@@ -10474,242 +10431,6 @@ mod tests {
         let mode_fallback = sent_texts(&telegram).last().unwrap().clone();
         assert!(mode_fallback.contains("- /mode chat"), "{mode_fallback}");
         assert!(mode_fallback.contains("- /mode message"), "{mode_fallback}");
-    }
-
-    #[tokio::test]
-    async fn crossing_both_limits_warns_about_pruning_and_a_summary_still_covers_everything() {
-        // Case 1: crossing both 150k tokens and 4 MiB warns about both limits,
-        // and the next ordinary turn prunes whole turns and reports the count.
-        let telegram = telegram_mock_with_offer_ids(30);
-        let provider = MockHttpServer::start(vec![
-            completion("Sure.", 148_000, 2_000),
-            completion("After prune.", 1_000, 10),
-        ]);
-        let handles = mock_handles(&telegram, &provider);
-        let cancelled = AtomicBool::new(false);
-        let question = just_under_the_byte_cap(&handles).await;
-
-        handle_model_message(42, text_message(&question), &handles, &cancelled)
-            .await
-            .unwrap();
-
-        let offers = request_bodies(&telegram, "sendMessage");
-        assert_eq!(offers.len(), 1);
-        let offer_text = offers[0]["text"].as_str().unwrap();
-        assert!(offer_text.contains("150k"), "{offer_text}");
-        assert!(offer_text.contains("4 MiB"), "{offer_text}");
-        assert!(
-            offer_text.contains("drop its oldest turns"),
-            "combined offer must warn that pruning is imminent: {offer_text}"
-        );
-        assert!(
-            offer_text.contains("Files and pictures in the older part carry over only"),
-            "{offer_text}"
-        );
-        assert_eq!(
-            handles.rooms.lock().await.get(42).unwrap().history.len(),
-            4,
-            "history stays unpruned while the user decides"
-        );
-
-        handle_model_message(42, text_message("And now?"), &handles, &cancelled)
-            .await
-            .unwrap();
-
-        let requests = provider.requests();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(
-            requests[1].json_body()["messages"],
-            serde_json::json!([
-                { "role": "user", "content": question },
-                { "role": "assistant", "content": "Sure." },
-                { "role": "user", "content": "And now?" }
-            ])
-        );
-        let sent = sent_texts(&telegram);
-        assert_eq!(sent[1], summary::pruned_notice(1));
-        assert!(sent[2].starts_with("After prune."), "{sent:?}");
-
-        // Case 2: an immediate requested summary covers what pruning would have dropped.
-        let telegram = telegram_mock_with_offer_ids(30);
-        let provider = MockHttpServer::start(vec![
-            completion("Sure.", 148_000, 2_000),
-            completion("- Full notes.", 151_000, 200),
-        ]);
-        let handles = mock_handles(&telegram, &provider);
-        let question = just_under_the_byte_cap(&handles).await;
-
-        handle_model_message(42, text_message(&question), &handles, &cancelled)
-            .await
-            .unwrap();
-        handle_allowed_message(42, offer_press_on(30, "/summary"), &handles, &cancelled)
-            .await
-            .unwrap();
-
-        let requests = provider.requests();
-        assert_eq!(requests.len(), 2);
-        let summary_messages = requests[1].json_body()["messages"].clone();
-        assert_eq!(
-            summary_messages.as_array().unwrap().len(),
-            3,
-            "immediate summary must receive the oldest turn before pruning"
-        );
-        assert_eq!(summary_messages[1]["content"], "Long.");
-        assert_eq!(summary_messages[2]["content"], summary::SUMMARY_REQUEST);
-        assert_eq!(
-            handles.rooms.lock().await.get(42).unwrap().history,
-            shared(compat_turn(&question, "Sure.")),
-            "the newest turn goes on as it was"
-        );
-        assert_eq!(
-            handles
-                .rooms
-                .lock()
-                .await
-                .get(42)
-                .unwrap()
-                .summary
-                .as_deref(),
-            Some("- Full notes.")
-        );
-    }
-
-    #[tokio::test]
-    async fn a_failed_byte_only_offer_informs_the_user_at_the_next_prune_without_resending_the_model()
-     {
-        let fail_offer = Arc::new(AtomicBool::new(true));
-        let fail_flag = Arc::clone(&fail_offer);
-        let next_id = std::sync::atomic::AtomicI64::new(30);
-        let telegram = MockHttpServer::start_with(move |request| {
-            if fail_flag.load(Ordering::Acquire) {
-                let is_offer = request.path.ends_with("/sendMessage")
-                    || (request.path.ends_with("/sendRichMessage")
-                        && shown_text(&request.json_body()).contains("4 MiB"));
-                if is_offer {
-                    return MockResponse::json(
-                        500,
-                        serde_json::json!({ "ok": false, "description": "temporary error" }),
-                    );
-                }
-            }
-            if request.path.ends_with("/sendMessage") {
-                let id = next_id.fetch_add(1, Ordering::AcqRel);
-                MockResponse::json(
-                    200,
-                    serde_json::json!({ "ok": true, "result": { "message_id": id } }),
-                )
-            } else {
-                MockResponse::json(
-                    200,
-                    serde_json::json!({ "ok": true, "result": { "message_id": 1 } }),
-                )
-            }
-        });
-        let provider = MockHttpServer::start(vec![
-            completion("Sure.", 1_000, 10),
-            completion("More.", 1_000, 10),
-            completion("Big now.", 148_000, 2_000),
-        ]);
-        let handles = mock_handles(&telegram, &provider);
-        let cancelled = AtomicBool::new(false);
-        let question = just_under_the_byte_cap(&handles).await;
-
-        // Turn crosses 4 MiB (< 150k tokens); reply succeeds, offer delivery fails.
-        let result = handle_model_message(42, text_message(&question), &handles, &cancelled).await;
-        assert!(
-            matches!(result, Ok(MessageOutcome::Answered)),
-            "a delivered reply stays answered even if the follow-up offer fails: {result:?}"
-        );
-        assert_eq!(
-            provider.requests().len(),
-            1,
-            "model request is never re-sent for a missing notice"
-        );
-        {
-            let rooms = handles.rooms.lock().await;
-            let room = rooms.get(42).unwrap();
-            assert!(room.history_bytes() > rooms::MAX_HISTORY_BYTES);
-            assert_eq!(room.summary_offer, SummaryOffer::NotMade);
-        }
-
-        // Telegram recovers before the next message.
-        fail_offer.store(false, Ordering::Release);
-        handle_model_message(42, text_message("And now?"), &handles, &cancelled)
-            .await
-            .unwrap();
-
-        assert_eq!(
-            provider.requests().len(),
-            2,
-            "exactly one ordinary provider call for the next turn"
-        );
-        {
-            let rooms = handles.rooms.lock().await;
-            let room = rooms.get(42).unwrap();
-            assert!(room.history_bytes() <= rooms::MAX_HISTORY_BYTES);
-            assert_eq!(
-                room.summary_offer,
-                SummaryOffer::NotMade,
-                "no stale byte-cap offer after pruning back under 4 MiB"
-            );
-        }
-        assert_eq!(
-            request_bodies(&telegram, "sendMessage").len(),
-            1,
-            "no bogus byte-cap offer sent after the pruned turn"
-        );
-
-        let sent = sent_texts(&telegram);
-        // sent[0] = "Sure." reply, sent[1] = failed offer fallback attempt,
-        // sent[2] = prune notice before turn 3, sent[3] = "More." reply.
-        let prune_notice = sent
-            .iter()
-            .find(|text| text.contains("I dropped its oldest turn"))
-            .expect("prune notice must be sent before the next turn");
-        assert!(
-            prune_notice.contains("can't be included in a summary"),
-            "must not claim dropped turns are recoverable: {prune_notice}"
-        );
-        assert!(prune_notice.contains("/summary"), "{prune_notice}");
-        assert!(prune_notice.contains("/new"), "{prune_notice}");
-        assert!(!prune_notice.contains("/summary later"), "{prune_notice}");
-
-        // Because summary_offer stayed NotMade, crossing a threshold later still offers once.
-        handle_model_message(42, text_message("Later turn"), &handles, &cancelled)
-            .await
-            .unwrap();
-        assert_eq!(provider.requests().len(), 3);
-        assert_eq!(request_bodies(&telegram, "sendMessage").len(), 2);
-        assert_eq!(
-            handles.rooms.lock().await.get(42).unwrap().summary_offer,
-            SummaryOffer::Open {
-                chat_id: 42,
-                message_id: 30,
-            }
-        );
-    }
-
-    #[tokio::test]
-    async fn dropping_all_prior_turns_after_a_missed_offer_does_not_offer_summary_of_nothing() {
-        let telegram = telegram_mock_with_offer_ids(30);
-        let provider = MockHttpServer::start(vec![completion("Fresh answer.", 1_000, 10)]);
-        let handles = mock_handles(&telegram, &provider);
-        let cancelled = AtomicBool::new(false);
-        // Simulate a single >4 MiB turn whose offer was not delivered.
-        handles.rooms.lock().await.get_or_default(42).append_turn(
-            WireFormat::Compat,
-            compat_turn(&"x".repeat(rooms::MAX_HISTORY_BYTES + 100), "Huge."),
-        );
-
-        handle_model_message(42, text_message("Next"), &handles, &cancelled)
-            .await
-            .unwrap();
-
-        assert_eq!(provider.requests().len(), 1);
-        let sent = sent_texts(&telegram);
-        assert_eq!(sent[0], summary::pruned_without_offer_notice(1, false));
-        assert!(!sent[0].contains("/summary"), "{sent:?}");
-        assert!(sent[0].contains("/new starts fresh."), "{sent:?}");
     }
 
     #[tokio::test]
@@ -10814,7 +10535,7 @@ mod tests {
         assert_eq!(offers.len(), 1);
         assert_eq!(
             offers[0]["text"],
-            summary::Trigger::TokenBudget(summary::CONTEXT_SUMMARY_TOKENS).offer(0)
+            summary::Trigger::TokenBudget(summary::CONTEXT_SUMMARY_TOKENS).offer(0, false)
         );
         assert_eq!(
             buttons_of(&offers[0]),
@@ -10941,34 +10662,42 @@ mod tests {
         assert_eq!(room.summary_offer, SummaryOffer::NotMade);
     }
 
-    /// Fills chat 42's history to just under the byte cap and returns a
-    /// question whose turn takes it over.
-    async fn just_under_the_byte_cap(handles: &RuntimeHandles) -> String {
+    /// Puts an exchange into chat 42 that only a file could make so large.
+    async fn add_a_large_exchange(handles: &RuntimeHandles, wire_format: WireFormat) {
         let mut rooms = handles.rooms.lock().await;
         let room = rooms.get_or_default(42);
-        room.append_turn(
-            WireFormat::Compat,
-            compat_turn(&"x".repeat(rooms::MAX_HISTORY_BYTES - 1_000), "Long."),
-        );
-        assert!(room.history_bytes() <= rooms::MAX_HISTORY_BYTES);
-        format!("And then? {}", "y".repeat(2_000))
+        let file = "x".repeat(rooms::LARGE_HISTORY_BYTES);
+        room.append_turn(wire_format, compat_turn(&file, "Long."));
+        assert!(room.holds_files());
     }
 
     #[tokio::test]
-    async fn a_history_over_the_byte_cap_is_offered_a_summary_then_cut_before_the_next_message() {
+    async fn a_large_chat_keeps_every_exchange_and_gets_its_offer_by_its_tokens() {
         let telegram = telegram_mock();
         let provider = MockHttpServer::start(vec![
             completion("Sure.", 1_000, 10),
-            completion("More.", 1_000, 10),
+            completion("More.", 149_000, 1_000),
         ]);
         let handles = mock_handles(&telegram, &provider);
         let cancelled = AtomicBool::new(false);
-        let question = just_under_the_byte_cap(&handles).await;
+        add_a_large_exchange(&handles, WireFormat::Compat).await;
 
-        handle_model_message(42, text_message(&question), &handles, &cancelled)
+        handle_model_message(42, text_message("And then?"), &handles, &cancelled)
+            .await
+            .unwrap();
+        assert!(request_bodies(&telegram, "sendMessage").is_empty());
+        handle_model_message(42, text_message("And now?"), &handles, &cancelled)
             .await
             .unwrap();
 
+        let file = "x".repeat(rooms::LARGE_HISTORY_BYTES);
+        let mut expected = compat_turn(&file, "Long.");
+        expected.extend(compat_turn("And then?", "Sure."));
+        expected.push(serde_json::json!({ "role": "user", "content": "And now?" }));
+        assert_eq!(
+            provider.requests()[1].json_body()["messages"],
+            serde_json::json!(expected)
+        );
         let offers = request_bodies(&telegram, "sendMessage");
         assert_eq!(offers.len(), 1);
         let kept = handles
@@ -10980,77 +10709,34 @@ mod tests {
             .kept_by_summary();
         assert_eq!(
             offers[0]["text"],
-            summary::Trigger::HistoryBytes.offer(kept)
+            summary::Trigger::TokenBudget(summary::CONTEXT_SUMMARY_TOKENS).offer(kept, true)
         );
-        assert_eq!(
-            handles.rooms.lock().await.get(42).unwrap().history.len(),
-            4,
-            "nothing is dropped before the chat can choose"
-        );
-
-        handle_model_message(42, text_message("And now?"), &handles, &cancelled)
-            .await
-            .unwrap();
-
-        let requests = provider.requests();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(
-            requests[1].json_body()["messages"],
-            serde_json::json!([
-                { "role": "user", "content": question },
-                { "role": "assistant", "content": "Sure." },
-                { "role": "user", "content": "And now?" }
-            ])
-        );
-        let sent = sent_texts(&telegram);
-        assert_eq!(sent.len(), 3, "{sent:?}");
-        assert_eq!(sent[1], summary::pruned_notice(1));
-        assert!(sent[2].starts_with("More."), "{sent:?}");
-        assert_eq!(request_bodies(&telegram, "sendMessage").len(), 1);
     }
 
     #[tokio::test]
-    async fn history_over_the_byte_cap_is_cut_even_when_telegram_fails() {
-        let telegram = MockHttpServer::start(
-            (0..40)
-                .map(|_| {
-                    MockResponse::json(
-                        500,
-                        serde_json::json!({ "ok": false, "description": "boom" }),
-                    )
-                })
-                .collect(),
-        );
-        let provider = MockHttpServer::start(vec![
-            completion("Sure.", 1_000, 10),
-            completion("More.", 1_000, 10),
-        ]);
-        let handles = mock_handles(&telegram, &provider);
+    async fn a_large_plan_chat_gets_its_offer_once_by_its_size_and_keeps_every_exchange() {
+        let telegram = telegram_mock();
+        let provider = MockHttpServer::start(Vec::new());
+        let (handles, limited, sent) = plan_handles(&telegram, &provider).await;
+        limited.store(false, Ordering::Release);
         let cancelled = AtomicBool::new(false);
-        let question = just_under_the_byte_cap(&handles).await;
+        add_a_large_exchange(&handles, WireFormat::Responses).await;
 
-        let result = handle_model_message(42, text_message(&question), &handles, &cancelled).await;
-        assert!(result.is_err(), "the undelivered reply is still reported");
-        {
-            let rooms = handles.rooms.lock().await;
-            let room = rooms.get(42).unwrap();
-            assert!(room.history_bytes() > rooms::MAX_HISTORY_BYTES);
-            assert_eq!(
-                room.summary_offer,
-                SummaryOffer::NotMade,
-                "an offer that couldn't be sent leaves the chat un-offered"
-            );
+        for text in ["And then?", "And now?"] {
+            handle_model_message(42, text_message(text), &handles, &cancelled)
+                .await
+                .unwrap();
         }
 
-        let result = handle_model_message(42, text_message("And now?"), &handles, &cancelled).await;
-        assert!(result.is_err());
-        let mut expected = compat_turn(&question, "Sure.");
-        expected.extend(compat_turn("And now?", "More."));
-        assert_eq!(
-            handles.rooms.lock().await.get(42).unwrap().history,
-            shared(expected),
-            "the cut ran although no notice could be sent"
-        );
+        for (_, request) in sent.lock().unwrap().iter() {
+            assert_eq!(request.history[1]["content"], "Long.");
+        }
+        assert_eq!(asked(&sent).len(), 2);
+        let offers = request_bodies(&telegram, "sendMessage");
+        assert_eq!(offers.len(), 1);
+        let reached = "This chat reached 4 MiB, mostly files and pictures, so";
+        let text = offers[0]["text"].as_str().unwrap();
+        assert!(text.starts_with(reached), "{text}");
     }
 
     /// The approved chats' ids, in order.
