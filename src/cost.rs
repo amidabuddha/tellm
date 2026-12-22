@@ -16,7 +16,7 @@
 mod plan;
 
 use tellm_config::{ModelAuth, ModelConfig, ModelPrice};
-use tellm_core::Usage;
+use tellm_core::{ChatResponse, Usage};
 
 use crate::summary::CONTEXT_SUMMARY_TOKENS;
 
@@ -41,9 +41,26 @@ pub(crate) struct ReplyCost {
 }
 
 impl ReplyCost {
+    pub(crate) fn for_response(response: &ChatResponse, model: &ModelConfig) -> Self {
+        Self::for_requests(response.usage, response.billable_usages(), model)
+    }
+
+    #[cfg(test)]
     pub(crate) fn for_model(usage: Option<Usage>, model: &ModelConfig) -> Self {
+        Self::for_requests(usage, &[], model)
+    }
+
+    pub(crate) fn for_requests(
+        usage: Option<Usage>,
+        requests: &[Usage],
+        model: &ModelConfig,
+    ) -> Self {
         match model.auth {
-            ModelAuth::ApiKey => Self::new(usage, model.price.as_ref()),
+            ModelAuth::ApiKey => Self {
+                usage,
+                cost: priced_requests(usage, requests, model.price.as_ref()),
+                research: None,
+            },
             ModelAuth::ChatGpt => Self {
                 usage,
                 cost: None,
@@ -52,6 +69,7 @@ impl ReplyCost {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn new(usage: Option<Usage>, price: Option<&ModelPrice>) -> Self {
         Self {
             usage,
@@ -118,10 +136,31 @@ pub(crate) struct ResearchCost {
 }
 
 impl ResearchCost {
+    pub(crate) fn for_spend(spend: &crate::research::ResearchSpend, model: &ModelConfig) -> Self {
+        Self::for_requests(
+            spend.calls,
+            spend.failed,
+            spend.usage,
+            &spend.request_usages,
+            model,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn for_model(
         calls: u64,
         failed: u64,
         usage: Option<Usage>,
+        model: &ModelConfig,
+    ) -> Self {
+        Self::for_requests(calls, failed, usage, &[], model)
+    }
+
+    pub(crate) fn for_requests(
+        calls: u64,
+        failed: u64,
+        usage: Option<Usage>,
+        requests: &[Usage],
         model: &ModelConfig,
     ) -> Self {
         if model.auth == ModelAuth::ChatGpt {
@@ -133,10 +172,22 @@ impl ResearchCost {
                 cost: Some((0.0, CostSource::Reported)),
             }
         } else {
-            Self::new(calls, failed, usage, model.price.as_ref())
+            let cost = if failed >= calls {
+                Some((0.0, CostSource::Reported))
+            } else {
+                priced_requests(usage, requests, model.price.as_ref())
+            };
+            Self {
+                calls,
+                failed,
+                on_plan: false,
+                usage,
+                cost,
+            }
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn new(
         calls: u64,
         failed: u64,
@@ -159,15 +210,47 @@ impl ResearchCost {
 }
 
 /// A reported cost wins over the configured price.
+#[cfg(test)]
 fn priced(usage: Option<Usage>, price: Option<&ModelPrice>) -> Option<(f64, CostSource)> {
-    let reported = usage
-        .and_then(|usage| usage.reported_cost_usd)
-        .map(|usd| (usd, CostSource::Reported));
-    reported.or_else(|| {
-        usage
-            .zip(price)
-            .map(|(usage, price)| (price.cost_usd(&usage), CostSource::Estimated))
-    })
+    usage.and_then(|usage| priced_request(&usage, price))
+}
+
+/// Prices a single provider request: a provider-reported cost wins over the
+/// configured price table; otherwise the model's `price` table applies its
+/// long-context tier to this single request alone.
+// Checked 2026-12-21 against developers.openai.com/api/docs/models/gpt-6.3-astra:
+// long-context pricing (> 272,000 input tokens) applies per API request, never
+// across summed multi-request turns.
+fn priced_request(usage: &Usage, price: Option<&ModelPrice>) -> Option<(f64, CostSource)> {
+    usage
+        .reported_cost_usd
+        .map(|usd| (usd, CostSource::Reported))
+        .or_else(|| price.map(|price| (price.cost_usd(usage), CostSource::Estimated)))
+}
+
+/// Prices a multi-request reply or research spend by pricing each provider
+/// request under its own tier and summing the resulting costs before any
+/// display rounding. Returns `None` if usage is unknown or any request has
+/// neither a reported cost nor a configured price.
+fn priced_requests(
+    summary_usage: Option<Usage>,
+    requests: &[Usage],
+    price: Option<&ModelPrice>,
+) -> Option<(f64, CostSource)> {
+    let summary_usage = summary_usage?;
+    let slice = if requests.is_empty() {
+        std::slice::from_ref(&summary_usage)
+    } else {
+        requests
+    };
+    let mut total_usd = 0.0;
+    let mut source = CostSource::Reported;
+    for request in slice {
+        let (usd, req_source) = priced_request(request, price)?;
+        total_usd += usd;
+        source = combined(source, req_source);
+    }
+    Some((total_usd, source))
 }
 
 fn combined(left: CostSource, right: CostSource) -> CostSource {

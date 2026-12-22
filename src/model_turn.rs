@@ -984,6 +984,7 @@ mod tests {
             images,
             turn_items: vec![serde_json::json!({ "type": "reasoning", "id": "rs_1" })],
             usage: None,
+            request_usages: Vec::new(),
             research_calls: Vec::new(),
             incomplete: false,
         };

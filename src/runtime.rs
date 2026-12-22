@@ -3079,14 +3079,10 @@ async fn run_model_turn(
                 return Ok(MessageOutcome::Superseded);
             }
             let turn_items = std::mem::take(&mut response.turn_items);
-            let mut reply_cost = cost::ReplyCost::for_model(response.usage, &prepared.model_config);
+            let mut reply_cost = cost::ReplyCost::for_response(&response, &prepared.model_config);
             if let (Some(spend), Some(researcher)) = (research_spend, &prepared.researcher) {
-                reply_cost = reply_cost.with_research(cost::ResearchCost::for_model(
-                    spend.calls,
-                    spend.failed,
-                    spend.usage,
-                    &researcher.config,
-                ));
+                reply_cost = reply_cost
+                    .with_research(cost::ResearchCost::for_spend(&spend, &researcher.config));
             }
             // The cost joins the room's total only with the turn it paid for,
             // so a reply dropped by a reset never counts toward the new chat.
@@ -3504,7 +3500,7 @@ async fn summarize_into_new_chat(
     }
 
     let summary = response.text.trim().to_string();
-    let reply_cost = cost::ReplyCost::for_model(response.usage, &prepared.model_config);
+    let reply_cost = cost::ReplyCost::for_response(&response, &prepared.model_config);
     let (committed, reset_rx) = {
         let mut rooms = handles.rooms.lock().await;
         let committed = rooms.get_mut(chat_id).and_then(|room| {
@@ -7880,6 +7876,7 @@ mod tests {
             images: Vec::new(),
             turn_items: Vec::new(),
             usage: None,
+            request_usages: Vec::new(),
             research_calls: Vec::new(),
             incomplete: false,
         }
@@ -10144,6 +10141,7 @@ mod tests {
                         reported_cost_usd: Some(0.01),
                         ..Default::default()
                     }),
+                    request_usages: Vec::new(),
                     research_calls: Vec::new(),
                     incomplete: false,
                 })
@@ -10212,6 +10210,7 @@ mod tests {
                         reported_cost_usd: Some(0.01),
                         ..Default::default()
                     }),
+                    request_usages: Vec::new(),
                     research_calls: Vec::new(),
                     incomplete: false,
                 })

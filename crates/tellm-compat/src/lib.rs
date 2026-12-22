@@ -198,6 +198,7 @@ impl Provider for Compat {
             images: Vec::<GeneratedImage>::new(),
             turn_items: vec![user_message, message],
             usage,
+            request_usages: Vec::new(),
             research_calls: Vec::new(),
             incomplete,
         })

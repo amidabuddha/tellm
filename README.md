@@ -451,10 +451,12 @@ input_multiplier = 2.0
 output_multiplier = 1.5
 ```
 
-The optional long-context tier applies to each reply separately, based
-on all its input tokens. It scales the input and cache rates together
-and leaves the search price unchanged. Actual API caching and billable
-search counts can differ. The comparison never spends API credit.
+The optional long-context tier applies to each provider request
+separately, based on that request's total input tokens (so a multi-request
+research turn prices each request under its own tier before adding up the
+reply). It scales the input and cache rates together and leaves the search
+price unchanged. Actual API caching and billable search counts can differ.
+The comparison never spends API credit.
 
 On other routes a reply ends with a line such as
 `Cost ≈ $0.031 (2 searches) · this chat ≈ $0.42 · 48k of 150k tokens`:

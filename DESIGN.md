@@ -607,12 +607,17 @@ calls a billing API and never fetches prices.
   missing cache price falls back to `input`. A missing search price counts
   searches as free. Prices are the user's to keep current. Without a reported cost or a
   price, the reply shows its token counts instead.
-- A price table can include `[models.KEY.price.long_context]`. When one
-  reply's total input exceeds `above_input_tokens`, `input_multiplier`
-  scales all input charges including cache reads and writes, and
-  `output_multiplier` scales the output charge. The search fee stays flat.
-  The tier uses the reply's input across its requests. The running chat
-  total never selects a tier.
+- A price table can include `[models.KEY.price.long_context]`. When a
+  single provider request's total input exceeds `above_input_tokens`,
+  `input_multiplier` scales that request's input charges including cache
+  reads and writes, and `output_multiplier` scales its output charge; the
+  search fee stays flat (checked 2026-12-21 against
+  developers.openai.com/api/docs/models/gpt-6.3-astra). Multi-request
+  replies — a research turn's main-model requests, multiple successful
+  research calls, and Anthropic `pause_turn` continuations — price each
+  provider request under its own tier and sum the resulting costs before
+  display rounding, while keeping summed token totals and the last
+  request's context size. The running chat total never selects a tier.
 - A ChatGPT plan reply uses its optional model price only for an
   illustrative API equivalent. The room records this separately from
   spending, adding each reply's estimate before display rounding. The

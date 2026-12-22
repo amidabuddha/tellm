@@ -709,6 +709,17 @@ async fn usage_keeps_cache_buckets_apart_and_sums_pause_turn_requests() {
         "the conversation's size is the last request's, which resent the first; \
          the billed sum would count the cached prompt twice"
     );
+    let per_request = response.billable_usages();
+    assert_eq!(
+        per_request.len(),
+        2,
+        "pause_turn keeps per-request usage for tier pricing"
+    );
+    assert_eq!(per_request[0].total_input_tokens(), 21 + 188086);
+    assert_eq!(per_request[0].output_tokens, 393);
+    assert_eq!(per_request[0].web_searches, 2);
+    assert_eq!(per_request[1].total_input_tokens(), 30 + 188086);
+    assert_eq!(per_request[1].output_tokens, 100);
 }
 
 #[tokio::test]

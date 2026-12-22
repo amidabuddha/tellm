@@ -293,6 +293,7 @@ impl Provider for Gemini {
             images,
             turn_items,
             usage,
+            request_usages: Vec::new(),
             research_calls: Vec::new(),
             incomplete,
         })

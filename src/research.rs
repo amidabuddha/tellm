@@ -121,7 +121,7 @@ impl Limits {
 }
 
 /// What a turn's research calls used.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct ResearchSpend {
     /// Calls sent to the research model, failed ones included.
     pub(crate) calls: u64,
@@ -129,6 +129,10 @@ pub(crate) struct ResearchSpend {
     /// The successful calls' usage, summed; `None` when one of them reported
     /// none, or none succeeded.
     pub(crate) usage: Option<Usage>,
+    /// Per-request usage for each successful research request, kept so each
+    /// request selects its own price tier before costs are summed. Empty
+    /// whenever `usage` is `None`.
+    pub(crate) request_usages: Vec<Usage>,
 }
 
 /// A finished turn: one reply holding every request's text and images, the
@@ -173,6 +177,7 @@ where
     let mut images = Vec::new();
     let mut usage: Option<Usage> = None;
     let mut usage_known = true;
+    let mut main_request_usages: Vec<Usage> = Vec::new();
     let mut spend: Option<ResearchSpend> = None;
     let mut calls_left = limits.calls;
     let mut sources = Vec::new();
@@ -184,10 +189,15 @@ where
             &mut sources,
             own_search_sources(main.wire_format, &response),
         );
-        match (response.usage, usage.as_mut()) {
-            (Some(request_usage), Some(total)) => total.add(&request_usage),
-            (Some(request_usage), None) => usage = Some(request_usage),
-            (None, _) => usage_known = false,
+        match response.usage {
+            Some(request_usage) => {
+                main_request_usages.extend_from_slice(response.billable_usages());
+                match usage.as_mut() {
+                    Some(total) => total.add(&request_usage),
+                    None => usage = Some(request_usage),
+                }
+            }
+            None => usage_known = false,
         }
         turn_items.extend(response.turn_items);
         if !response.text.trim().is_empty() {
@@ -207,6 +217,11 @@ where
                     images,
                     turn_items,
                     usage: usage.filter(|_| usage_known),
+                    request_usages: if usage_known {
+                        main_request_usages
+                    } else {
+                        Vec::new()
+                    },
                     research_calls: Vec::new(),
                     incomplete: response.incomplete,
                 },
@@ -268,17 +283,24 @@ fn without_research_calls(
 fn add_spend(total: &mut ResearchSpend, round: ResearchSpend) {
     let earlier_success = total.calls > total.failed;
     let round_success = round.calls > round.failed;
-    total.usage = match (earlier_success, round_success) {
-        (_, false) => total.usage,
-        (false, true) => round.usage,
+    match (earlier_success, round_success) {
+        (_, false) => {}
+        (false, true) => {
+            total.usage = round.usage;
+            total.request_usages = round.request_usages;
+        }
         (true, true) => match (total.usage, round.usage) {
             (Some(mut sum), Some(more)) => {
                 sum.add(&more);
-                Some(sum)
+                total.usage = Some(sum);
+                total.request_usages.extend(round.request_usages);
             }
-            _ => None,
+            _ => {
+                total.usage = None;
+                total.request_usages.clear();
+            }
         },
-    };
+    }
     total.calls += round.calls;
     total.failed += round.failed;
 }
@@ -327,6 +349,7 @@ where
     // sum unknown, and a round where every call failed has none.
     let mut usage_sum: Option<Usage> = None;
     let mut usage_unknown = false;
+    let mut request_usages: Vec<Usage> = Vec::new();
     let dispatched = spend.calls;
     let started = Instant::now();
     let wire_format = researcher.map(|researcher| researcher.config.wire_format);
@@ -343,10 +366,15 @@ where
         };
         match result {
             Ok(response) => {
-                match (response.usage, usage_sum.as_mut()) {
-                    (Some(more), Some(sum)) => sum.add(&more),
-                    (Some(first), None) => usage_sum = Some(first),
-                    (None, _) => usage_unknown = true,
+                match response.usage {
+                    Some(more) => {
+                        request_usages.extend_from_slice(response.billable_usages());
+                        match usage_sum.as_mut() {
+                            Some(sum) => sum.add(&more),
+                            None => usage_sum = Some(more),
+                        }
+                    }
+                    None => usage_unknown = true,
                 }
                 let cited = cited_sources(&response, wire_format);
                 outputs[index] = Some(findings(&response, &cited));
@@ -365,6 +393,11 @@ where
         }
     }
     spend.usage = usage_sum.filter(|_| !usage_unknown);
+    spend.request_usages = if usage_unknown {
+        Vec::new()
+    } else {
+        request_usages
+    };
     add_sources(sources, call_sources.into_iter().flatten());
 
     let results = calls
@@ -800,7 +833,8 @@ mod tests {
             Some(ResearchSpend {
                 calls: 1,
                 failed: 0,
-                usage: usage(50, 30, 2)
+                usage: usage(50, 30, 2),
+                request_usages: usage(50, 30, 2).into_iter().collect(),
             })
         );
     }
@@ -952,7 +986,8 @@ mod tests {
             Some(ResearchSpend {
                 calls: 1,
                 failed: 1,
-                usage: None
+                usage: None,
+                request_usages: Vec::new(),
             })
         );
         // The provider's error text stays out of the room model's request.
@@ -1311,5 +1346,416 @@ mod tests {
         ] {
             assert!(!text.contains("  "), "{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn research_turn_prices_each_request_before_summing_tier_costs() {
+        let mut openai = crate::wizard::model_config_from_preset(
+            crate::wizard::preset_by_key("openai").unwrap(),
+        );
+        openai.researcher = Some("sol".to_string());
+        let mut researcher = sol();
+        researcher.config.price = Some(tellm_config::ModelPrice {
+            input: 2.0,
+            cached_input: Some(0.10),
+            cache_write: Some(2.5),
+            output: 10.0,
+            web_search: Some(10.0),
+            long_context: Some(tellm_config::LongContextPrice {
+                above_input_tokens: 200_000,
+                input_multiplier: 2.0,
+                output_multiplier: 1.5,
+            }),
+        });
+
+        // 1. 140,000 then 141,000 ordinary input + 1,000 output each.
+        // Summed input is 281,000 (> 272k), yet neither request crossed 272k.
+        // Expected main-model estimate: 1.160 + 1.168 = $2.328 (not $4.616).
+        let (_, dispatch) = scripted(vec![
+            ChatResponse {
+                text: String::new(),
+                turn_items: vec![json!({"round": 0, "calls": 1})],
+                usage: usage(140_000, 1_000, 0),
+                research_calls: calls(&[Some("check fact")]),
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                text: "Done.".to_string(),
+                turn_items: vec![json!({"round": 1, "answer": "Done."})],
+                usage: usage(141_000, 1_000, 0),
+                ..ChatResponse::default()
+            },
+        ]);
+        let done = complete_turn(
+            &openai,
+            request(),
+            Some(&researcher),
+            Limits::MESSAGE,
+            dispatch,
+            yes,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let total_usage = done.response.usage.expect("main usage");
+        assert_eq!(total_usage.input_tokens, 281_000);
+        assert_eq!(total_usage.output_tokens, 2_000);
+        assert_eq!(total_usage.context_size(), 142_000);
+        assert_eq!(done.response.turn_items.len(), 2);
+
+        let main_cost = crate::cost::ReplyCost::for_response(&done.response, &openai);
+        let (usd, source) = main_cost.cost.expect("estimated main cost");
+        assert_eq!(source, crate::cost::CostSource::Estimated);
+        assert!(
+            (usd - 2.328).abs() < 1e-9,
+            "140k then 141k must price each request under standard tier ($2.328), got ${usd}"
+        );
+
+        // Verify reply footer and /cost with researcher kept separate (sol: 50 in + 30 out + 2 searches = $0.0204).
+        let research_cost = crate::cost::ResearchCost::for_spend(
+            done.research.as_ref().unwrap(),
+            &researcher.config,
+        );
+        let full_reply = main_cost.with_research(research_cost);
+        let mut chat = crate::cost::ChatCost::default();
+        let footer = chat
+            .record_reply(
+                &full_reply,
+                &openai,
+                true,
+                Some(crate::cost::ChatSize::exact(total_usage.context_size())),
+            )
+            .expect("footer");
+        // 2.328 + 0.0204 = $2.3484 -> $2.35; research = $0.0204 -> $0.020.
+        assert_eq!(
+            footer,
+            "Cost ≈ $2.35 (2 searches, research ≈ $0.020) · this chat ≈ $2.35 · 142k of 150k tokens"
+        );
+        let cost_summary = crate::cost::summary(
+            &chat,
+            true,
+            crate::cost::PricedModel::new("openai", Some(&openai)),
+            Some(crate::cost::PricedModel::new(
+                "sol",
+                Some(&researcher.config),
+            )),
+            Some(crate::cost::ChatSize::exact(total_usage.context_size())),
+        );
+        assert!(
+            cost_summary.contains("This chat: ≈ $2.35 over 1 reply"),
+            "{cost_summary}"
+        );
+        assert!(
+            cost_summary.contains("Tokens: 281k in · 2k out"),
+            "{cost_summary}"
+        );
+        assert!(
+            cost_summary.contains("Chat size: 142k of 150k tokens"),
+            "{cost_summary}"
+        );
+        assert!(
+            cost_summary
+                .contains("Research by sol: 1 call · 2 searches · 50 in · 30 out · ≈ $0.020"),
+            "{cost_summary}"
+        );
+
+        // 2. 140,000 then 300,000 ordinary input + 1,000 output each.
+        // Request 1 uses standard tier ($1.160), request 2 uses long-context ($4.860) -> $6.020
+        // (catches applying the last request's tier to the whole turn, which would give $7.160).
+        let (_, dispatch) = scripted(vec![
+            ChatResponse {
+                text: String::new(),
+                turn_items: vec![json!({"round": 0, "calls": 1})],
+                usage: usage(140_000, 1_000, 0),
+                research_calls: calls(&[Some("check large fact")]),
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                text: "Done.".to_string(),
+                turn_items: vec![json!({"round": 1, "answer": "Done."})],
+                usage: usage(300_000, 1_000, 0),
+                ..ChatResponse::default()
+            },
+        ]);
+        let done = complete_turn(
+            &openai,
+            request(),
+            Some(&researcher),
+            Limits::MESSAGE,
+            dispatch,
+            yes,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let reply_cost = crate::cost::ReplyCost::for_response(&done.response, &openai);
+        let (usd, _) = reply_cost.cost.expect("estimated cost");
+        assert!(
+            (usd - 6.020).abs() < 1e-9,
+            "140k then 300k must sum $1.160 + $4.860 = $6.020, got ${usd}"
+        );
+        assert_eq!(done.response.usage.unwrap().context_size(), 301_000);
+
+        // 3. 272,000 alone ($2.216) and 272,001 alone ($4.412016).
+        for (input_tokens, expected_usd) in [(272_000_u64, 2.216_f64), (272_001, 4.412_016)] {
+            let (_, dispatch) = scripted(vec![ChatResponse {
+                text: "Single.".to_string(),
+                turn_items: vec![json!({"round": 0})],
+                usage: usage(input_tokens, 1_000, 0),
+                ..ChatResponse::default()
+            }]);
+            let done = complete_turn(
+                &openai,
+                request(),
+                Some(&researcher),
+                Limits::MESSAGE,
+                dispatch,
+                yes,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let (usd, _) = crate::cost::ReplyCost::for_response(&done.response, &openai)
+                .cost
+                .expect("estimated cost");
+            assert!(
+                (usd - expected_usd).abs() < 1e-9,
+                "single request {input_tokens} expected ${expected_usd}, got ${usd}"
+            );
+        }
+
+        // 4. Multiple successful calls to a priced research model with its own long-context tier:
+        //    (a) two 150k-input calls (summed 300k > 200k threshold) each priced at standard tier:
+        //        2 * (0.150 * 2.0 + 0.0005 * 10.0 + 0.01) = 2 * 0.315 = $0.630 (not $1.235).
+        //    (b) one 150k-input call ($0.315) + one 250k-input call (long-context: 0.250*4 + 0.0005*15 + 0.01 = $1.0175)
+        //        = $1.3325.
+        for (sol_usages, expected_research_usd, expected_footer_research) in [
+            (
+                vec![(150_000_u64, 500_u64, 1_u64), (150_000, 500, 1)],
+                0.630_f64,
+                "$0.630",
+            ),
+            (vec![(150_000, 500, 1), (250_000, 500, 1)], 1.3325, "$1.33"),
+        ] {
+            let main_replies = Arc::new(Mutex::new(
+                vec![
+                    ChatResponse {
+                        text: String::new(),
+                        turn_items: vec![json!({"round": 0})],
+                        usage: usage(10_000, 100, 0),
+                        research_calls: calls(&[Some("first brief"), Some("second brief")]),
+                        ..ChatResponse::default()
+                    },
+                    ChatResponse {
+                        text: "Combined.".to_string(),
+                        turn_items: vec![json!({"round": 1})],
+                        usage: usage(12_000, 100, 0),
+                        ..ChatResponse::default()
+                    },
+                ]
+                .into_iter(),
+            ));
+            let research_replies = Arc::new(Mutex::new(sol_usages.into_iter()));
+            let dispatch = move |config: ModelConfig, _req: ChatRequest| {
+                let main_replies = Arc::clone(&main_replies);
+                let research_replies = Arc::clone(&research_replies);
+                Box::pin(async move {
+                    if config.model_name == "gpt-6.2-sol" {
+                        let (inp, out, searches) = research_replies.lock().unwrap().next().unwrap();
+                        return Ok(ChatResponse {
+                            text: "Found.".to_string(),
+                            usage: usage(inp, out, searches),
+                            ..ChatResponse::default()
+                        });
+                    }
+                    Ok(main_replies.lock().unwrap().next().unwrap())
+                }) as Reply
+            };
+            let done = complete_turn(
+                &openai,
+                request(),
+                Some(&researcher),
+                Limits::MESSAGE,
+                dispatch,
+                yes,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let spend = done.research.expect("research spend");
+            assert_eq!(spend.calls, 2);
+            assert_eq!(spend.failed, 0);
+            assert_eq!(spend.request_usages.len(), 2);
+
+            let research_cost = crate::cost::ResearchCost::for_spend(&spend, &researcher.config);
+            let (usd, source) = research_cost.cost.expect("estimated research cost");
+            assert_eq!(source, crate::cost::CostSource::Estimated);
+            assert!(
+                (usd - expected_research_usd).abs() < 1e-9,
+                "expected research ${expected_research_usd}, got ${usd}"
+            );
+
+            let full = crate::cost::ReplyCost::for_response(&done.response, &openai)
+                .with_research(research_cost);
+            let mut chat = crate::cost::ChatCost::default();
+            let footer = chat
+                .record_reply(&full, &openai, true, None)
+                .expect("footer");
+            assert!(
+                footer.contains(&format!("research ≈ {expected_footer_research}")),
+                "footer={footer}"
+            );
+            let cost_summary = crate::cost::summary(
+                &chat,
+                true,
+                crate::cost::PricedModel::new("openai", Some(&openai)),
+                Some(crate::cost::PricedModel::new(
+                    "sol",
+                    Some(&researcher.config),
+                )),
+                None,
+            );
+            assert!(
+                cost_summary.contains(&format!("≈ {expected_footer_research}")),
+                "summary={cost_summary}"
+            );
+
+            // A ChatGPT plan researcher still adds $0 API charge even across multiple calls.
+            let mut plan_researcher = researcher.config.clone();
+            plan_researcher.auth = tellm_config::ModelAuth::ChatGpt;
+            let plan_cost = crate::cost::ResearchCost::for_spend(&spend, &plan_researcher);
+            assert_eq!(
+                plan_cost.cost,
+                Some((0.0, crate::cost::CostSource::Reported))
+            );
+        }
+
+        // 5. Provider-reported costs across multi-request turns, cache+search pricing, and unknown usage.
+        let mut unpriced = openai.clone();
+        unpriced.price = None;
+        let (_, dispatch) = scripted(vec![
+            ChatResponse {
+                text: String::new(),
+                turn_items: vec![json!({"round": 0})],
+                usage: Some(Usage {
+                    input_tokens: 1_000,
+                    output_tokens: 100,
+                    reported_cost_usd: Some(0.10),
+                    ..Usage::default()
+                }),
+                research_calls: calls(&[Some("check")]),
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                text: "Reported.".to_string(),
+                turn_items: vec![json!({"round": 1})],
+                usage: Some(Usage {
+                    input_tokens: 2_000,
+                    output_tokens: 200,
+                    reported_cost_usd: Some(0.25),
+                    ..Usage::default()
+                }),
+                ..ChatResponse::default()
+            },
+        ]);
+        let done = complete_turn(
+            &unpriced,
+            request(),
+            Some(&researcher),
+            Limits::MESSAGE,
+            dispatch,
+            yes,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let reported_cost = crate::cost::ReplyCost::for_response(&done.response, &unpriced);
+        assert_eq!(
+            reported_cost.cost,
+            Some((0.35, crate::cost::CostSource::Reported))
+        );
+
+        // Cache + search pricing across two requests where only request 2 crosses 272k total input.
+        let (_, dispatch) = scripted(vec![
+            ChatResponse {
+                text: String::new(),
+                turn_items: vec![json!({"round": 0})],
+                usage: Some(Usage {
+                    input_tokens: 100_000,
+                    cached_input_tokens: 100_000,
+                    cache_write_tokens: 20_000,
+                    output_tokens: 500,
+                    web_searches: 1,
+                    ..Usage::default()
+                }),
+                research_calls: calls(&[Some("check")]),
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                text: "Cached.".to_string(),
+                turn_items: vec![json!({"round": 1})],
+                usage: Some(Usage {
+                    input_tokens: 100_000,
+                    cached_input_tokens: 200_000,
+                    cache_write_tokens: 0,
+                    output_tokens: 500,
+                    web_searches: 2,
+                    ..Usage::default()
+                }),
+                ..ChatResponse::default()
+            },
+        ]);
+        let done = complete_turn(
+            &openai,
+            request(),
+            Some(&researcher),
+            Limits::MESSAGE,
+            dispatch,
+            yes,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // Req 1 (220k total in <= 272k): 0.1*8 + 0.1*0.4 + 0.02*10 + 0.0005*40 + 0.01 = 0.8 + 0.04 + 0.2 + 0.02 + 0.01 = 1.07
+        // Req 2 (300k total in > 272k): (0.1*8 + 0.2*0.4)*2 + (0.0005*40)*1.5 + 0.02 = 1.76 + 0.03 + 0.02 = 1.81
+        // Sum = 2.88.
+        let (usd, _) = crate::cost::ReplyCost::for_response(&done.response, &openai)
+            .cost
+            .expect("cached + search cost");
+        assert!((usd - 2.88).abs() < 1e-9, "expected $2.88, got ${usd}");
+
+        // Unknown usage on one request makes the turn usage and cost unknown.
+        let (_, dispatch) = scripted(vec![
+            ChatResponse {
+                text: String::new(),
+                turn_items: vec![json!({"round": 0})],
+                usage: usage(140_000, 1_000, 0),
+                research_calls: calls(&[Some("check")]),
+                ..ChatResponse::default()
+            },
+            ChatResponse {
+                text: "No usage.".to_string(),
+                turn_items: vec![json!({"round": 1})],
+                usage: None,
+                ..ChatResponse::default()
+            },
+        ]);
+        let done = complete_turn(
+            &openai,
+            request(),
+            Some(&researcher),
+            Limits::MESSAGE,
+            dispatch,
+            yes,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(done.response.usage.is_none());
+        assert!(done.response.billable_usages().is_empty());
+        assert_eq!(
+            crate::cost::ReplyCost::for_response(&done.response, &openai).cost,
+            None
+        );
     }
 }

@@ -253,6 +253,11 @@ pub struct ChatResponse {
     /// [`Usage::context_size`] gives the conversation's size after it.
     /// `None` when the provider sent no usage block.
     pub usage: Option<Usage>,
+    /// Per-request usage for each provider request that produced this reply,
+    /// so request-scoped price tiers (such as long-context multipliers) apply
+    /// to each request separately before summing costs. When empty and
+    /// [`Self::usage`] is `Some(u)`, the reply came from a single request.
+    pub request_usages: Vec<Usage>,
     /// Research calls the model made, in its order. When there are any, the
     /// turn is unfinished: `turn_items` end with the calls, and the runtime
     /// must answer every one of them in a continuation request before the
@@ -265,6 +270,22 @@ pub struct ChatResponse {
     /// callers that require a finished result (such as `/summary`) check this
     /// flag rather than inspecting display text.
     pub incomplete: bool,
+}
+
+impl ChatResponse {
+    /// The individual provider request usages that make up this reply's
+    /// [`Self::usage`], or an empty slice when usage is unknown (`None`).
+    /// Single-request replies that left [`Self::request_usages`] empty yield
+    /// their single [`Self::usage`] entry.
+    pub fn billable_usages(&self) -> &[Usage] {
+        if self.usage.is_none() {
+            &[]
+        } else if !self.request_usages.is_empty() {
+            &self.request_usages
+        } else {
+            self.usage.as_slice()
+        }
+    }
 }
 
 /// The one function tellm offers a model (DESIGN.md § Research): a request
