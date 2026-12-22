@@ -2016,6 +2016,10 @@ async fn worker_can_reply(chat_id: i64, handles: &RuntimeHandles, cancelled: &At
     !cancelled.load(Ordering::Acquire) && chat_is_allowed(chat_id, handles).await
 }
 
+/// A caption that is a command runs as one, so its file goes nowhere.
+const COMMAND_WITH_FILE_NOTICE: &str = "The photo or file sent with this command was not used. \
+     Send it again without the command.";
+
 async fn handle_allowed_message(
     chat_id: i64,
     message: IncomingMessage,
@@ -2048,6 +2052,9 @@ async fn handle_allowed_message(
                 log_update_route(&message, UpdateKind::Message, UpdateRoute::Command);
                 let asked_in = Some(message.message_id);
                 let handled = handle_command(chat_id, action, asked_in, handles, cancelled).await;
+                if model_turn::has_any_attachment(&message) {
+                    notify(chat_id, handles, cancelled, COMMAND_WITH_FILE_NOTICE).await;
+                }
                 if worker_can_reply(chat_id, handles, cancelled).await {
                     sync_menus(chat_id, handles).await;
                 }
@@ -6494,6 +6501,23 @@ mod tests {
             assert_eq!(sent_texts(&telegram), vec![expected]);
             assert!(provider.requests().is_empty(), "{expected}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_file_sent_with_a_command_is_not_dropped_without_a_word() {
+        let telegram = telegram_mock();
+        let provider = MockHttpServer::start(vec![completion("Billed.", 10, 5)]);
+        let handles = mock_handles(&telegram, &provider);
+        let file = file_message("notes.txt", Some("text/plain"), "/websearch off");
+        let alone = text_message("/websearch on");
+        for (message, about_the_file) in [(file, true), (alone, false)] {
+            handle_allowed_message(42, message, &handles, &AtomicBool::new(false))
+                .await
+                .unwrap();
+            let last = sent_texts(&telegram).pop().unwrap();
+            assert_eq!(last.contains("was not used"), about_the_file, "{last}");
+        }
+        assert!(provider.requests().is_empty());
     }
 
     #[tokio::test]

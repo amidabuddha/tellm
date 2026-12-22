@@ -749,7 +749,7 @@ pub(crate) fn unreadable_notice(message: &IncomingMessage) -> Option<String> {
 }
 
 /// Whether the message, or any item of its album, carries a photo or file.
-fn has_any_attachment(message: &IncomingMessage) -> bool {
+pub(crate) fn has_any_attachment(message: &IncomingMessage) -> bool {
     std::iter::once(message)
         .chain(&message.album)
         .any(has_attachment)
