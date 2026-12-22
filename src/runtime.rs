@@ -10835,8 +10835,71 @@ mod tests {
         );
     }
 
+    /// Uses the real provider clients and parsers against mock HTTP endpoints
+    /// with dummy credentials, avoiding any process-wide environment mutations.
+    fn dummy_key_provider_dispatcher() -> Dispatcher {
+        use tellm_core::Provider;
+
+        Arc::new(|model, request| {
+            Box::pin(async move {
+                match model.wire_format {
+                    WireFormat::Anthropic => tellm_anthropic::Anthropic::new(
+                        "dummy-anthropic-key",
+                        model.base_url.clone(),
+                    )
+                    .with_max_effort(model.max_effort.clone())
+                    .with_off_effort(model.off_effort.clone())
+                    .with_max_tokens(model.max_output_tokens)
+                    .with_request_fields(model.request_json())
+                    .chat(&request)
+                    .await
+                    .map_err(model_turn::TurnError::from),
+                    WireFormat::Responses => {
+                        tellm_openai::Responses::new("dummy-responses-key", model.base_url.clone())
+                            .with_max_effort(model.max_effort.clone())
+                            .with_off_effort(model.off_effort.clone())
+                            .with_request_fields(model.request_json())
+                            .chat(&request)
+                            .await
+                            .map_err(model_turn::TurnError::from)
+                    }
+                    WireFormat::Compat => tellm_compat::Compat::new(
+                        "dummy-compat-key",
+                        model.base_url.clone().expect("compat base_url"),
+                    )
+                    .with_max_effort(model.max_effort.clone())
+                    .with_off_effort(model.off_effort.clone())
+                    .with_request_fields(model.request_json())
+                    .chat(&request)
+                    .await
+                    .map_err(model_turn::TurnError::from),
+                    WireFormat::Gemini => {
+                        tellm_gemini::Gemini::new("dummy-gemini-key", model.base_url.clone())
+                            .with_max_effort(model.max_effort.clone())
+                            .with_off_effort(model.off_effort.clone())
+                            .with_request_fields(model.request_json())
+                            .chat(&request)
+                            .await
+                            .map_err(model_turn::TurnError::from)
+                    }
+                }
+            })
+        })
+    }
+
     #[tokio::test]
     async fn incomplete_summary_keeps_conversation_intact_across_providers() {
+        let expected_cutoff_reply = summary::failed_reply(summary::INCOMPLETE_SUMMARY_ERROR);
+        let initial_reply_cost = cost::ReplyCost::new(
+            Some(tellm_core::Usage {
+                input_tokens: 100,
+                output_tokens: 50,
+                reported_cost_usd: Some(0.05),
+                ..Default::default()
+            }),
+            None,
+        );
+
         // 1. Gemini incomplete image-only summary, incomplete text summary, then
         //    a completed summary whose text legitimately mentions the cutoff note.
         let gemini_incomplete_image = MockResponse::json(
@@ -10902,16 +10965,13 @@ mod tests {
             gemini_completed_summary,
             gemini_after_completed_summary,
         ]);
-        let handles = mock_handles(&telegram, &provider);
-        let env_secret = "TELLM_TEST_GEMINI_SUMMARY_KEY";
-        // Safe test-local env secret override for Gemini API key lookup.
-        unsafe { std::env::set_var(env_secret, "test-gemini-key") };
+        let mut handles = mock_handles(&telegram, &provider);
+        handles.dispatch = dummy_key_provider_dispatcher();
         {
             let mut config = handles.config.lock().await;
             let mut model = test_model(WireFormat::Gemini);
             model.model_name = "gemini-4-carbon".to_string();
             model.base_url = Some(provider.base_url().to_string());
-            model.api_key_secret = Some("test_gemini_summary_key".to_string());
             config.models.insert("local".to_string(), model);
         }
         let existing_turn = vec![
@@ -10924,15 +10984,16 @@ mod tests {
                 "content": [{ "type": "text", "text": "Remembered." }]
             }),
         ];
-        handles
-            .rooms
-            .lock()
-            .await
-            .get_or_default(42)
-            .append_turn(WireFormat::Gemini, existing_turn.clone());
+        let cost_before = {
+            let mut rooms = handles.rooms.lock().await;
+            let room = rooms.get_or_default(42);
+            room.append_turn(WireFormat::Gemini, existing_turn.clone());
+            room.cost.record(&initial_reply_cost);
+            room.cost
+        };
         let cancelled = AtomicBool::new(false);
 
-        // Incomplete image-only summary: must keep history and carry no summary.
+        // Incomplete image-only summary: must hit mock once, notify cutoff, and keep history + cost.
         handle_allowed_message(42, text_message("/summary"), &handles, &cancelled)
             .await
             .unwrap();
@@ -10948,14 +11009,18 @@ mod tests {
                 room.summary, None,
                 "cutoff notice must not become room summary"
             );
+            assert_eq!(
+                room.cost, cost_before,
+                "incomplete image summary must leave room cost unchanged"
+            );
         }
         assert_eq!(
             sent_texts(&telegram).last().unwrap(),
-            &summary::failed_reply(summary::INCOMPLETE_SUMMARY_ERROR),
+            &expected_cutoff_reply,
             "user must be told the summary was cut off and the conversation continues unchanged"
         );
 
-        // Incomplete text summary: must keep history and carry no summary.
+        // Incomplete text summary: must hit mock once more, notify cutoff, and keep history + cost.
         handle_allowed_message(42, text_message("/summary"), &handles, &cancelled)
             .await
             .unwrap();
@@ -10968,12 +11033,22 @@ mod tests {
                 "incomplete text summary must not clear original history"
             );
             assert_eq!(room.summary, None);
+            assert_eq!(
+                room.cost, cost_before,
+                "incomplete text summary must leave room cost unchanged"
+            );
         }
+        assert_eq!(
+            sent_texts(&telegram).last().unwrap(),
+            &expected_cutoff_reply,
+            "user must receive the specific cutoff notice on incomplete text summary"
+        );
 
         // Next ordinary turn must still carry the original history and NO carried summary.
         handle_model_message(42, text_message("Follow up"), &handles, &cancelled)
             .await
             .unwrap();
+        assert_eq!(provider.requests().len(), 3);
         let followup_req = provider.requests()[2].json_body();
         assert!(
             followup_req.get("system_instruction").is_none(),
@@ -10986,18 +11061,19 @@ mod tests {
         handle_allowed_message(42, text_message("/summary"), &handles, &cancelled)
             .await
             .unwrap();
+        assert_eq!(provider.requests().len(), 4);
         handle_model_message(42, text_message("Next chat"), &handles, &cancelled)
             .await
             .unwrap();
+        assert_eq!(provider.requests().len(), 5);
         let next_chat_req = provider.requests()[4].json_body();
         assert_eq!(
             next_chat_req["system_instruction"],
             summary::prompt_block("- Discussed the note (Reply cut off before it finished.)")
         );
         assert_eq!(next_chat_req["input"].as_array().unwrap().len(), 1);
-        unsafe { std::env::remove_var(env_secret) };
 
-        // 2. Same protection on Responses, Anthropic, and Compat.
+        // 2. Same protection on Responses, Anthropic, and Compat with real parsers and mock HTTP.
         let other_cases = [
             (
                 "responses",
@@ -11044,12 +11120,8 @@ mod tests {
         for (label, wire_format, mock_reply) in other_cases {
             let tg = telegram_mock();
             let srv = MockHttpServer::start(vec![mock_reply]);
-            let h = mock_handles(&tg, &srv);
-            let env_var = format!(
-                "TELLM_TEST_INCOMPLETE_SUMMARY_{}",
-                label.to_ascii_uppercase()
-            );
-            unsafe { std::env::set_var(&env_var, "test-key") };
+            let mut h = mock_handles(&tg, &srv);
+            h.dispatch = dummy_key_provider_dispatcher();
             {
                 let mut config = h.config.lock().await;
                 let mut model = test_model(wire_format);
@@ -11059,25 +11131,31 @@ mod tests {
                 } else {
                     format!("{}/v1", srv.base_url())
                 });
-                model.api_key_secret = if wire_format == WireFormat::Compat {
-                    None
-                } else {
-                    Some(format!("test_incomplete_summary_{label}"))
-                };
                 config.models.insert("local".to_string(), model);
             }
             let turn = compat_turn("Original question", "Original answer");
-            h.rooms
-                .lock()
-                .await
-                .get_or_default(42)
-                .append_turn(wire_format, turn.clone());
+            let case_cost_before = {
+                let mut rooms = h.rooms.lock().await;
+                let room = rooms.get_or_default(42);
+                room.append_turn(wire_format, turn.clone());
+                room.cost.record(&initial_reply_cost);
+                room.cost
+            };
 
             handle_allowed_message(42, text_message("/summary"), &h, &cancelled)
                 .await
                 .unwrap();
-            unsafe { std::env::remove_var(&env_var) };
 
+            assert_eq!(
+                srv.requests().len(),
+                1,
+                "{label}: mock provider must receive the summary request (not fail before dispatch)"
+            );
+            assert_eq!(
+                sent_texts(&tg).last().map(String::as_str),
+                Some(expected_cutoff_reply.as_str()),
+                "{label}: user must receive the specific incomplete-summary cutoff notice"
+            );
             let rooms = h.rooms.lock().await;
             let room = rooms.get(42).unwrap();
             assert_eq!(
@@ -11089,8 +11167,8 @@ mod tests {
                 "{label}: incomplete summary must not set room.summary"
             );
             assert_eq!(
-                room.cost.replies, 0,
-                "{label}: failed incomplete summary must not count toward chat cost"
+                room.cost, case_cost_before,
+                "{label}: failed incomplete summary must leave chat cost unchanged"
             );
         }
     }
