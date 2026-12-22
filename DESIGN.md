@@ -978,9 +978,14 @@ since a failed turn is rolled back.
   with a file, so are 4 MiB of history. Twice `summary_tokens` stands in for a
   window that isn't known. A timeout, a dropped connection and any other status
   get the usual error reply.
-- A message is too large on its own when no conversation goes along or it has
-  more words than the window has tokens. Making room can't help it, so it gets
-  the error with a tip.
+- A message is too large on its own when no conversation goes along, or when it
+  has, with the role and the saved facts, more words than the window has tokens.
+  Making room can't help it, so it gets the error with a tip.
+- When a summary kept no turn, its notes are the conversation. They count as
+  text, together with the role and the saved facts. Where they take less than
+  the shares above, a provider that turns a message down means the message
+  itself. A summary can't make them smaller, so the question then has only the
+  other two choices.
 - The question is a reply to the message, with a button for each choice.
   "Summarize and answer" runs `/summary` and sends the message again. "Answer
   in a new chat" runs `/new answer`, which starts over and sends it there.
@@ -1894,12 +1899,11 @@ only, so a restart drops a pause and what it held.
   message isn't sent when the conversation's measured size plus the message
   (three bytes to a token, 768 tokens to a picture, which is Ollama's own
   count) leaves less room for the answer than a summary gets for its notes (§
-  Summaries), or when the message alone has more words than the window has
-  tokens (§ Full chats). Models that Ollama runs with MLX (`details.format`
-  `safetensors`) are never cut, so they have no window to compare with.
-  Neither have cloud models, known by their tag (`cloud` or `…-cloud`):
-  loading one would be a paid request (all checked 2026-12-22 against
-  docs.ollama.com and the source of Ollama 0.40.25).
+  Summaries), or when it is too large on its own (§ Full chats). Models that
+  Ollama runs with MLX (`details.format` `safetensors`) are never cut, so they
+  have no window to compare with. Neither have cloud models, known by their
+  tag (`cloud` or `…-cloud`): loading one would be a paid request (all checked
+  2026-12-22 against docs.ollama.com and the source of Ollama 0.40.25).
   A tellm-started Ollama child is
   stopped during tellm shutdown, including terminal `exit`/`quit`, Telegram
   `/shutdown`, SIGINT, SIGTERM, and ordinary panic unwinds, after tellm asks

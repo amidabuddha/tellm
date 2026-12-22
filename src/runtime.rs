@@ -1988,7 +1988,11 @@ async fn ask_about_full_chat(
         let room = rooms.get_or_default(chat_id);
         let text = FullChat {
             waits: question.waits,
-            can_summarize: room.can_be_summarized(window),
+            no_summary: match room.can_be_summarized(window) {
+                true => None,
+                false if room.turn_count() == 0 => Some(summary::ONLY_NOTES),
+                false => Some(summary::NO_ROOM),
+            },
             kept: room.kept_by_summary(),
             files: room.holds_files(),
             leaves_out: room
@@ -2012,7 +2016,7 @@ async fn ask_about_full_chat(
         .send_buttons_with_fallback(
             Target::reply(chat_id, question.about),
             &text.question(),
-            &buttons::full_chat(text.can_summarize),
+            &buttons::full_chat(text.no_summary.is_none()),
             &text.fallback(),
         )
         .await;
@@ -2050,35 +2054,8 @@ async fn answer_waiting(
     origin.message_waits = true;
     loop {
         let message = paused.stopped.clone();
-        match handle_worker_message(chat_id, message, &origin, cancelled).await {
-            MessageOutcome::Failed(failed)
-                if failed.full_chat && failed.error.only_input_too_large() && requests_left > 0 =>
-            {
-                let scope = SummaryScope {
-                    keeps_newest: false,
-                    requests: requests_left,
-                };
-                requests_left = 0;
-                let rest = summarize_into_new_chat(chat_id, scope, &origin, cancelled).await;
-                if let Err(error) = &rest {
-                    report_failure(chat_id, &origin, cancelled, error).await;
-                }
-                if !matches!(rest, Ok(SummaryEnd::MadeRoom { .. })) {
-                    let paused =
-                        reconcile_pause(chat_id, paused, &origin, cancelled, ready).await?;
-                    let question = Question {
-                        about: paused.stopped.message_id,
-                        waits: Waits::Still,
-                    };
-                    ask_about_full_chat(chat_id, question, &origin, cancelled).await;
-                    return Some(paused);
-                }
-            }
-            MessageOutcome::Failed(failed) => {
-                let (stopped, held) = paused.into_messages();
-                ready.extend(held);
-                return pause_or_report(chat_id, stopped, ready, failed, &origin, cancelled).await;
-            }
+        let failed = match handle_worker_message(chat_id, message, &origin, cancelled).await {
+            MessageOutcome::Failed(failed) => failed,
             MessageOutcome::Superseded => {
                 notify(chat_id, &origin, cancelled, &paused.reset_notice()).await;
                 return None;
@@ -2087,8 +2064,37 @@ async fn answer_waiting(
                 ready.extend(paused.into_messages().1);
                 return None;
             }
+        };
+        let no_room = failed.full_chat && failed.error.only_input_too_large();
+        if !no_room || requests_left == 0 || !has_turns(chat_id, handles).await {
+            let (stopped, held) = paused.into_messages();
+            ready.extend(held);
+            return pause_or_report(chat_id, stopped, ready, failed, &origin, cancelled).await;
+        }
+        let scope = SummaryScope {
+            keeps_newest: false,
+            requests: requests_left,
+        };
+        requests_left = 0;
+        let rest = summarize_into_new_chat(chat_id, scope, &origin, cancelled).await;
+        if let Err(error) = &rest {
+            report_failure(chat_id, &origin, cancelled, error).await;
+        }
+        if !matches!(rest, Ok(SummaryEnd::MadeRoom { .. })) {
+            let paused = reconcile_pause(chat_id, paused, &origin, cancelled, ready).await?;
+            let question = Question {
+                about: paused.stopped.message_id,
+                waits: Waits::Still,
+            };
+            ask_about_full_chat(chat_id, question, &origin, cancelled).await;
+            return Some(paused);
         }
     }
+}
+
+async fn has_turns(chat_id: i64, handles: &RuntimeHandles) -> bool {
+    let rooms = handles.rooms.lock().await;
+    rooms.get(chat_id).is_some_and(|room| room.turn_count() > 0)
 }
 
 /// Ends a pause whose room changed under it: another model answers the
@@ -3584,7 +3590,8 @@ fn refuse_a_cut_request(
         return Ok(());
     };
     let model_name = &prepared.model_config.model_name;
-    match window.loss(prepared.history_tokens, &prepared.request.input) {
+    let (chat, prompt) = (prepared.chat_tokens, prepared.prompt_words);
+    match window.loss(chat, prompt, &prepared.request.input) {
         Some(loss) => Err(model_turn::cut_request(model_name, window, loss)),
         None => Ok(()),
     }
@@ -3727,7 +3734,10 @@ async fn summarize_into_new_chat(
         let room = rooms.get_or_default(chat_id);
         match room.settings.mode {
             ChatMode::Message => Err(summary::NOTHING_TO_SUMMARIZE_IN_MESSAGE_MODE),
-            ChatMode::Chat if room.history.is_empty() => Err(summary::NOTHING_TO_SUMMARIZE),
+            ChatMode::Chat if room.history.is_empty() => Err(match room.summary {
+                Some(_) => summary::NOTHING_NEW_TO_SUMMARIZE,
+                None => summary::NOTHING_TO_SUMMARIZE,
+            }),
             ChatMode::Chat => {
                 let kept = match scope.keeps_newest {
                     true => room.kept_by_summary(),
@@ -11261,6 +11271,67 @@ mod tests {
         assert_eq!(asked_with_buttons(&telegram).len(), 1);
         let texts = sent_texts(&telegram);
         assert!(texts[0].contains("this message on its own is too large"));
+    }
+
+    #[tokio::test]
+    async fn the_notes_of_a_summary_can_leave_a_message_no_room() {
+        let telegram = telegram_mock_with_offer_ids(30);
+        let answers = vec![model_answer("It does.", 5_000, 10)];
+        let (mut handles, sent) = scripted_handles(&telegram, answers);
+        handles.window = Arc::new(|_| Box::pin(async { Ok(Some(Window::cutting(8_192))) }));
+        {
+            let mut rooms = handles.rooms.lock().await;
+            let room = rooms.get_or_default(42);
+            room.summary = Some("note ".repeat(1_500));
+            room.awaits_first_turn = true;
+        }
+        let mut ready = VecDeque::new();
+
+        let message = new_message(7, &"word ".repeat(3_000));
+        let pause = process(&handles, message, None, &mut ready).await;
+
+        assert!(pause.is_some(), "the message waits");
+        let (_, question, buttons) = &asked_with_buttons(&telegram)[0];
+        assert!(question.contains("Ollama loaded"), "{question}");
+        assert!(question.contains(summary::ONLY_NOTES), "{question}");
+        assert_eq!(buttons, &["/new answer", "/summary later"]);
+
+        let typed = new_message(8, "/summary");
+        let pause = process(&handles, typed, pause, &mut ready).await;
+        assert!(pause.is_some(), "it still waits");
+        assert_eq!(sent_texts(&telegram), [summary::NOTHING_NEW_TO_SUMMARIZE]);
+        assert!(sent.lock().unwrap().is_empty());
+
+        assert_eq!(asked_with_buttons(&telegram).len(), 1, "its buttons work");
+        let press = offer_press("/new answer");
+        assert!(process(&handles, press, pause, &mut ready).await.is_none());
+        let sent = sent.lock().unwrap();
+        assert_eq!((sent.len(), &sent[0].1.system), (1, &None));
+    }
+
+    #[tokio::test]
+    async fn notes_that_leave_the_waiting_message_no_room_end_the_summary() {
+        let telegram = telegram_mock_with_offer_ids(30);
+        let notes = "note ".repeat(1_500);
+        let (mut handles, sent) =
+            scripted_handles(&telegram, vec![model_answer(&notes, 6_000, 1_500)]);
+        handles.window = Arc::new(|_| Box::pin(async { Ok(Some(Window::cutting(8_192))) }));
+        fill_chat_with_questions(&handles, &[6_000]).await;
+        let mut ready = VecDeque::new();
+        let message = new_message(7, &"word ".repeat(2_200));
+        let pause = process(&handles, message, None, &mut ready).await;
+
+        let pause = process(&handles, offer_press("/summary"), pause, &mut ready).await;
+
+        assert!(pause.is_some(), "the message waits");
+        assert_eq!(requests(&sent), ["q1 > summary"]);
+        let texts = sent_texts(&telegram);
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(texts[0].starts_with("Summary carried into a new chat:"));
+        let asked = asked_with_buttons(&telegram);
+        assert_eq!((asked.len(), asked[1].2.len()), (2, 2));
+        assert!(asked[1].1.starts_with("This chat has no room left"));
+        assert!(asked[1].1.contains(summary::ONLY_NOTES));
     }
 
     #[tokio::test]

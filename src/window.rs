@@ -124,30 +124,46 @@ impl Window {
         4_000.min(self.tokens / 4)
     }
 
-    /// Whether `message` can't fit even without a chat before it: it has more
-    /// words than the window has tokens.
-    pub(crate) fn is_too_small_for(self, message: &[ContentPart]) -> bool {
+    /// Whether the server leaves out what doesn't fit.
+    pub(crate) fn cuts(self) -> bool {
+        self.cuts
+    }
+
+    /// Whether `message` can't fit even without a chat before it: with the
+    /// `prompt_words` that go along with any message, it has more words than
+    /// the window has tokens.
+    pub(crate) fn is_too_small_for(self, prompt_words: u64, message: &[ContentPart]) -> bool {
         let words = message.iter().map(|part| match part {
-            ContentPart::Text { text } => text.split_whitespace().count() as u64,
+            ContentPart::Text { text } => words(text),
             ContentPart::Image { .. } | ContentPart::Document { .. } => 0,
         });
-        words.sum::<u64>() > self.tokens
+        prompt_words + words.sum::<u64>() > self.tokens
     }
 
     /// What the server would leave out of `message` and the `chat` before it,
-    /// given that one's measured size. The estimate for the message may be
+    /// given that one's size in tokens. The estimate for the message may be
     /// too high, so only [`Self::is_too_small_for`] tells that it is too large
     /// on its own.
-    pub(crate) fn loss(self, chat: Option<u64>, message: &[ContentPart]) -> Option<Loss> {
+    pub(crate) fn loss(
+        self,
+        chat: Option<u64>,
+        prompt_words: u64,
+        message: &[ContentPart],
+    ) -> Option<Loss> {
         if !self.cuts {
             None
-        } else if self.is_too_small_for(message) {
+        } else if self.is_too_small_for(prompt_words, message) {
             Some(Loss::Message)
         } else {
             let needed = chat? + message.iter().map(part_tokens).sum::<u64>();
             (needed > self.input_with_room()).then_some(Loss::Chat)
         }
     }
+}
+
+/// How many words a text has. Each takes at least one token.
+pub(crate) fn words(text: &str) -> u64 {
+    text.split_whitespace().count() as u64
 }
 
 /// About how many tokens a text takes: at least three bytes make one in any
@@ -228,17 +244,21 @@ mod tests {
         let short = text("How so?".to_string());
         let long = text("word ".repeat(5_000));
         let ollama = Window::cutting(4_096);
-        for (chat, message, loss) in [
-            (Some(3_000), &short, None),
-            (Some(3_070), &short, Some(Loss::Chat)),
-            (Some(2_000), &vec![image()], None),
-            (Some(2_000), &vec![image(), image()], Some(Loss::Chat)),
-            (None, &text("дума ".repeat(4_000)), None),
-            (None, &long, Some(Loss::Message)),
-            (Some(100), &long, Some(Loss::Message)),
+        let nearly = text("дума ".repeat(4_000));
+        for (chat, prompt_words, message, loss) in [
+            (Some(3_000), 0, &short, None),
+            (Some(3_070), 0, &short, Some(Loss::Chat)),
+            (Some(2_000), 0, &vec![image()], None),
+            (Some(2_000), 0, &vec![image(), image()], Some(Loss::Chat)),
+            (None, 96, &nearly, None),
+            (None, 97, &nearly, Some(Loss::Message)),
+            (None, 0, &long, Some(Loss::Message)),
+            (Some(100), 0, &long, Some(Loss::Message)),
         ] {
-            assert_eq!(ollama.loss(chat, message), loss, "{chat:?}");
-            assert_eq!(Window::shared(4_096).loss(chat, message), None);
+            let case = format!("{chat:?} {prompt_words}");
+            assert_eq!(ollama.loss(chat, prompt_words, message), loss, "{case}");
+            let refuses = Window::shared(4_096);
+            assert_eq!(refuses.loss(chat, prompt_words, message), None);
         }
     }
 

@@ -22,15 +22,18 @@ use crate::ollama;
 use crate::research::ResearchModel;
 use crate::rooms::{ChatMode, FailedTurnRollback, HistoryReset, LARGE_HISTORY_BYTES, RoomState};
 use crate::summary;
-use crate::window::{Loss, Window, text_tokens};
+use crate::window::{Loss, Window, text_tokens, words};
 
 const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 
 pub(crate) struct PreparedChatRequest {
     pub(crate) model_config: ModelConfig,
     pub(crate) request: ChatRequest,
-    /// The history's size in tokens as last measured.
-    pub(crate) history_tokens: Option<u64>,
+    /// The chat's size in tokens: that of its history as last measured, or
+    /// about that of a summary's notes when they are all there is of it.
+    pub(crate) chat_tokens: Option<u64>,
+    /// How many words the role and the memory block have.
+    pub(crate) prompt_words: u64,
     pub(crate) history_bytes: usize,
     pub(crate) rollback: Option<FailedTurnRollback>,
     pub(crate) generation: u64,
@@ -64,11 +67,18 @@ impl PreparedChatRequest {
     /// those in the chat may be too much as well.
     pub(crate) fn chat_share(&self, window: Option<Window>) -> ChatShare {
         let message = &self.request.input;
-        let alone = window.is_some_and(|window| window.is_too_small_for(message));
-        if self.request.history.is_empty() || alone {
+        let alone = window.is_some_and(|it| it.is_too_small_for(self.prompt_words, message));
+        let only_notes = self.request.history.is_empty();
+        if alone || only_notes && self.chat_tokens.is_none() {
             return ChatShare::None;
         }
-        let chat = self.history_tokens.unwrap_or(self.history_bytes as u64 / 3);
+        let chat = self.chat_tokens.unwrap_or(self.history_bytes as u64 / 3);
+        // So few notes don't explain why a provider turns a message down. With
+        // a server that cuts it is tellm that does, and it has counted them.
+        let small = match only_notes && !window.is_some_and(Window::cuts) {
+            true => ChatShare::None,
+            false => ChatShare::Small,
+        };
         let unknown = 2 * self.model_config.summary_token_threshold();
         let window = window.map_or(unknown, Window::tokens);
         let mut has_file = false;
@@ -85,7 +95,7 @@ impl PreparedChatRequest {
         };
         match chat >= large || has_file && self.history_bytes >= LARGE_HISTORY_BYTES {
             true => ChatShare::Large,
-            false => ChatShare::Small,
+            false => small,
         }
     }
 }
@@ -131,18 +141,25 @@ pub(crate) fn prepare_chat_request(
         (room.memory.clone(), None)
     };
     let summary = room.summary.as_deref().map(summary::prompt_block);
+    let prompt_words = [&request.system, &memory].into_iter().flatten();
+    let prompt_words = prompt_words.map(|text| words(text)).sum();
     request.system = system_prompt(
         request.system.as_deref(),
         memory.as_deref(),
         summary.as_deref(),
     );
     let generation = room.generation();
-    let sends_history = !request.history.is_empty();
+    let chat_tokens = match (request.history.is_empty(), &request.system) {
+        (false, _) => room.measured_size(),
+        (true, Some(system)) if summary.is_some() => Some(text_tokens(system)),
+        (true, _) => None,
+    };
 
     PreparedChatRequest {
         model_config,
         request,
-        history_tokens: room.measured_size().filter(|_| sends_history),
+        chat_tokens,
+        prompt_words,
         history_bytes: room.history_bytes(),
         rollback: start.rollback,
         generation,
@@ -165,10 +182,12 @@ pub(crate) fn prepare_standalone_request(
     let mut request = chat_request_from_room(room, &model_config, researcher.is_some(), input);
     request.history = Vec::new();
     request.one_off = true;
+    let prompt_words = request.system.as_deref().map_or(0, words);
     PreparedChatRequest {
         model_config,
         request,
-        history_tokens: None,
+        chat_tokens: None,
+        prompt_words,
         history_bytes: 0,
         rollback: None,
         generation: room.generation(),
@@ -1024,7 +1043,7 @@ mod tests {
             room.append_turn(model.wire_format, vec![serde_json::json!({ "turn": 1 })]);
             let mut prepared =
                 prepare_chat_request(&mut room, model, None, input, Default::default());
-            prepared.history_tokens = tokens;
+            prepared.chat_tokens = tokens;
             prepared.history_bytes = bytes;
             prepared.chat_share(window)
         };
@@ -1088,6 +1107,53 @@ mod tests {
         };
         let small = Some(Window::shared(8_000));
         assert_eq!(share(Some(7_000), 0, vec![words], small), ChatShare::None);
+    }
+
+    /// A request for a message in a chat that has only a summary's notes, or
+    /// not even those.
+    fn first_after_a_summary(notes: Option<String>) -> PreparedChatRequest {
+        let mut room = RoomState::new(RoomSettings {
+            role: Some("Be brief.".to_string()),
+            ..RoomSettings::default()
+        });
+        room.summary = notes;
+        let input = vec![ContentPart::Text {
+            text: "Hi".to_string(),
+        }];
+        let memory = ConversationMemory {
+            prompt: Some("- Likes green tea.".to_string()),
+            notice: None,
+        };
+        prepare_chat_request(&mut room, model(WireFormat::Compat), None, input, memory)
+    }
+
+    #[test]
+    fn the_notes_of_a_summary_are_counted_as_the_chat() {
+        let prepared = first_after_a_summary(None);
+        assert_eq!((prepared.chat_tokens, prepared.prompt_words), (None, 6));
+
+        let prepared = first_after_a_summary(Some("Three more words.".to_string()));
+        let prompt = prepared.request.system.as_deref().unwrap();
+        assert!(prompt.contains("Be brief.") && prompt.contains("Three more words."));
+        let chat = Some(text_tokens(prompt));
+        assert_eq!((prepared.chat_tokens, prepared.prompt_words), (chat, 6));
+    }
+
+    #[test]
+    fn notes_explain_a_refusal_only_when_they_take_much_of_the_window() {
+        for (tokens, window, expected) in [
+            (3_900, Window::shared(8_000), ChatShare::None),
+            (4_000, Window::shared(8_000), ChatShare::Large),
+            // tellm itself held this one back, and it counted the notes.
+            (3_900, Window::cutting(8_000), ChatShare::Small),
+        ] {
+            let mut prepared = first_after_a_summary(Some("Notes.".to_string()));
+            prepared.chat_tokens = Some(tokens);
+            assert_eq!(prepared.chat_share(Some(window)), expected, "{tokens}");
+        }
+        let nothing = first_after_a_summary(None);
+        let window = Some(Window::cutting(8_000));
+        assert_eq!(nothing.chat_share(window), ChatShare::None);
     }
 
     #[test]

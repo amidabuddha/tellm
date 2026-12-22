@@ -147,8 +147,8 @@ pub enum Waits<'a> {
 #[derive(Debug)]
 pub struct FullChat<'a> {
     pub waits: Waits<'a>,
-    /// Whether a summary can make any room.
-    pub can_summarize: bool,
+    /// Why a summary can't make any room, if it can't.
+    pub no_summary: Option<&'static str>,
     /// See [`what_a_summary_does`].
     pub kept: usize,
     pub files: bool,
@@ -192,8 +192,8 @@ impl FullChat<'_> {
             ),
             Waits::Still => "This message still waits.".to_string(),
         };
-        let summary = match self.can_summarize {
-            true => {
+        let summary = match self.no_summary {
+            None => {
                 let then = " and then answers this message there";
                 let does = what_a_summary_does(self.kept, then, self.files);
                 let without = self.leaves_out.as_ref().map(|name| {
@@ -204,7 +204,7 @@ impl FullChat<'_> {
                 });
                 format!("{summarize}: {does}{}\n", without.unwrap_or_default())
             }
-            false => format!("A summary can't make room: {NO_ROOM}.\n"),
+            Some(why) => format!("A summary can't make room: {why}.\n"),
         };
         format!("{why}\n\n{summary}{others}\n\nMessages you send meanwhile wait behind it.")
     }
@@ -239,6 +239,10 @@ const PROMPT_HEADER: &str = "Summary of the earlier part of this conversation:";
 /// Reply when the chat has no conversation to summarize.
 pub const NOTHING_TO_SUMMARIZE: &str =
     "Nothing to summarize: this chat has no conversation yet. /new starts a new one.";
+
+/// Reply when a summary left nothing but its notes and no message followed.
+pub const NOTHING_NEW_TO_SUMMARIZE: &str = "Nothing to summarize: only the notes of the last \
+    summary are left in this chat. /new starts without them.";
 
 /// Reply in message mode, where every message stands alone.
 pub const NOTHING_TO_SUMMARIZE_IN_MESSAGE_MODE: &str = "Nothing to summarize: in message mode \
@@ -301,8 +305,12 @@ pub enum Stopped<'a> {
     NoRoom,
 }
 
-const NO_ROOM: &str = "an exchange takes up so much of the model's context window that a summary \
-    has no room for it";
+/// Why a summary can't go on, or can't even start.
+pub const NO_ROOM: &str = "an exchange takes up so much of the model's context window that a \
+    summary has no room for it";
+
+/// Why a summary can't make room in a chat without exchanges.
+pub const ONLY_NOTES: &str = "only the notes of the last one are left in this chat";
 
 /// What the chat gets when a summary can't even start.
 pub fn no_room_reply() -> String {
@@ -365,9 +373,9 @@ mod tests {
 
     #[test]
     fn the_question_about_a_full_chat_says_what_each_choice_does() {
-        let full = |waits, can_summarize, leaves_out: Option<&str>| FullChat {
+        let full = |waits, no_summary, leaves_out: Option<&str>| FullChat {
             waits,
-            can_summarize,
+            no_summary,
             kept: 2,
             files: false,
             leaves_out: leaves_out.map(str::to_string),
@@ -377,7 +385,7 @@ mod tests {
             ran,
         };
         assert_eq!(
-            full(no_room(false), true, None).question(),
+            full(no_room(false), None, None).question(),
             "This chat has no room left for this message, so it waits.\n\
              (prompt is too long)\n\n\
              Summarize and answer: turns the older part into notes for a new chat and then \
@@ -388,15 +396,18 @@ mod tests {
              Don't send it: this chat stays as it is.\n\n\
              Messages you send meanwhile wait behind it."
         );
-        let ran = full(no_room(true), true, None).question();
+        let ran = full(no_room(true), None, None).question();
         assert!(ran.contains("probably billed"), "{ran}");
-        let left_out = full(Waits::Still, true, Some("a.pdf")).question();
+        let left_out = full(Waits::Still, None, Some("a.pdf")).question();
         assert!(left_out.contains("an earlier message (a.pdf) and its answer"));
         assert!(left_out.starts_with("This message still waits.\n\nSummarize and answer:"));
-        let refused = full(Waits::Refused("Provider error: no"), false, None).question();
-        assert!(refused.starts_with("Provider error: no\n\n"), "{refused}");
-        assert!(refused.contains("\n\nA summary can't make room: "));
-        assert!(!refused.contains("Summarize and answer"), "{refused}");
+        let refused = Waits::Refused("Provider error: no");
+        for why in [NO_ROOM, ONLY_NOTES] {
+            let refused = full(refused, Some(why), None).question();
+            assert!(refused.starts_with("Provider error: no\n\n"), "{refused}");
+            assert!(refused.contains(&format!("\n\nA summary can't make room: {why}.\n")));
+            assert!(!refused.contains("Summarize and answer"), "{refused}");
+        }
 
         let long = "e".repeat(5_000);
         for waits in [
@@ -406,7 +417,7 @@ mod tests {
                 ran: true,
             },
         ] {
-            let question = full(waits, true, Some("a.pdf")).question();
+            let question = full(waits, None, Some("a.pdf")).question();
             assert!(question.len() < 4_096, "Telegram takes it with its buttons");
             assert!(question.contains("e…"), "{question}");
         }
