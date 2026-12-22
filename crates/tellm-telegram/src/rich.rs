@@ -393,20 +393,25 @@ impl Renderer<'_> {
     }
 
     /// Adds a link to a web, mail or phone address. Any other target, such
-    /// as Telegram's own `tg://`, leaves only the text.
+    /// as Telegram's own `tg://`, leaves only the text, and so does one
+    /// without an address.
     fn push_link(&mut self, texts: Vec<Value>, url: &str) {
         let (scheme, rest) = url.split_once(':').unwrap_or_default();
+        // A mail or phone address has no spaces, however they are written.
+        let address = |text: &str| text.replace("%20", "").replace(char::is_whitespace, "");
         let (kind, target) = match scheme.to_ascii_lowercase().as_str() {
-            "http" | "https" => ("url", url),
-            "mailto" => ("email_address", rest.split('?').next().unwrap_or_default()),
-            "tel" => ("phone_number", rest),
+            "http" | "https" => ("url", url.replace(char::is_whitespace, "%20")),
+            "mailto" => (
+                "email_address",
+                address(rest.split('?').next().unwrap_or_default()),
+            ),
+            "tel" => ("phone_number", address(rest)),
             _ => return self.extend_texts(texts),
         };
-        self.push_inline(json!({
-            "type": kind,
-            "text": rich_text(texts),
-            kind: target.replace(char::is_whitespace, "%20"),
-        }));
+        if target.is_empty() {
+            return self.extend_texts(texts);
+        }
+        self.push_inline(json!({ "type": kind, "text": rich_text(texts), kind: target }));
     }
 
     /// Adds a new block after the text that came before it.
@@ -922,9 +927,22 @@ mod tests {
             ]))])
         );
         assert_eq!(
-            blocks("[a](tg://user?id=1) [b](tg://resolve?domain=x) [c](javascript:x) [d](#top)"),
-            json!([paragraph(json!("a b c d"))])
+            blocks(
+                "[a](tg://user?id=1) [b](tg://resolve?domain=x) [c](javascript:x) [d](#top) \
+                 [e](mailto:) [f](mailto:?subject=Hi) [g](tel:)"
+            ),
+            json!([paragraph(json!("a b c d e f g"))])
         );
+        for phone in ["<tel:+44 20 7946 0000>", "tel:+44%2020%207946%200000"] {
+            assert_eq!(
+                blocks(&format!("[call]({phone})")),
+                json!([paragraph(json!({
+                    "type": "phone_number",
+                    "text": "call",
+                    "phone_number": "+442079460000",
+                }))])
+            );
+        }
     }
 
     #[test]
