@@ -2,11 +2,13 @@
 //!
 //! The delivery path ports the battle-tested fallback chain from
 //! console-chat-gpt (`console_gpt/telegram_bot.py`):
-//! `sendRichMessage` (Bot API 10.1 markdown) → `sendMessage` with HTML
-//! entities → plain text. The pure functions (`chunk_text`,
+//! `sendRichMessage` with typed blocks → `sendMessage` with HTML entities →
+//! plain text. The pure functions (`chunk_text`,
 //! `markdown_to_html`) must be golden-tested against the Python reference
 //! implementation before the runtime goes live — see DESIGN.md § Porting
 //! method.
+
+mod rich;
 
 use std::time::Duration;
 
@@ -738,8 +740,10 @@ impl Telegram {
         self.post_json("getMe", &json!({})).await
     }
 
-    /// Deliver text via the rich → HTML → plain fallback chain, chunked.
-    /// Only the first message of a long text carries the target's reply.
+    /// Delivers Markdown text via the rich → HTML → plain fallback chain,
+    /// chunked. Only the first message of a long text carries the target's
+    /// reply. No format shows a link preview or lets the text add buttons or
+    /// media.
     pub async fn send_message(
         &self,
         target: impl Into<Target>,
@@ -754,10 +758,12 @@ impl Telegram {
         };
 
         let mut sent_any_chunk = false;
-        for part in chunk_text(text, RICH_CHUNK_SIZE) {
-            // Checked 2026-07-04 against core.telegram.org/bots/api#sendrichmessage;
-            // reply_parameters checked 2026-11-28 on the same page.
-            let payload = self.payload(target, json!({ "rich_message": { "markdown": part } }));
+        for part in rich::rich_parts(text, RICH_CHUNK_SIZE) {
+            // Checked 2026-12-22 against core.telegram.org/bots/api#sendrichmessage
+            // and #inputrichmessage; it has no link_preview_options and shows
+            // no previews. reply_parameters checked 2026-11-28 on the same page.
+            let payload =
+                self.payload(target, json!({ "rich_message": { "blocks": part.blocks } }));
             let result = self
                 .retry_on_flood("sendRichMessage", || {
                     self.post_json::<Value>("sendRichMessage", &payload)
@@ -769,7 +775,7 @@ impl Telegram {
                     sent_any_chunk = true;
                 }
                 Err(error) if should_fallback_from_rich_message_error(&error) => {
-                    for legacy_part in chunk_text(&part, TEXT_CHUNK_SIZE) {
+                    for legacy_part in chunk_text(&part.source, TEXT_CHUNK_SIZE) {
                         if let Err(legacy_error) =
                             self.send_legacy_message_part(target, &legacy_part).await
                         {
@@ -822,6 +828,7 @@ impl Telegram {
             target,
             json!({
                 "text": text,
+                "link_preview_options": no_link_preview(),
                 "reply_markup": inline_keyboard(rows),
             }),
         );
@@ -884,7 +891,14 @@ impl Telegram {
         }
         markups.push(force_reply);
         for markup in markups {
-            let payload = self.payload(target, json!({ "text": text, "reply_markup": markup }));
+            let payload = self.payload(
+                target,
+                json!({
+                    "text": text,
+                    "link_preview_options": no_link_preview(),
+                    "reply_markup": markup,
+                }),
+            );
             let sent = self
                 .retry_on_flood("sendMessage", || {
                     self.post_json::<Value>("sendMessage", &payload)
@@ -1113,7 +1127,7 @@ impl Telegram {
             json!({
                 "text": markdown_to_html(part),
                 "parse_mode": "HTML",
-                "link_preview_options": { "is_disabled": true },
+                "link_preview_options": no_link_preview(),
             }),
         );
         let html_result = self
@@ -1125,7 +1139,10 @@ impl Telegram {
         match html_result {
             Ok(_) => Ok(()),
             Err(error) if should_fallback_from_html_message_error(&error) => {
-                let plain_payload = self.payload(target, json!({ "text": part }));
+                let plain_payload = self.payload(
+                    target,
+                    json!({ "text": part, "link_preview_options": no_link_preview() }),
+                );
                 self.retry_on_flood("sendMessage", || {
                     self.post_json::<Value>("sendMessage", &plain_payload)
                 })
@@ -1348,6 +1365,13 @@ impl Telegram {
     fn method_url(&self, method: &str) -> String {
         format!("{}/bot{}/{}", self.api_base_url, self.token, method)
     }
+}
+
+/// Keeps a `sendMessage` from fetching and showing the first page its text
+/// links to. Checked 2026-12-22 against
+/// core.telegram.org/bots/api#linkpreviewoptions.
+fn no_link_preview() -> Value {
+    json!({ "is_disabled": true })
 }
 
 fn inline_keyboard(rows: &[Vec<Button>]) -> Value {

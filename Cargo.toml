@@ -35,6 +35,9 @@ zbus-secret-service-keyring-store = { version = "1.0.1", features = [
     "rt-async-io-crypto-rust",
 ] }
 getrandom = "0.4"
+# Reads the Markdown of a reply for Telegram's rich message blocks. Its default
+# features only add an HTML writer and a command line.
+pulldown-cmark = { version = "0.13.6", default-features = false }
 rpassword = "7.5.5"
 base64 = "0.23"
 log = "0.4.35"

@@ -43,7 +43,7 @@ equivalent, no router layer. Dispatch is a plain enum match in the binary.
 | Crate | Concern |
 |---|---|
 | `tellm-core` | Unified types (`ChatRequest`, `ChatResponse`, `Usage`, `ThinkingLevel`, `ContentPart`), opaque-history contract, `Provider` trait |
-| `tellm-telegram` | Bot API client: long polling, rich→HTML→plain delivery chain, chunking, markdown→HTML |
+| `tellm-telegram` | Bot API client: long polling, rich→HTML→plain delivery chain, chunking, Markdown→blocks and →HTML |
 | `tellm-config` | TOML config (non-secrets), keychain/0600 secret store, explicit capability routing |
 | `tellm-anthropic` | Anthropic Messages API |
 | `tellm-openai` | OpenAI Responses API (OpenAI, xAI, Meta via base_url); the Sign in with ChatGPT OAuth client |
@@ -1149,6 +1149,22 @@ calls a billing API and never fetches prices.
   handled as the command it is. If Telegram refuses the prompt, its text
   goes out as a normal message, which can still be replied to. `/pair` gets
   no prompt: a chat that isn't approved gets only the one-time hint.
+- Reply formatting: tellm parses the Markdown of every text it sends itself
+  (`crates/tellm-telegram/src/rich.rs`) and gives `sendRichMessage` typed
+  `blocks`, never Markdown or HTML source. Telegram's rich Markdown takes any
+  HTML tag, so text a model wrote or copied could otherwise add buttons that
+  run tellm's commands, or media that Telegram fetches from any address
+  (checked 2026-12-22 against core.telegram.org/bots/api#rich-markdown-style).
+  Headings, emphasis, lists, tables, quotes, code, formulas, footnotes and
+  `<details>` keep their form, simple tags such as `<br>` and `<sub>` work,
+  and a line break stays one. A link leads only to a web, mail or phone
+  address, a picture becomes a link to open, and any other HTML shows as the
+  text it is. What Telegram links by itself in any message (commands,
+  mentions, bare addresses) stays tappable, since a tap does what the text
+  says. Each message stays within Telegram's limits: more than 500 blocks
+  become another message, formatting nested deeper than 16 levels is dropped,
+  and a table wider than 20 columns shows as its Markdown. No format shows a
+  link preview. The stored history keeps the model's text as written.
 - Delivery: `sendRichMessage` → HTML `sendMessage` → plain text, with
   chunking at 32000/3900 chars. Fallback triggers ported from the Python
   implementation's error-marker list apply only on explicit 4xx formatting

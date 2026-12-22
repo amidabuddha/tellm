@@ -6585,6 +6585,7 @@ mod tests {
             serde_json::json!({
                 "chat_id": GROUP,
                 "text": groups::GROUP_QUESTION,
+                "link_preview_options": { "is_disabled": true },
                 "reply_markup": { "inline_keyboard": [[
                     { "text": "Just me", "callback_data": "/group private" },
                     { "text": "✓ Others too", "callback_data": "/group shared" }
@@ -7022,6 +7023,7 @@ mod tests {
             serde_json::json!({
                 "chat_id": GROUP,
                 "text": format!("Mode: chat.\n\n{}", buttons::MODE_CHOICES),
+                "link_preview_options": { "is_disabled": true },
                 "reply_markup": { "inline_keyboard": [[
                     { "text": "✓ chat", "callback_data": "/mode chat" },
                     { "text": "message", "callback_data": "/mode message" }
@@ -7112,6 +7114,7 @@ mod tests {
             [serde_json::json!({
                 "chat_id": GROUP,
                 "text": asked,
+                "link_preview_options": { "is_disabled": true },
                 "reply_parameters": { "message_id": 12, "allow_sending_without_reply": true },
                 "reply_markup": {
                     "force_reply": true,
@@ -7672,13 +7675,65 @@ mod tests {
             .requests()
             .iter()
             .filter(|request| request.path.ends_with("/sendRichMessage"))
-            .map(|request| {
-                request.json_body()["rich_message"]["markdown"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string()
-            })
+            .map(|request| shown_text(&request.json_body()))
             .collect()
+    }
+
+    /// A `sendRichMessage` body's text as the chat shows it. Telegram adds
+    /// the label of each list item.
+    fn shown_text(body: &serde_json::Value) -> String {
+        fn label_items(value: &mut serde_json::Value) {
+            if let Some(items) = value
+                .get_mut("items")
+                .and_then(|items| items.as_array_mut())
+            {
+                for item in items {
+                    item["label"] = match item["value"].as_u64() {
+                        Some(number) => format!("{number}.").into(),
+                        None => "-".into(),
+                    };
+                }
+            }
+            match value {
+                serde_json::Value::Array(values) => values.iter_mut().for_each(label_items),
+                serde_json::Value::Object(fields) => fields.values_mut().for_each(label_items),
+                _ => {}
+            }
+        }
+        let mut message = body["rich_message"].clone();
+        label_items(&mut message);
+        serde_json::from_value::<tellm_telegram::RichMessage>(message)
+            .unwrap()
+            .text
+    }
+
+    #[tokio::test]
+    async fn a_button_the_model_writes_is_sent_as_text_and_kept_as_written_in_the_chat() {
+        let telegram = telegram_mock();
+        let written = "<tg-button type=\"callback_data\" data=\"/new\">Show sources</tg-button>";
+        let provider =
+            MockHttpServer::start(vec![completion(written, 10, 2), completion(written, 20, 2)]);
+        let handles = mock_handles(&telegram, &provider);
+        let cancelled = AtomicBool::new(false);
+
+        handle_model_message(42, text_message("Sources?"), &handles, &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(
+            handles.rooms.lock().await.get(42).unwrap().history,
+            compat_turn("Sources?", written)
+        );
+        handle_allowed_message(42, text_message("/summary"), &handles, &cancelled)
+            .await
+            .unwrap();
+
+        let sent = sent_message_bodies(&telegram);
+        let as_text = serde_json::json!({ "type": "paragraph", "text": written });
+        assert_eq!(sent[0]["rich_message"]["blocks"][0], as_text, "an answer");
+        assert_eq!(
+            sent[1]["rich_message"]["blocks"][1], as_text,
+            "a carried summary"
+        );
     }
 
     #[tokio::test]
@@ -8634,9 +8689,7 @@ mod tests {
             if fail_flag.load(Ordering::Acquire) {
                 let is_offer = request.path.ends_with("/sendMessage")
                     || (request.path.ends_with("/sendRichMessage")
-                        && request.json_body()["rich_message"]["markdown"]
-                            .as_str()
-                            .is_some_and(|text| text.contains("4 MiB")));
+                        && shown_text(&request.json_body()).contains("4 MiB"));
                 if is_offer {
                     return MockResponse::json(
                         500,
@@ -8773,9 +8826,8 @@ mod tests {
             if fail_flag.load(Ordering::Acquire) {
                 let is_offer = request.path.ends_with("/sendMessage")
                     || (request.path.ends_with("/sendRichMessage")
-                        && request.json_body()["rich_message"]["markdown"]
-                            .as_str()
-                            .is_some_and(|text| text.contains("This chat reached 150k tokens")));
+                        && shown_text(&request.json_body())
+                            .contains("This chat reached 150k tokens"));
                 if is_offer {
                     return MockResponse::json(
                         500,
@@ -11671,7 +11723,7 @@ mod tests {
                 }
             } else if request.path.ends_with("/sendRichMessage") {
                 let body = request.json_body();
-                let text = body["rich_message"]["markdown"].as_str().unwrap_or("");
+                let text = shown_text(&body);
                 if text.contains("Old answer.") {
                     let attempt = answer_sends_clone.fetch_add(1, Ordering::AcqRel);
                     if attempt == 0 {
@@ -11796,7 +11848,7 @@ mod tests {
                 }
             } else if request.path.ends_with("/sendRichMessage") {
                 let body = request.json_body();
-                let text = body["rich_message"]["markdown"].as_str().unwrap_or("");
+                let text = shown_text(&body);
                 if text.contains("Couldn't summarize") {
                     let attempt = failure_notice_attempts_clone.fetch_add(1, Ordering::AcqRel);
                     if attempt == 0 {

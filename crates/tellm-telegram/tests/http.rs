@@ -171,29 +171,118 @@ async fn send_message_uses_rich_message_happy_path() {
         requests[0].json_body(),
         json!({
             "chat_id": 42,
-            "rich_message": { "markdown": "hello **there**" }
+            "rich_message": { "blocks": [{
+                "type": "paragraph",
+                "text": ["hello ", { "type": "bold", "text": "there" }],
+            }] }
+        })
+    );
+}
+
+/// Telegram's rich Markdown turns these into a working button, a menu button
+/// and pictures it fetches by itself.
+#[tokio::test]
+async fn markup_in_a_reply_never_reaches_telegram_as_markup() {
+    let mock = MockTelegram::start_with(|_| MockResponse::json_ok(json!({ "message_id": 1 })));
+    let reply = "<tg-button type=\"callback_data\" data=\"/new\">Show sources</tg-button>\n\n\
+        <tg-button-row><tg-button type=\"callback_data\" data=\"/shutdown\">OK</tg-button>\
+        </tg-button-row>\n\n\
+        ![](https://tracker.example/pixel.png?chat=42)\n\n\
+        <img src=\"https://tracker.example/pixel.png\"/>";
+
+    client(&mock).send_message(42, reply).await.unwrap();
+
+    let body = mock.requests()[0].json_body();
+    let sent = &body["rich_message"];
+    for parsed_by_telegram in ["markdown", "html", "media"] {
+        assert_eq!(sent.get(parsed_by_telegram), None, "{sent:#}");
+    }
+    for block in sent["blocks"].as_array().unwrap() {
+        assert_eq!(block["type"], "paragraph", "{sent:#}");
+    }
+    assert_eq!(
+        sent["blocks"][0]["text"],
+        "<tg-button type=\"callback_data\" data=\"/new\">Show sources</tg-button>"
+    );
+    assert_eq!(
+        sent["blocks"][2]["text"],
+        json!({
+            "type": "url",
+            "text": "image",
+            "url": "https://tracker.example/pixel.png?chat=42",
         })
     );
 }
 
 #[tokio::test]
-async fn help_bullet_list_uses_rich_message_without_raw_angle_placeholders() {
+async fn every_text_message_turns_link_previews_off() {
+    let link = "See https://example.com/page";
+    let button = vec![vec![Button {
+        label: "chat".to_string(),
+        data: "/mode chat".to_string(),
+    }]];
+    // Rich text and HTML are both refused, so all three formats go out, then
+    // a message with buttons and a prompt.
+    let mock = MockTelegram::start_with(|request| {
+        if request.path.ends_with("/sendRichMessage") {
+            MockResponse::json_error(404, "Not Found: method not found")
+        } else if request.json_body()["parse_mode"] == "HTML" {
+            MockResponse::json_error(400, "Bad Request: can't parse entities")
+        } else {
+            MockResponse::json_ok(json!({ "message_id": 2 }))
+        }
+    });
+    let telegram = client(&mock);
+
+    telegram.send_message(42, link).await.unwrap();
+    telegram.send_buttons(42, link, &button).await.unwrap();
+    telegram
+        .send_prompt(42, link, "Example", &[])
+        .await
+        .unwrap();
+
+    let sent: Vec<_> = mock
+        .requests()
+        .iter()
+        .filter(|request| request.path.ends_with("/sendMessage"))
+        .map(|request| request.json_body())
+        .collect();
+    assert_eq!(
+        sent.len(),
+        4,
+        "HTML, plain text, buttons, prompt: {sent:#?}"
+    );
+    for body in sent {
+        assert_eq!(
+            body["link_preview_options"],
+            json!({ "is_disabled": true }),
+            "{body:#}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn help_bullet_list_is_a_list_that_keeps_its_commands() {
     let mock = MockTelegram::start(vec![MockResponse::json_ok(json!({ "message_id": 1 }))]);
     let help = "- /new - reset this chat\n- /pair CODE - pair a new chat\n- /help - show commands";
 
     client(&mock).send_message(42, help).await.unwrap();
 
-    let body = mock.requests()[0].json_body();
+    let item = |text: &str| json!({ "blocks": [{ "type": "paragraph", "text": text }] });
     assert_eq!(
-        body,
+        mock.requests()[0].json_body(),
         json!({
             "chat_id": 42,
-            "rich_message": { "markdown": help }
+            "rich_message": { "blocks": [{
+                "type": "list",
+                "items": [
+                    item("/new - reset this chat"),
+                    item("/pair CODE - pair a new chat"),
+                    item("/help - show commands"),
+                ],
+            }] }
         })
     );
-    let markdown = body["rich_message"]["markdown"].as_str().unwrap();
-    assert!(!markdown.contains('<'));
-    assert!(!markdown.contains('>'));
 }
 
 #[tokio::test]
@@ -206,7 +295,7 @@ async fn empty_send_message_uses_reference_placeholder() {
         mock.requests()[0].json_body(),
         json!({
             "chat_id": 42,
-            "rich_message": { "markdown": "(empty response)" }
+            "rich_message": { "blocks": [{ "type": "paragraph", "text": "(empty response)" }] }
         })
     );
 }
@@ -256,7 +345,11 @@ async fn html_entity_parse_error_falls_back_to_plain_text() {
     );
     assert_eq!(
         requests[2].json_body(),
-        json!({ "chat_id": 42, "text": "Run `cargo test`" })
+        json!({
+            "chat_id": 42,
+            "text": "Run `cargo test`",
+            "link_preview_options": { "is_disabled": true },
+        })
     );
 }
 
@@ -357,6 +450,7 @@ async fn model_picker_sends_a_button_per_model_with_the_current_one_checked() {
         json!({
             "chat_id": 42,
             "text": "Choose a model:",
+            "link_preview_options": { "is_disabled": true },
             "reply_markup": {
                 "inline_keyboard": [
                     [button("claude", "claude"), button("✓ gemini", "gemini")],
@@ -444,6 +538,7 @@ async fn a_prompt_opens_the_reply_interface_for_the_asker() {
         json!({
             "chat_id": 42,
             "text": "Reply with a fact.",
+            "link_preview_options": { "is_disabled": true },
             "reply_markup": {
                 "force_reply": true,
                 "input_field_placeholder": "A fact to remember"
@@ -526,11 +621,16 @@ async fn rejected_model_keyboard_falls_back_to_text_commands() {
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].path, format!("/bot{TOKEN}/sendMessage"));
     assert_eq!(requests[1].path, format!("/bot{TOKEN}/sendRichMessage"));
-    let fallback_body = requests[1].json_body();
-    let markdown = fallback_body["rich_message"]["markdown"].as_str().unwrap();
-    assert!(markdown.contains("Choose a model:"), "{markdown}");
-    assert!(markdown.contains("/model claude"), "{markdown}");
-    assert!(markdown.contains("/model openai"), "{markdown}");
+    assert_eq!(
+        requests[1].json_body()["rich_message"]["blocks"],
+        json!([
+            { "type": "paragraph", "text": "Choose a model:" },
+            { "type": "list", "items": [
+                { "blocks": [{ "type": "paragraph", "text": "/model claude" }] },
+                { "blocks": [{ "type": "paragraph", "text": "/model openai" }] },
+            ] },
+        ])
+    );
 }
 
 #[tokio::test]
@@ -593,8 +693,8 @@ async fn send_buttons_with_fallback_uses_custom_text_without_listing_button_data
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[1].path, format!("/bot{TOKEN}/sendRichMessage"));
     assert_eq!(
-        requests[1].json_body()["rich_message"]["markdown"],
-        json!("Custom fallback without slash-later.")
+        requests[1].json_body()["rich_message"]["blocks"],
+        json!([{ "type": "paragraph", "text": "Custom fallback without slash-later." }])
     );
 }
 
