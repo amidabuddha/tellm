@@ -28,7 +28,7 @@ pub(crate) struct Pause {
     /// The room's model and conversation when the limit was hit. A command
     /// that changes either ends the pause.
     pub(crate) model_key: String,
-    pub(crate) generation: u64,
+    pub(crate) conversation: u64,
     pub(crate) next_try: Instant,
     retry_every: Duration,
     tries: u32,
@@ -48,13 +48,13 @@ impl Pause {
         stopped: IncomingMessage,
         held: VecDeque<IncomingMessage>,
         model_key: String,
-        generation: u64,
+        conversation: u64,
     ) -> Self {
         Self {
             stopped,
             held,
             model_key,
-            generation,
+            conversation,
             next_try: Instant::now() + RETRY_EVERY,
             retry_every: RETRY_EVERY,
             tries: 0,

@@ -122,6 +122,7 @@ pub struct RoomState {
     first_current_menu: Option<i64>,
     history_turns: VecDeque<HistoryTurn>,
     generation: u64,
+    conversation: u64,
 }
 
 /// tellm's offer to summarize a conversation that reached its budget: a
@@ -215,6 +216,7 @@ impl RoomState {
             first_current_menu: None,
             history_turns: VecDeque::new(),
             generation: 0,
+            conversation: 0,
         }
     }
 
@@ -245,6 +247,13 @@ impl RoomState {
     /// Changes whenever pending provider work must no longer affect this room.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Changes when the user starts over, which drops the messages that wait
+    /// for an answer. A summary carries the conversation on, so it doesn't
+    /// count.
+    pub fn conversation(&self) -> u64 {
+        self.conversation
     }
 
     pub fn begin_turn(&mut self, wire_format: WireFormat) -> TurnStart {
@@ -299,6 +308,7 @@ impl RoomState {
     /// it.
     pub fn reset_history(&mut self) {
         self.invalidate_history();
+        self.conversation = self.conversation.wrapping_add(1);
         self.cost = ChatCost::default();
         self.memory = None;
         self.summary = None;

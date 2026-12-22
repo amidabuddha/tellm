@@ -1736,7 +1736,7 @@ stopped at the plan's usage limit; `usage_pause` holds the state, in memory
 only, so a restart drops a pause and what it held.
 
 - The failed turn is rolled back like any other and returns the limit and
-  the room's generation directly to the worker. It tells the chat once:
+  the conversation it was in directly to the worker. It tells the chat once:
   the local time, ChatGPT's usage page, the retry schedule, and what
   commands do meanwhile.
 - The stopped message is sent again every 15 minutes; the worker waits for
@@ -1758,7 +1758,8 @@ only, so a restart drops a pause and what it held.
 - A command that changes the room's model (`/model`, a pin) ends the pause:
   the new model answers the stopped message, and the held ones are dropped
   with a notice. A command that starts a new conversation (`/new`, `/role`,
-  `/mode message`, a terminal `reset`) drops them all. Both are read from
+  `/mode message`, a terminal `reset`) drops them all. A summary carries the
+  conversation on, so everything keeps waiting. Both are read from
   the room after each command and before each try. Before holding or
   handling a new message the worker also checks for a terminal reset, so
   the first message of the new conversation cannot join the old pause.

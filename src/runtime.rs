@@ -1747,8 +1747,8 @@ fn spawn_chat_worker(
 }
 
 /// Only a delivered model reply demonstrates that a paused chat recovered.
-/// A failed conversation carries the generation left by its rollback so a
-/// later terminal reset cannot be mistaken for part of that turn.
+/// A failed turn names the conversation it was in, so that a terminal reset
+/// right after it is noticed.
 #[derive(Debug)]
 enum MessageOutcome {
     Handled,
@@ -1756,7 +1756,7 @@ enum MessageOutcome {
     Superseded,
     Failed {
         error: model_turn::TurnError,
-        generation: u64,
+        conversation: u64,
     },
 }
 
@@ -1801,7 +1801,7 @@ async fn room_conversation(chat_id: i64, handles: &RuntimeHandles) -> (String, u
     let room = rooms.get_or_default(chat_id);
     (
         selected_model_key(&config, room, chat_id),
-        room.generation(),
+        room.conversation(),
     )
 }
 
@@ -1815,16 +1815,19 @@ async fn process_message(
     ready: &mut VecDeque<IncomingMessage>,
 ) -> Option<usage_pause::Pause> {
     let outcome = handle_worker_message(chat_id, message.clone(), handles, cancelled).await;
-    if let MessageOutcome::Failed { error, generation } = outcome {
+    if let MessageOutcome::Failed {
+        error,
+        conversation,
+    } = outcome
+    {
         if error.usage_limit {
             let (model_key, current) = room_conversation(chat_id, handles).await;
-            if generation != current {
+            if conversation != current {
                 return None;
             }
             // Text that looked like a command reached the model and stopped
             // at the limit too. It waits with the rest.
             if let Some(mut paused) = pause {
-                paused.generation = generation;
                 if let Some(notice) = paused.hold(message) {
                     notify(chat_id, handles, cancelled, &notice).await;
                 }
@@ -1842,7 +1845,7 @@ async fn process_message(
             )
             .await;
             let pause =
-                usage_pause::Pause::new(message, std::mem::take(ready), model_key, generation);
+                usage_pause::Pause::new(message, std::mem::take(ready), model_key, conversation);
             #[cfg(test)]
             let pause = pause.with_retry_every(handles.worker_hooks.usage_retry_every);
             return Some(pause);
@@ -1868,14 +1871,14 @@ async fn reconcile_pause(
     cancelled: &AtomicBool,
     ready: &mut VecDeque<IncomingMessage>,
 ) -> Option<usage_pause::Pause> {
-    let (model_key, generation) = room_conversation(chat_id, handles).await;
+    let (model_key, conversation) = room_conversation(chat_id, handles).await;
     if model_key != paused.model_key {
         let notice = usage_pause::switched_notice(&model_key, paused.held_count());
         notify(chat_id, handles, cancelled, &notice).await;
         ready.push_front(paused.stopped);
         return None;
     }
-    if generation != paused.generation {
+    if conversation != paused.conversation {
         let notice = usage_pause::reset_notice(paused.held_count());
         notify(chat_id, handles, cancelled, &notice).await;
         return None;
@@ -1902,8 +1905,7 @@ async fn try_paused_message(
             let notice = usage_pause::resumed_notice(paused.held_count());
             notify(chat_id, handles, cancelled, &notice).await;
         }
-        MessageOutcome::Failed { error, generation } if error.usage_limit || error.temporary => {
-            paused.generation = generation;
+        MessageOutcome::Failed { error, .. } if error.usage_limit || error.temporary => {
             if paused.tried() == usage_pause::AfterTry::Wait {
                 return Some(paused);
             }
@@ -3276,7 +3278,7 @@ async fn run_model_turn(
                     if restored && kind == TurnKind::Conversation && error.context_window {
                         room.at_limit = true;
                     }
-                    restored.then(|| room.generation())
+                    restored.then(|| room.conversation())
                 })
             };
             log::warn!(
@@ -3287,9 +3289,10 @@ async fn run_model_turn(
             );
             match (kind, restored) {
                 (_, None) => Ok(MessageOutcome::Superseded),
-                (TurnKind::Conversation, Some(generation)) => {
-                    Ok(MessageOutcome::Failed { error, generation })
-                }
+                (TurnKind::Conversation, Some(conversation)) => Ok(MessageOutcome::Failed {
+                    error,
+                    conversation,
+                }),
                 (TurnKind::Standalone, Some(_)) => {
                     notify(
                         chat_id,
@@ -11133,6 +11136,42 @@ mod tests {
         );
         assert!(texts[3].contains("answers: after reset"), "{texts:?}");
         assert_eq!(asked(&sent).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_summary_while_paused_keeps_what_waits() {
+        let telegram = telegram_mock();
+        let provider = MockHttpServer::start(Vec::new());
+        let (handles, limited, _) = plan_handles(&telegram, &provider).await;
+        let cancelled = AtomicBool::new(false);
+        let mut ready = VecDeque::new();
+        {
+            let mut rooms = handles.rooms.lock().await;
+            let turn = vec![serde_json::json!({ "turn": 1 })];
+            rooms
+                .get_or_default(42)
+                .append_turn(WireFormat::Responses, turn);
+        }
+        let pause = pause_with_waiting_message(&handles).await;
+
+        limited.store(false, Ordering::Release);
+        let summary = text_message("/summary");
+        let pause =
+            process_message(42, summary, Some(pause), &handles, &cancelled, &mut ready).await;
+
+        let texts = sent_texts(&telegram);
+        assert!(texts[1].starts_with("Summary carried"), "{texts:?}");
+        assert_eq!(texts.len(), 2, "nothing was dropped: {texts:?}");
+        let pause = pause.expect("the stopped message still waits for its next try");
+        assert_eq!(pause.held_count(), 1);
+        assert!(
+            try_paused_message(42, pause, &handles, &cancelled, &mut ready)
+                .await
+                .is_none()
+        );
+        let texts = sent_texts(&telegram);
+        assert!(texts[2].contains("answers: first"), "{texts:?}");
+        assert_eq!(ready.pop_front().unwrap().text.as_deref(), Some("waiting"));
     }
 
     #[tokio::test]
