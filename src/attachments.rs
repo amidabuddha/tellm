@@ -89,6 +89,8 @@ const TYPES: &[(&str, &[&str], &[&str])] = &[
     ("video/x-ms-wmv", &["wmv"], &["video/wmv"]),
     ("video/x-flv", &["flv"], &[]),
     ("video/x-matroska", &["mkv"], &[]),
+    ("video/webm", &["webm"], &[]),
+    ("video/3gpp", &["3gp"], &[]),
 ];
 
 /// Extensions of files that hold text. A file is read as text whatever its
@@ -243,9 +245,13 @@ pub(crate) fn content_part(
     let name = file.file_name.as_deref().map(one_line);
     let declared = file.mime_type.as_deref().or(kind.usual_type());
     let mut media_type = media_type(name.as_deref(), declared);
-    // Word processors also save RTF under a `.doc` name.
+    // Where the first bytes tell, they count: word processors also save RTF
+    // under a `.doc` name, and a picture from the web is often a WebP that is
+    // called `.jpg`.
     if bytes.starts_with(b"{\\rtf") {
         media_type = RTF.to_string();
+    } else if let Some(picture) = picture_type(&bytes) {
+        media_type = picture.to_string();
     }
     let declares_text = is_text_type(&media_type);
     if media_type != PDF && media_type != RTF && (declares_text || !is_media(&media_type)) {
@@ -306,6 +312,70 @@ fn media_type(name: Option<&str>, declared: Option<&str>) -> String {
         Some((known, ..)) => known.to_string(),
         None => declared,
     }
+}
+
+/// The type of a picture by the signature it starts with. Checked 2026-12-22
+/// against mimesniff.spec.whatwg.org/#matching-an-image-type-pattern, and
+/// against files macOS wrote for TIFF, HEIC and BMP's empty fields. A
+/// picture has a zero byte near its start and a text has none, so a text that
+/// begins with `GIF89a` stays one.
+fn picture_type(bytes: &[u8]) -> Option<&'static str> {
+    if !bytes.iter().take(32).any(|byte| *byte == 0) {
+        return None;
+    }
+    Some(match bytes {
+        [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => "image/png",
+        [0xff, 0xd8, 0xff, ..] => "image/jpeg",
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => "image/gif",
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => "image/webp",
+        [b'B', b'M', _, _, _, _, 0, 0, 0, 0, ..] => "image/bmp",
+        [b'I', b'I', b'*', 0, ..] | [b'M', b'M', 0, b'*', ..] => "image/tiff",
+        [
+            _,
+            _,
+            _,
+            _,
+            b'f',
+            b't',
+            b'y',
+            b'p',
+            b'h',
+            b'e',
+            b'i',
+            b'c' | b'x',
+            ..,
+        ] => "image/heic",
+        [
+            _,
+            _,
+            _,
+            _,
+            b'f',
+            b't',
+            b'y',
+            b'p',
+            b'm',
+            b'i',
+            b'f',
+            b'1',
+            ..,
+        ] => "image/heif",
+        _ => return None,
+    })
 }
 
 fn is_text_type(media_type: &str) -> bool {
@@ -525,6 +595,46 @@ mod tests {
     }
 
     #[test]
+    fn a_picture_is_told_by_its_first_bytes_whatever_it_is_called() {
+        for (bytes, expected) in [
+            (b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".as_slice(), "image/png"),
+            (b"\xff\xd8\xff\xe0\0\x10JFIF\0", "image/jpeg"),
+            (b"GIF89a\x40\0\x40\0\xf7\0\0", "image/gif"),
+            (b"RIFF\x24\x02\0\0WEBPVP8 ", "image/webp"),
+            (b"\0\0\0\x24ftypheic\0\0\0\0", "image/heic"),
+            (b"\0\0\0\x24ftypmif1\0\0\0\0", "image/heif"),
+            (b"BM\x36\x30\0\0\0\0\0\0\x36\0\0\0", "image/bmp"),
+            (b"II*\0\x08\0\0\0", "image/tiff"),
+            (b"MM\0*\0\0\0\x08", "image/tiff"),
+        ] {
+            for (name, declared) in [
+                (Some("a.jpg"), Some("image/jpeg")),
+                (Some("a.png"), Some("text/plain")),
+                (Some("a.png"), Some("application/octet-stream")),
+                (None, None),
+            ] {
+                let part =
+                    content_part(Kind::Document, &file(name, declared), bytes.to_vec()).unwrap();
+                assert!(
+                    matches!(&part, ContentPart::Image { media_type, .. } if media_type == expected),
+                    "{expected} as {name:?}, {declared:?}: {part:?}"
+                );
+            }
+        }
+        for text in [
+            "GIF89a is an old format.",
+            "BM",
+            "II*",
+            "MM and II* are marks.",
+        ] {
+            assert_eq!(
+                text_of("a.txt", text.as_bytes()),
+                format!("File a.txt:\n\n{text}")
+            );
+        }
+    }
+
+    #[test]
     fn an_office_file_keeps_its_type_unless_it_really_holds_text() {
         let excel = "application/vnd.ms-excel";
         // Office files are ZIP or OLE containers, which start with these.
@@ -588,6 +698,8 @@ mod tests {
             (audio, Some("a.M4A"), None, "audio/mp4", "a.M4A"),
             (docs, Some("a.wav"), None, "audio/wav", "a.wav"),
             (docs, Some("a"), Some("audio/x-wav"), "audio/wav", "a"),
+            (docs, Some("a.3gp"), None, "video/3gpp", "a.3gp"),
+            (docs, Some("a.webm"), None, "video/webm", "a.webm"),
             (video, Some("a.mov"), None, "video/quicktime", "a.mov"),
             (video, None, None, "video/mp4", "video"),
             (round, None, None, "video/mp4", "video message"),

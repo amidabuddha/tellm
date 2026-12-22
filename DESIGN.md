@@ -563,13 +563,14 @@ Notes:
     request, naming the file.
   - RTF stays a file: as text it would bill its markup and its pictures,
     which it writes out as digits.
-- **Images.** Telegram photos always arrive as JPEG, but an image sent as a
-  file keeps whatever type the sender's client gave it. Anthropic and OpenAI
-  take JPEG, PNG, GIF and WebP (checked 2026-11-27, platform.claude.com vision
-  and developers.openai.com images and vision); Gemini also takes HEIC, HEIF,
-  BMP and TIFF; xAI and Meta check their own. An image of another type is
-  refused before the request is sent, and the reply suggests sending it as a
-  photo.
+- **Images.** Telegram photos always arrive as JPEG. An image sent as a file
+  gets its type from its first bytes, since the sender's client may name
+  another one or none; the type it names counts only for a kind tellm doesn't
+  know. Anthropic and OpenAI take JPEG, PNG, GIF and WebP (checked 2026-11-27,
+  platform.claude.com vision and developers.openai.com images and vision);
+  Gemini also takes HEIC, HEIF, BMP and TIFF; xAI and Meta check their own. An
+  image of another type is refused before the request is sent, and the reply
+  suggests sending it as a photo.
 - **No streaming, with one exception.** Telegram delivers complete
   messages; providers are called non-streaming. This deletes the largest
   complexity class of the parent app. The exception is a model on a ChatGPT
