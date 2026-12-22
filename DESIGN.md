@@ -1162,9 +1162,9 @@ calls a billing API and never fetches prices.
   retries of only the rejected part, preserving topic routing, reply
   metadata, and attachment order; longer waits fail immediately. Terminal
   `reset` clears all in-memory histories and suppresses unstarted send
-  attempts and sleeping 429 retries for pre-reset replies, summaries, and
-  summary offers without aborting chat workers or disturbing queued
-  Telegram command order. Timeout, 5xx, and malformed-body failures are
+  attempts and sleeping 429 retries for pre-reset replies, summaries,
+  summary failure notices, and summary offers without aborting chat workers
+  or disturbing queued Telegram command order. Timeout, 5xx, and malformed-body failures are
   reported as uncertain delivery without replaying earlier parts, falling
   back, or re-running the model, while committed history and cost remain
   recorded once. Partial delivery failures across text chunks or media

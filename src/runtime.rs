@@ -3482,15 +3482,27 @@ async fn summarize_into_new_chat(
                 "summary failed chat_id={chat_id} error={:?}",
                 error.message
             );
-            let restored = {
+            let reset_rx = {
                 let mut rooms = handles.rooms.lock().await;
-                rooms.get_mut(chat_id).is_some_and(|room| {
+                let restored = rooms.get_mut(chat_id).is_some_and(|room| {
                     room.restore_failed_turn(prepared.generation, prepared.rollback)
-                })
+                });
+                restored.then(|| handles.reset_epoch.subscribe())
             };
-            if restored && worker_can_reply(chat_id, handles, cancelled).await {
+            if let Some(reset_rx) = reset_rx
+                && worker_can_reply(chat_id, handles, cancelled).await
+            {
                 let reply = summary::failed_reply(&error.message);
-                send_command_reply(handles, chat_id, &reply).await?;
+                match handles
+                    .telegram
+                    .with_retry_cancel(reset_rx)
+                    .send_message(chat_id, &reply)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(error) if error.is_retry_suppressed() => return Ok(false),
+                    Err(error) => return Err(error.to_string()),
+                }
             }
             return Ok(false);
         }
@@ -11441,7 +11453,7 @@ mod tests {
                 if text.contains("Old answer.") {
                     let attempt = answer_sends_clone.fetch_add(1, Ordering::AcqRel);
                     if attempt == 0 {
-                        first_429_seen_clone.notify_waiters();
+                        first_429_seen_clone.notify_one();
                         MockResponse::json(
                             429,
                             serde_json::json!({
@@ -11459,7 +11471,7 @@ mod tests {
                     }
                 } else {
                     if text.contains("Chat id: 42.") {
-                        id_reply_seen_clone.notify_waiters();
+                        id_reply_seen_clone.notify_one();
                     }
                     MockResponse::json(
                         200,
@@ -11511,6 +11523,212 @@ mod tests {
         assert!(
             !texts.iter().any(|text| text.contains("tellm error:")),
             "suppressed retry must not post an error into the reset chat: {texts:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_reset_suppresses_stale_summary_failure_notice_retry_and_preserves_order() {
+        // Part 1: with terminal reset during the 429 retry wait, the stale
+        // failure notice retry is suppressed and a queued /id runs promptly.
+        let poll_count = Arc::new(AtomicU64::new(0));
+        let poll_count_clone = Arc::clone(&poll_count);
+        let failure_notice_attempts = Arc::new(AtomicU64::new(0));
+        let failure_notice_attempts_clone = Arc::clone(&failure_notice_attempts);
+        let first_429_seen = Arc::new(tokio::sync::Notify::new());
+        let first_429_seen_clone = Arc::clone(&first_429_seen);
+        let id_reply_seen = Arc::new(tokio::sync::Notify::new());
+        let id_reply_seen_clone = Arc::clone(&id_reply_seen);
+
+        let telegram = MockHttpServer::start_with(move |request| {
+            if request.path.ends_with("/getUpdates") {
+                let n = poll_count_clone.fetch_add(1, Ordering::AcqRel);
+                if n == 0 {
+                    MockResponse::json(
+                        200,
+                        serde_json::json!({
+                            "ok": true,
+                            "result": [
+                                {
+                                    "update_id": 1,
+                                    "message": {
+                                        "message_id": 10,
+                                        "chat": { "id": 42 },
+                                        "date": 1000,
+                                        "text": "/summary"
+                                    }
+                                },
+                                {
+                                    "update_id": 2,
+                                    "message": {
+                                        "message_id": 11,
+                                        "chat": { "id": 42 },
+                                        "date": 1001,
+                                        "text": "/id"
+                                    }
+                                }
+                            ]
+                        }),
+                    )
+                } else {
+                    MockResponse::json(200, serde_json::json!({ "ok": true, "result": [] }))
+                }
+            } else if request.path.ends_with("/sendRichMessage") {
+                let body = request.json_body();
+                let text = body["rich_message"]["markdown"].as_str().unwrap_or("");
+                if text.contains("Couldn't summarize") {
+                    let attempt = failure_notice_attempts_clone.fetch_add(1, Ordering::AcqRel);
+                    if attempt == 0 {
+                        first_429_seen_clone.notify_one();
+                        MockResponse::json(
+                            429,
+                            serde_json::json!({
+                                "ok": false,
+                                "error_code": 429,
+                                "description": "Too Many Requests: retry after 10",
+                                "parameters": { "retry_after": 10 }
+                            }),
+                        )
+                    } else {
+                        MockResponse::json(
+                            200,
+                            serde_json::json!({ "ok": true, "result": { "message_id": 21 } }),
+                        )
+                    }
+                } else {
+                    if text.contains("Chat id: 42.") {
+                        id_reply_seen_clone.notify_one();
+                    }
+                    MockResponse::json(
+                        200,
+                        serde_json::json!({ "ok": true, "result": { "message_id": 22 } }),
+                    )
+                }
+            } else {
+                MockResponse::json(200, serde_json::json!({ "ok": true, "result": true }))
+            }
+        });
+
+        let provider = MockHttpServer::start(vec![MockResponse::json(
+            200,
+            serde_json::json!({
+                "choices": [{
+                    "finish_reason": "length",
+                    "message": { "role": "assistant", "content": "Partial summary" }
+                }]
+            }),
+        )]);
+        let (mut runtime, handles, terminal_tx, shutdown_tx) =
+            poll_test_runtime(&telegram, &provider);
+        handles.rooms.lock().await.get_or_default(42).append_turn(
+            WireFormat::Compat,
+            compat_turn("Initial question", "Initial answer"),
+        );
+        let rooms_check = Arc::clone(&handles.rooms);
+        let mut dispatchers = BTreeMap::new();
+        let mut backoff = PollBackoff::new(Duration::from_millis(20), Duration::from_millis(80));
+
+        let poll_task = tokio::spawn(async move {
+            let result = runtime
+                .run_poll_loop(&handles, &mut dispatchers, 1, &mut backoff)
+                .await;
+            stop_chat_workers(dispatchers, &handles.workers).await;
+            result
+        });
+
+        timeout(Duration::from_secs(2), first_429_seen.notified())
+            .await
+            .expect("first summary failure notice attempt should hit 429");
+        terminal_tx.send(TerminalCommand::Reset).await.unwrap();
+        timeout(Duration::from_secs(2), id_reply_seen.notified())
+            .await
+            .expect("queued /id command should run promptly after reset suppresses notice retry");
+        shutdown_tx.send(ShutdownReason::Telegram).await.unwrap();
+        poll_task.await.unwrap().unwrap();
+
+        assert_eq!(
+            failure_notice_attempts.load(Ordering::Acquire),
+            1,
+            "stale summary failure notice must not retry after terminal reset"
+        );
+        assert_eq!(provider.requests().len(), 1, "exactly one provider call");
+        assert!(
+            rooms_check
+                .lock()
+                .await
+                .get(42)
+                .is_none_or(|room| room.history.is_empty()),
+            "history must remain cleared after terminal reset"
+        );
+        let texts = sent_texts(&telegram);
+        assert!(
+            texts.iter().any(|text| text.contains("Chat id: 42.")),
+            "queued /id must be answered in order: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text.contains("tellm error:")),
+            "suppressed failure notice must not post a tellm error: {texts:?}"
+        );
+
+        // Part 2: without terminal reset, a retryable 429 on the summary
+        // failure notice still retries and succeeds, leaving history intact.
+        let retry_attempts = Arc::new(AtomicU64::new(0));
+        let retry_attempts_clone = Arc::clone(&retry_attempts);
+        let tg_no_reset = MockHttpServer::start_with(move |request| {
+            if request.path.ends_with("/sendRichMessage") {
+                let attempt = retry_attempts_clone.fetch_add(1, Ordering::AcqRel);
+                if attempt == 0 {
+                    MockResponse::json(
+                        429,
+                        serde_json::json!({
+                            "ok": false,
+                            "error_code": 429,
+                            "description": "Too Many Requests: retry after 1",
+                            "parameters": { "retry_after": 1 }
+                        }),
+                    )
+                } else {
+                    MockResponse::json(
+                        200,
+                        serde_json::json!({ "ok": true, "result": { "message_id": 31 } }),
+                    )
+                }
+            } else {
+                MockResponse::json(200, serde_json::json!({ "ok": true, "result": true }))
+            }
+        });
+        let provider_no_reset = MockHttpServer::start(vec![MockResponse::json(
+            200,
+            serde_json::json!({
+                "choices": [{
+                    "finish_reason": "length",
+                    "message": { "role": "assistant", "content": "Partial summary" }
+                }]
+            }),
+        )]);
+        let handles_no_reset = mock_handles(&tg_no_reset, &provider_no_reset);
+        let existing_turn = compat_turn("Keep me", "Kept");
+        handles_no_reset
+            .rooms
+            .lock()
+            .await
+            .get_or_default(42)
+            .append_turn(WireFormat::Compat, existing_turn.clone());
+        let cancelled = AtomicBool::new(false);
+
+        handle_allowed_message(42, text_message("/summary"), &handles_no_reset, &cancelled)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            retry_attempts.load(Ordering::Acquire),
+            2,
+            "without reset, retryable 429 on summary failure notice must retry and succeed"
+        );
+        assert_eq!(provider_no_reset.requests().len(), 1);
+        assert_eq!(
+            handles_no_reset.rooms.lock().await.get(42).unwrap().history,
+            existing_turn,
+            "history must remain intact after incomplete summary"
         );
     }
 
