@@ -530,6 +530,11 @@ final word.
   - Text files of any kind (notes, Markdown, CSV, code, subtitles) work with
     every model. They can be in an older encoding such as Windows-1251; if a
     very short one comes out garbled, save it as UTF-8.
+  - PDFs work with every model except the chat-completions ones (Ollama,
+    DeepSeek and the like). Word, Excel and PowerPoint files work with OpenAI
+    and Gemini models; for another model, save them as PDF.
+  - tellm never answers without a file you sent: when the model can't read
+    it, nothing is sent or billed, and the reply says what works.
 - **Replies:** replying to a message sends that message along, with its
   photo or file, so you can ask about something earlier. A quoted photo
   costs its image tokens again.

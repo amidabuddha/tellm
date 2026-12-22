@@ -792,6 +792,102 @@ async fn images_in_unsupported_formats_are_refused_before_sending() {
     assert!(mock.requests().is_empty());
 }
 
+fn file_question(model: &str, media_type: &str, name: &str) -> ChatRequest {
+    let mut req = request();
+    req.model = model.to_string();
+    req.image_generation = false;
+    req.input = vec![ContentPart::Document {
+        media_type: media_type.to_string(),
+        base64: "QUJD".to_string(),
+        name: Some(name.to_string()),
+    }];
+    req
+}
+
+const DOCX: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+#[tokio::test]
+async fn openai_gets_office_files_and_meta_a_pdf_as_data_urls() {
+    let data_url = |media_type: &str| format!("data:{media_type};base64,QUJD");
+    let openai = [
+        DOCX,
+        "application/pdf",
+        "application/msword",
+        "application/rtf",
+        "application/vnd.oasis.opendocument.text",
+        "application/vnd.apple.pages",
+        "application/vnd.ms-excel",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.ms-powerpoint",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "application/vnd.apple.keynote",
+    ]
+    .map(|media_type| {
+        let item = json!({
+            "type": "input_file",
+            "filename": "report",
+            "file_data": data_url(media_type)
+        });
+        ("gpt-6.2-astra", media_type, item)
+    });
+    let meta = (
+        "muse-wonder-1.0",
+        "application/pdf",
+        json!({
+            "type": "input_file",
+            "filename": "report",
+            "file_data": data_url("application/pdf")
+        }),
+    );
+    for (model, media_type, expected) in openai.into_iter().chain([meta]) {
+        let mock = MockOpenAi::start(vec![MockResponse::json(200, json!({ "output": [] }))]);
+
+        let request = file_question(model, media_type, "report");
+        client(&mock).chat(&request).await.unwrap();
+
+        let body = mock.requests()[0].json_body();
+        let last = body["input"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["content"], json!([expected]), "{model}");
+    }
+}
+
+#[tokio::test]
+async fn a_file_a_responses_provider_does_not_document_is_refused_before_sending() {
+    for (model, media_type, name, endpoint) in [
+        (
+            "gpt-6.2-astra",
+            "application/vnd.oasis.opendocument.spreadsheet",
+            "sums.ods",
+            "OpenAI Responses",
+        ),
+        (
+            "gpt-6.2-astra",
+            "application/zip",
+            "a.zip",
+            "OpenAI Responses",
+        ),
+        ("grok-4.7", DOCX, "cv.docx", "xAI Responses"),
+        (
+            "muse-wonder-1.0",
+            DOCX,
+            "cv.docx",
+            "Meta Model API Responses",
+        ),
+    ] {
+        let mock = MockOpenAi::start(Vec::new());
+
+        let request = file_question(model, media_type, name);
+        let error = client(&mock).chat(&request).await.unwrap_err();
+
+        assert!(
+            matches!(&error, ProviderError::Unsupported(message)
+                if *message == format!("{endpoint} does not support {media_type} files ({name})")),
+            "{error:?}"
+        );
+        assert!(mock.requests().is_empty(), "{model}");
+    }
+}
+
 #[tokio::test]
 async fn xai_gets_a_file_as_plain_base64_with_its_type() {
     let mock = MockOpenAi::start(vec![MockResponse::json(200, json!({ "output": [] }))]);

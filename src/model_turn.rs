@@ -271,12 +271,8 @@ pub(crate) fn provider_error_reply(error: &TurnError) -> String {
         reply.push_str(
             "\nTip: send the picture as a photo rather than a file; Telegram delivers photos as JPEG",
         );
-    } else if message.contains("does not support documents") {
-        // Only the chat-completions endpoints refuse documents; the
-        // providers named here read PDFs natively (DESIGN.md § File upload).
-        reply.push_str(
-            "\nTip: this model can't read files; send a screenshot as a photo, or switch with /model to a Claude, OpenAI or Gemini model",
-        );
+    } else if let Some(tip) = refused_file_tip(message) {
+        reply.push_str(tip);
     } else if message.contains("image generation") || message.contains("image_generation") {
         reply.push_str("\nTip: /imagegen off");
     } else if message.contains("web search") || message.contains("web_search") {
@@ -294,6 +290,19 @@ pub(crate) fn provider_error_reply(error: &TurnError) -> String {
         reply.push_str("\nTip: a lower /reasoning level answers sooner");
     }
     reply
+}
+
+/// The way around a file the model's provider can't read, told by the text
+/// of `tellm_core::check_file_types`. Which models read what is in DESIGN.md
+/// § File upload.
+fn refused_file_tip(message: &str) -> Option<&'static str> {
+    let (endpoint, refused) = message.split_once(" does not support ")?;
+    refused.split_once(" files (")?;
+    Some(if endpoint.ends_with("chat completions compat") {
+        "\nTip: this model reads only text files and pictures; send a screenshot as a photo, or switch with /model to a Claude, OpenAI or Gemini model"
+    } else {
+        "\nTip: send it as a PDF or as text. OpenAI and Gemini models also read Word, Excel and PowerPoint files; /model switches"
+    })
 }
 
 /// Error text for a provider reply that holds neither text nor an image.
@@ -853,10 +862,29 @@ mod tests {
     }
 
     #[test]
-    fn provider_error_reply_offers_a_photo_or_another_model_for_documents() {
-        let reply = reply_to("chat completions compat does not support documents");
-        assert!(reply.contains("send a screenshot as a photo"), "{reply}");
-        assert!(reply.contains("/model"), "{reply}");
+    fn a_refused_file_gets_the_way_around_it_for_its_model() {
+        let refused = |endpoint, media_type: &str, name: &str| {
+            let file = ContentPart::Document {
+                media_type: media_type.to_string(),
+                base64: String::new(),
+                name: Some(name.to_string()),
+            };
+            let error = tellm_core::check_file_types(&[file], endpoint, |_| false).unwrap_err();
+            provider_error_reply(&TurnError::from(error))
+        };
+        let local = refused("chat completions compat", "application/pdf", "cv.pdf");
+        assert!(local.contains("(cv.pdf)"), "{local}");
+        assert!(local.contains("send a screenshot as a photo"), "{local}");
+        assert!(local.contains("/model"), "{local}");
+        // The file's own name never picks another tip.
+        let claude = refused(
+            "Anthropic Messages",
+            "application/msword",
+            "web search or image generation.doc",
+        );
+        assert!(claude.contains("send it as a PDF"), "{claude}");
+        assert!(!claude.contains("/websearch"), "{claude}");
+        assert!(!claude.contains("/imagegen"), "{claude}");
     }
 
     #[test]

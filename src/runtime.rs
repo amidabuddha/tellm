@@ -6359,6 +6359,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_file_the_model_cannot_read_never_sends_its_caption_alone() {
+        let telegram = telegram_serving(&[b"PK\x03\x04"]);
+        let provider = MockHttpServer::start(vec![completion("Billed.", 10, 5)]);
+        let handles = mock_handles(&telegram, &provider);
+
+        let message = file_message("cv.docx", None, "Is this good?");
+        let mut ready = VecDeque::new();
+        process_message(
+            42,
+            message,
+            None,
+            &handles,
+            &AtomicBool::new(false),
+            &mut ready,
+        )
+        .await;
+
+        assert!(provider.requests().is_empty(), "nothing is billed");
+        let said = sent_texts(&telegram).join("\n");
+        assert!(said.contains("(cv.docx)"), "{said}");
+        assert!(said.contains("/model"), "{said}");
+        let rooms = handles.rooms.lock().await;
+        assert!(rooms.get(42).unwrap().history.is_empty(), "nothing is kept");
+    }
+
+    #[tokio::test]
     async fn a_text_file_that_cannot_be_read_never_sends_its_caption_alone() {
         let telegram = telegram_serving(&[b"\xec\xeb\x00\x01\xff"]);
         let provider = MockHttpServer::start(vec![completion("Billed.", 10, 5)]);

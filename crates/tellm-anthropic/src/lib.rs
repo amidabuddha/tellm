@@ -86,8 +86,8 @@ pub use tellm_core::research::CitedSource;
 use tellm_core::research::{self, ResearchCall, ResearchResult};
 use tellm_core::{
     ChatRequest, ChatResponse, ContentPart, GeneratedImage, Provider, ProviderError, ProviderReply,
-    ThinkingLevel, Usage, check_image_types, merge_request_fields, read_provider_response,
-    trim_trailing_slash, usage_count,
+    ThinkingLevel, Usage, check_file_types, check_image_types, merge_request_fields,
+    read_provider_response, trim_trailing_slash, usage_count,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
@@ -262,6 +262,12 @@ impl Provider for Anthropic {
             ));
         }
         check_image_types(&request.input, "Anthropic Messages", is_supported_image)?;
+        // Checked 2026-12-22 against platform.claude.com (Files API, working
+        // with other file formats): a `document` block takes PDF and plain
+        // text, not .docx or .xlsx. Text files arrive here as text.
+        check_file_types(&request.input, "Anthropic Messages", |media_type| {
+            media_type == "application/pdf"
+        })?;
 
         // A continuation answers the research calls of the reply before it:
         // its user message starts with one `tool_result` per call.

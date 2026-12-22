@@ -505,14 +505,26 @@ Notes:
   `nano-banana` (gemini-nano-banana-2.1, the current image model; checked
   2026-11-16). Update it when Google's public image model ids change shape
   again.
-- **File upload requires no extraction.** PDFs/images pass through natively:
-  Anthropic `document`/`image` blocks, OpenAI `input_file`/`input_image`,
-  Gemini `document`/`image` content blocks. OpenAI and Meta take a file's
-  bytes as a data URL, xAI as plain base64 with the type in `mime_type`
-  (checked 2026-12-22, docs.x.ai/openapi.json). Providers that can't take a
-  part get a clear "unsupported" message, not silent degradation; for a PDF on
-  a chat-completions model, the reply suggests sending a screenshot as a photo
-  or switching to a model that reads PDFs.
+- **File upload requires no extraction.** Files and images pass through
+  natively, each only to a provider that documents its type (checked
+  2026-12-22: platform.claude.com Files API, developers.openai.com file
+  inputs, docs.grok.com files, dev.meta.ai file handling, ai.google.dev
+  Interactions API reference):
+
+  | File | Anthropic | OpenAI, API and plan | xAI | Meta | Gemini | Chat completions |
+  |---|---|---|---|---|---|---|
+  | PDF | yes | yes | yes | yes | yes | no |
+  | Word, Excel, PowerPoint | no | yes | no | no | yes | no |
+  | OpenDocument | no | only `.odt` | no | no | yes | no |
+  | RTF, Pages, Keynote | no | yes | no | no | no | no |
+
+  They go as Anthropic and Gemini `document` blocks and as Responses
+  `input_file` items. OpenAI and Meta take the bytes as a data URL, xAI as
+  plain base64 with the type in `mime_type` (docs.x.ai/openapi.json). Any
+  other file is refused by the provider crate before the request is sent
+  (`check_file_types`), since a provider that ignored the file would bill an
+  answer to its caption alone. The reply names the file and a way around it:
+  a PDF or text, a screenshot for a chat-completions model, or `/model`.
 - **A text file goes to every model as text**, under a heading with its name
   (`File notes.md:`): plain text, Markdown, CSV, code, subtitles, SVG and any
   other file that holds valid UTF-8, or UTF-16 with a byte order mark, and no

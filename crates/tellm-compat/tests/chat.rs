@@ -231,7 +231,10 @@ async fn unsupported_features_are_reported_before_network() {
         name: Some("paper.pdf".to_string()),
     });
     let error = client.chat(&req).await.unwrap_err();
-    assert!(matches!(error, ProviderError::Unsupported(message) if message.contains("documents")));
+    assert!(
+        matches!(error, ProviderError::Unsupported(message) if message
+            == "chat completions compat does not support application/pdf files (paper.pdf)")
+    );
 }
 
 #[tokio::test]

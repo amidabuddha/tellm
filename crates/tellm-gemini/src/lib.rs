@@ -84,8 +84,8 @@ use tellm_core::research;
 pub use tellm_core::research::CitedSource;
 use tellm_core::{
     ChatRequest, ChatResponse, ContentPart, GeneratedImage, Provider, ProviderError, ProviderReply,
-    ThinkingLevel, Usage, merge_request_fields, read_provider_response, trim_trailing_slash,
-    usage_count,
+    ThinkingLevel, Usage, check_file_types, merge_request_fields, read_provider_response,
+    trim_trailing_slash, usage_count,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
@@ -208,6 +208,7 @@ impl Provider for Gemini {
                 "Gemini Interactions does not support tellm's research function".to_string(),
             ));
         }
+        check_file_types(&request.input, "Gemini Interactions", is_supported_document)?;
         let user_step = user_input_step(&request.input)?;
         let mut body = request_body(
             request,
@@ -462,18 +463,11 @@ fn content_part(part: &ContentPart) -> Result<Value, ProviderError> {
         }
         ContentPart::Document {
             media_type, base64, ..
-        } => {
-            if !is_supported_document(media_type) {
-                return Err(ProviderError::Unsupported(format!(
-                    "Gemini Interactions does not support document media type {media_type}"
-                )));
-            }
-            Ok(json!({
-                "type": "document",
-                "data": base64,
-                "mime_type": media_type,
-            }))
-        }
+        } => Ok(json!({
+            "type": "document",
+            "data": base64,
+            "mime_type": media_type,
+        })),
     }
 }
 
@@ -716,6 +710,23 @@ fn is_supported_image(media_type: &str) -> bool {
     )
 }
 
+/// The types a `document` content block takes: PDF and the Word, Excel,
+/// PowerPoint and OpenDocument formats (checked 2026-12-22 against
+/// ai.google.dev, Interactions API reference). It takes CSV as well, but
+/// tellm sends every text file as text.
 fn is_supported_document(media_type: &str) -> bool {
-    matches!(media_type, "application/pdf" | "text/csv")
+    matches!(
+        media_type,
+        "application/pdf"
+            | "application/msword"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.template"
+            | "application/vnd.oasis.opendocument.text"
+            | "application/vnd.ms-excel"
+            | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            | "application/vnd.oasis.opendocument.spreadsheet"
+            | "application/vnd.ms-powerpoint"
+            | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            | "application/vnd.oasis.opendocument.presentation"
+    )
 }

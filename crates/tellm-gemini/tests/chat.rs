@@ -310,23 +310,67 @@ async fn image_generation_requires_image_model_before_network() {
     );
 }
 
+fn file(media_type: &str, name: &str) -> ContentPart {
+    ContentPart::Document {
+        media_type: media_type.to_string(),
+        base64: "QUJD".to_string(),
+        name: Some(name.to_string()),
+    }
+}
+
 #[tokio::test]
-async fn unsupported_document_type_is_reported_before_network() {
-    let mut req = request();
-    req.input = vec![ContentPart::Document {
-        media_type: "application/msword".to_string(),
-        base64: "DOC".to_string(),
-        name: Some("doc.doc".to_string()),
-    }];
+async fn office_files_go_as_documents_of_their_own_type() {
+    for media_type in [
+        "application/pdf",
+        "application/msword",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
+        "application/vnd.oasis.opendocument.text",
+        "application/vnd.ms-excel",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.oasis.opendocument.spreadsheet",
+        "application/vnd.ms-powerpoint",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "application/vnd.oasis.opendocument.presentation",
+    ] {
+        let mock = MockGemini::start(vec![MockResponse::json(
+            200,
+            json!({ "status": "completed", "steps": [] }),
+        )]);
+        let mut req = request();
+        req.input = vec![file(media_type, "report")];
 
-    let error = Gemini::new("test-key", Some("http://127.0.0.1:9".to_string()))
-        .chat(&req)
-        .await
-        .unwrap_err();
+        client(&mock).chat(&req).await.unwrap();
 
-    assert!(
-        matches!(error, ProviderError::Unsupported(message) if message.contains("application/msword"))
-    );
+        let body = mock.requests()[0].json_body();
+        let last = body["input"].as_array().unwrap().last().unwrap();
+        assert_eq!(
+            last["content"],
+            json!([{ "type": "document", "data": "QUJD", "mime_type": media_type }])
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_file_gemini_cannot_read_is_refused_before_sending() {
+    for (media_type, name) in [
+        ("application/rtf", "letter.rtf"),
+        ("application/vnd.apple.pages", "plan.pages"),
+        ("application/zip", "photos.zip"),
+    ] {
+        let mock = MockGemini::start(Vec::new());
+        let mut req = request();
+        req.input.push(file(media_type, name));
+
+        let error = client(&mock).chat(&req).await.unwrap_err();
+
+        assert!(
+            matches!(&error, ProviderError::Unsupported(message) if *message
+                == format!("Gemini Interactions does not support {media_type} files ({name})")),
+            "{error:?}"
+        );
+        assert!(mock.requests().is_empty(), "{name}");
+    }
 }
 
 #[tokio::test]

@@ -22,6 +22,42 @@ const TYPES: &[(&str, &[&str], &[&str])] = &[
         &["rtf"],
         &["application/x-rtf", "text/rtf", "text/richtext"],
     ),
+    ("application/msword", &["doc", "dot"], &[]),
+    (
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        &["docx"],
+        &[],
+    ),
+    (
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
+        &["dotx"],
+        &[],
+    ),
+    ("application/vnd.oasis.opendocument.text", &["odt"], &[]),
+    ("application/vnd.apple.pages", &["pages"], &[]),
+    ("application/vnd.ms-excel", &["xls", "xlt"], &[]),
+    (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        &["xlsx"],
+        &[],
+    ),
+    (
+        "application/vnd.oasis.opendocument.spreadsheet",
+        &["ods"],
+        &[],
+    ),
+    ("application/vnd.ms-powerpoint", &["ppt", "pps", "pot"], &[]),
+    (
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        &["pptx"],
+        &[],
+    ),
+    (
+        "application/vnd.oasis.opendocument.presentation",
+        &["odp"],
+        &[],
+    ),
+    ("application/vnd.apple.keynote", &["key"], &[]),
 ];
 
 /// Extensions of files that hold text. A file is read as text whatever its
@@ -392,6 +428,34 @@ mod tests {
         assert!(
             matches!(photo, ContentPart::Image { media_type, .. } if media_type == "image/png")
         );
+    }
+
+    #[test]
+    fn an_office_file_keeps_its_type_unless_it_really_holds_text() {
+        let excel = "application/vnd.ms-excel";
+        // Office files are ZIP or OLE containers, which start with these.
+        for (name, bytes, expected) in [
+            (
+                "cv.docx",
+                b"PK\x03\x04".as_slice(),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ),
+            ("sums.xls", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", excel),
+        ] {
+            let part = content_part(&file(Some(name), None), bytes.to_vec()).unwrap();
+            assert!(
+                matches!(&part, ContentPart::Document { media_type, .. } if media_type == expected),
+                "{name}: {part:?}"
+            );
+        }
+        // Web systems export tables as HTML or CSV under an Excel name, and
+        // Windows calls a CSV file an Excel one.
+        assert_eq!(
+            text_of("export.xls", b"<table></table>"),
+            "File export.xls:\n\n<table></table>"
+        );
+        let csv = content_part(&file(Some("a.csv"), Some(excel)), b"a;b".to_vec()).unwrap();
+        assert!(matches!(csv, ContentPart::Text { text } if text == "File a.csv:\n\na;b"));
     }
 
     #[test]

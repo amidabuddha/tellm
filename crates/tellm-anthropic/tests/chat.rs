@@ -772,6 +772,26 @@ async fn images_in_unsupported_formats_are_refused_before_sending() {
     assert!(mock.requests().is_empty());
 }
 
+#[tokio::test]
+async fn a_file_other_than_a_pdf_is_refused_before_sending() {
+    let mock = MockAnthropic::start(Vec::new());
+    let mut req = request();
+    req.input.push(ContentPart::Document {
+        media_type: "application/msword".to_string(),
+        base64: "AAAA".to_string(),
+        name: Some("cv.doc".to_string()),
+    });
+
+    let error = client(&mock).chat(&req).await.unwrap_err();
+
+    assert!(
+        matches!(&error, ProviderError::Unsupported(message)
+            if message == "Anthropic Messages does not support application/msword files (cv.doc)"),
+        "{error:?}"
+    );
+    assert!(mock.requests().is_empty());
+}
+
 /// A request whose room has a research model: web search on, so the
 /// research function is offered in place of Anthropic's search.
 fn research_request() -> ChatRequest {

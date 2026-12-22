@@ -28,7 +28,9 @@
 //!   Results come back as base64 in `image_generation_call` output items.
 //! - Files/images: `input_file` / `input_image` content parts. OpenAI takes
 //!   PNG, JPEG, WEBP and GIF images (checked 2026-11-27, see
-//!   `is_supported_openai_image`); xAI and Meta check their own.
+//!   `is_supported_openai_image`); xAI and Meta check their own. OpenAI reads
+//!   PDF and Office files, xAI and Meta only PDF (checked 2026-12-22, see
+//!   `is_supported_openai_file` and `is_pdf`).
 //! - `status: "incomplete"`: a partial answer gets a closing note, one
 //!   without text is an error, and `content_filter` is a refusal (checked
 //!   2026-11-27, see `incomplete_note`).
@@ -99,8 +101,9 @@ pub use tellm_core::research::CitedSource;
 use tellm_core::research::{self, ResearchCall, ResearchResult};
 use tellm_core::{
     CUT_OFF_NOTE, ChatRequest, ChatResponse, ContentPart, GeneratedImage, OUTPUT_LIMIT_BEFORE_TEXT,
-    Provider, ProviderError, ProviderReply, ThinkingLevel, Usage, check_image_types,
-    merge_request_fields, read_provider_response, trim_trailing_slash, usage_count,
+    Provider, ProviderError, ProviderReply, ThinkingLevel, Usage, check_file_types,
+    check_image_types, merge_request_fields, read_provider_response, trim_trailing_slash,
+    usage_count,
 };
 
 pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -249,6 +252,15 @@ impl Provider for Responses {
             )?;
         }
 
+        let (endpoint, reads_file): (_, fn(&str) -> bool) = if is_xai {
+            ("xAI Responses", is_pdf)
+        } else if is_meta {
+            ("Meta Model API Responses", is_pdf)
+        } else {
+            ("OpenAI Responses", is_supported_openai_file)
+        };
+        check_file_types(&request.input, endpoint, reads_file)?;
+
         // A continuation that only answers research calls has no new user
         // message: the request ends with the answers.
         let user_message =
@@ -381,6 +393,33 @@ fn is_supported_openai_image(media_type: &str) -> bool {
         media_type,
         "image/png" | "image/jpeg" | "image/webp" | "image/gif"
     )
+}
+
+/// Checked 2026-12-22 against developers.openai.com (file inputs, accepted
+/// file types): PDF, Word, OpenDocument text, RTF, Pages, Excel, PowerPoint
+/// and Keynote, with no OpenDocument spreadsheet or presentation. Text files
+/// arrive as text.
+fn is_supported_openai_file(media_type: &str) -> bool {
+    is_pdf(media_type)
+        || matches!(
+            media_type,
+            "application/msword"
+                | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                | "application/vnd.oasis.opendocument.text"
+                | "application/rtf"
+                | "application/vnd.apple.pages"
+                | "application/vnd.ms-excel"
+                | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                | "application/vnd.ms-powerpoint"
+                | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                | "application/vnd.apple.keynote"
+        )
+}
+
+/// The only file besides text that xAI and Meta document (checked 2026-12-22
+/// against docs.grok.com, files; dev.meta.ai, file handling).
+fn is_pdf(media_type: &str) -> bool {
+    media_type == "application/pdf"
 }
 
 /// xAI's `cost_in_usd_ticks` unit: 10^10 ticks per US dollar (checked

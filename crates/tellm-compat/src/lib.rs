@@ -40,8 +40,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tellm_core::{
     CUT_OFF_NOTE, ChatRequest, ChatResponse, ContentPart, GeneratedImage, OUTPUT_LIMIT_BEFORE_TEXT,
-    Provider, ProviderError, ProviderReply, ThinkingLevel, Usage, merge_request_fields,
-    read_provider_response, trim_trailing_slash, usage_count,
+    Provider, ProviderError, ProviderReply, ThinkingLevel, Usage, check_file_types,
+    merge_request_fields, read_provider_response, trim_trailing_slash, usage_count,
 };
 
 pub const PROVIDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -282,16 +282,7 @@ fn validate_supported(request: &ChatRequest) -> Result<(), ProviderError> {
             "chat completions compat does not support image generation".to_string(),
         ));
     }
-    if request
-        .input
-        .iter()
-        .any(|part| matches!(part, ContentPart::Document { .. }))
-    {
-        return Err(ProviderError::Unsupported(
-            "chat completions compat does not support documents".to_string(),
-        ));
-    }
-    Ok(())
+    check_file_types(&request.input, "chat completions compat", |_| false)
 }
 
 fn request_body(
