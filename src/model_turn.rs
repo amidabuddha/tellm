@@ -300,6 +300,7 @@ fn refused_file_tip(message: &str) -> Option<&'static str> {
     let (endpoint, refused) = message.split_once(" does not support ")?;
     let (media_type, _) = refused.split_once(" files (")?;
     let on_gemini = endpoint.ends_with("Gemini Interactions");
+    let on_openai = endpoint.ends_with("OpenAI Responses") || endpoint.ends_with("a ChatGPT plan");
     Some(match media_type.split('/').next() {
         Some("audio") if on_gemini => "\nTip: save it as MP3 and send that",
         Some("audio") => "\nTip: Gemini models take voice notes and audio files; /model switches",
@@ -308,6 +309,7 @@ fn refused_file_tip(message: &str) -> Option<&'static str> {
         _ if endpoint.ends_with("chat completions compat") => {
             "\nTip: this model reads only text files and pictures; send a screenshot as a photo, or switch with /model to a Claude, OpenAI or Gemini model"
         }
+        _ if on_gemini || on_openai => "\nTip: send it as a PDF or as text",
         _ => {
             "\nTip: send it as a PDF or as text. OpenAI and Gemini models also read Word, Excel and PowerPoint files; /model switches"
         }
@@ -934,6 +936,14 @@ mod tests {
         ] {
             let reply = refused(endpoint, media_type, "recording");
             assert!(reply.contains(tip), "{reply}");
+        }
+        // Models that read Office files are no way around another file.
+        for endpoint in ["OpenAI Responses", "a ChatGPT plan", "Gemini Interactions"] {
+            let reply = refused(endpoint, "application/zip", "a.zip");
+            assert!(
+                reply.ends_with("Tip: send it as a PDF or as text"),
+                "{reply}"
+            );
         }
     }
 
