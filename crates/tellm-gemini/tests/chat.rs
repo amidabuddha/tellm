@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tellm_core::{ChatRequest, ContentPart, Provider, ProviderError, ThinkingLevel};
+use tellm_core::{ChatRequest, ContentPart, Provider, ProviderError, ThinkingLevel, shared};
 use tellm_gemini::{Gemini, INCOMPLETE_BEFORE_TEXT, INCOMPLETE_NOTE};
 use tellm_test_support::{MockHttpServer as MockGemini, MockResponse};
 use tokio::time::timeout;
@@ -10,7 +10,7 @@ fn request() -> ChatRequest {
     ChatRequest {
         model: "gemini-3.6-flash".to_string(),
         system: Some("Be concise.".to_string()),
-        history: vec![
+        history: shared(vec![
             json!({
                 "type": "user_input",
                 "content": [{ "type": "text", "text": "Earlier question" }]
@@ -31,7 +31,7 @@ fn request() -> ChatRequest {
                 "type": "model_output",
                 "content": [{ "type": "text", "text": "Earlier answer" }]
             }),
-        ],
+        ]),
         input: vec![
             ContentPart::Image {
                 media_type: "image/png".to_string(),
@@ -773,7 +773,7 @@ async fn completed_reply_replays_verbatim_steps_into_the_next_request() {
     assert_eq!(usage.web_searches, 1);
 
     let second_req = ChatRequest {
-        history: first_res.turn_items.clone(),
+        history: shared(first_res.turn_items.clone()),
         input: vec![ContentPart::Text {
             text: "Second question.".to_string(),
         }],
@@ -890,7 +890,7 @@ async fn incomplete_reply_with_partial_text_preserves_output_usage_and_clean_rep
     );
 
     let second_req = ChatRequest {
-        history: first_res.turn_items.clone(),
+        history: shared(first_res.turn_items.clone()),
         input: vec![ContentPart::Text {
             text: "Please continue.".to_string(),
         }],
@@ -972,7 +972,7 @@ async fn incomplete_reply_with_partial_image_preserves_image_usage_and_clean_rep
     assert_eq!(first_res.images[0].base64, "PARTIALPNG");
     assert_eq!(first_res.usage.unwrap().output_tokens, 20);
 
-    first_req.history = first_res.turn_items.clone();
+    first_req.history = shared(first_res.turn_items.clone());
     first_req.image_generation = false;
     first_req.input = vec![ContentPart::Text {
         text: "Describe it.".to_string(),

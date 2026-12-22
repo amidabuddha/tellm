@@ -78,16 +78,18 @@
 //!   brief on arrival anyway. Each follow-up request reads the history from
 //!   the cache like any other request (see prompt caching above).
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use reqwest::header::CONTENT_TYPE;
+use serde::Serialize;
 use serde_json::{Value, json};
 pub use tellm_core::research::CitedSource;
 use tellm_core::research::{self, ResearchCall, ResearchResult};
 use tellm_core::{
     ChatRequest, ChatResponse, ContentPart, GeneratedImage, Provider, ProviderError, ProviderReply,
-    ThinkingLevel, Usage, check_file_types, check_image_types, merge_request_fields,
-    read_provider_response, trim_trailing_slash, usage_count,
+    RequestBody, ThinkingLevel, Usage, check_file_types, check_image_types, merge_request_fields,
+    read_provider_response, trim_trailing_slash, usage_count, with_field,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
@@ -274,29 +276,37 @@ impl Provider for Anthropic {
         let mut user_content: Vec<Value> =
             request.research_results.iter().map(tool_result).collect();
         user_content.extend(content_parts_to_anthropic(&request.input));
-        let user_message = json!({
-            "role": "user",
-            "content": user_content,
-        });
+        let user_message = with_field(json!({ "role": "user" }), "content", user_content);
 
-        let mut messages = request.history.clone();
-        messages.push(user_message.clone());
-        let mut assistant_messages = Vec::new();
+        let mut assistant_messages: Vec<Value> = Vec::new();
         let mut text_parts = Vec::new();
         let mut usage: Option<Usage> = None;
         let mut usage_known = true;
         let mut request_usages: Vec<Usage> = Vec::new();
 
         for continuation in 0..=MAX_PAUSE_TURN_CONTINUATIONS {
-            let body = request_body(
-                request,
-                messages.clone(),
-                self.off_effort.as_deref(),
-                self.max_effort.as_deref(),
-                self.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
-                &self.request_fields,
-            );
-            let response_body = self.send_request(body).await?;
+            let mut messages: Vec<Outgoing> = request
+                .history
+                .iter()
+                .map(Arc::as_ref)
+                .chain([&user_message])
+                .chain(&assistant_messages)
+                .map(Outgoing::Stored)
+                .collect();
+            mark_previous_request_end(&mut messages);
+            let response_body = self
+                .send_request(&RequestBody {
+                    fields: request_fields(
+                        request,
+                        self.off_effort.as_deref(),
+                        self.max_effort.as_deref(),
+                        self.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+                        &self.request_fields,
+                    ),
+                    conversation_field: "messages",
+                    conversation: messages,
+                })
+                .await?;
             match usage_from_response(&response_body) {
                 Some(request_usage) => {
                     request_usages.push(request_usage);
@@ -414,7 +424,6 @@ impl Provider for Anthropic {
                         message: "Anthropic pause_turn continuation limit exceeded".to_string(),
                     });
                 }
-                messages.push(assistant_message.clone());
                 assistant_messages.push(assistant_message);
                 continue;
             }
@@ -470,7 +479,7 @@ pub fn usage_from_response(body: &Value) -> Option<Usage> {
 }
 
 impl Anthropic {
-    async fn send_request(&self, body: Value) -> Result<Value, ProviderError> {
+    async fn send_request(&self, body: &RequestBody<Outgoing<'_>>) -> Result<Value, ProviderError> {
         let response = self
             .http
             .post(format!("{}/v1/messages", self.base_url))
@@ -483,7 +492,8 @@ impl Anthropic {
                 self.request_timeout,
                 self.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             ))
-            .json(&body)
+            .header(CONTENT_TYPE, "application/json")
+            .body(body.to_bytes())
             .send()
             .await?;
 
@@ -540,7 +550,7 @@ fn api_error(status: u16, body: &Value) -> ProviderError {
 /// replay and is removed. If that leaves the turn without any assistant
 /// message, the result is empty so the caller drops the turn whole instead
 /// of keeping a question without its answer.
-pub fn without_thinking_blocks(turn_items: Vec<Value>) -> Vec<Value> {
+pub fn without_thinking_blocks(turn_items: Vec<Arc<Value>>) -> Vec<Arc<Value>> {
     let mut had_assistant = false;
     let mut kept_assistant = false;
     let mut kept = Vec::with_capacity(turn_items.len());
@@ -548,10 +558,12 @@ pub fn without_thinking_blocks(turn_items: Vec<Value>) -> Vec<Value> {
     for mut item in turn_items {
         if item.get("role").and_then(Value::as_str) == Some("assistant") {
             had_assistant = true;
-            if let Some(content) = item.get_mut("content").and_then(Value::as_array_mut) {
-                let blocks_before = content.len();
+            // Any other message stays shared instead of being copied.
+            if blocks(&item).any(is_thinking_block)
+                && let Some(content) = content_mut(&mut item)
+            {
                 content.retain(|block| !is_thinking_block(block));
-                if content.is_empty() && blocks_before > 0 {
+                if content.is_empty() {
                     continue;
                 }
             }
@@ -577,14 +589,13 @@ pub fn without_thinking_blocks(turn_items: Vec<Value>) -> Vec<Value> {
 /// exchange loses all of them, as after any change before them (see
 /// [`without_thinking_blocks`]). A history without an exchange is returned
 /// unchanged.
-pub fn research_as_text(turn_items: Vec<Value>) -> Vec<Value> {
+pub fn research_as_text(turn_items: Vec<Arc<Value>>) -> Vec<Arc<Value>> {
     let is_tool_block =
         |block: &Value, kind: &str| block.get("type").and_then(Value::as_str) == Some(kind);
-    let has_exchange = turn_items.iter().any(|item| {
-        item.get("content")
-            .and_then(Value::as_array)
-            .is_some_and(|content| content.iter().any(|block| is_tool_block(block, "tool_use")))
-    });
+    let has_exchange = turn_items
+        .iter()
+        .flat_map(|item| blocks(item))
+        .any(|block| is_tool_block(block, "tool_use"));
     if !has_exchange {
         return turn_items;
     }
@@ -592,8 +603,7 @@ pub fn research_as_text(turn_items: Vec<Value>) -> Vec<Value> {
     let mut findings: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for block in turn_items
         .iter()
-        .filter_map(|item| item.get("content").and_then(Value::as_array))
-        .flatten()
+        .flat_map(|item| blocks(item))
         .filter(|block| is_tool_block(block, "tool_result"))
     {
         let Some(id) = block.get("tool_use_id").and_then(Value::as_str) else {
@@ -602,10 +612,15 @@ pub fn research_as_text(turn_items: Vec<Value>) -> Vec<Value> {
         findings.insert(id.to_string(), tool_result_text(block));
     }
 
-    let mut rewritten: Vec<Value> = Vec::with_capacity(turn_items.len());
+    let is_assistant = |item: &Value| item.get("role").and_then(Value::as_str) == Some("assistant");
+    let mut rewritten: Vec<Arc<Value>> = Vec::with_capacity(turn_items.len());
     for mut item in without_thinking_blocks(turn_items) {
-        let role = item.get("role").and_then(Value::as_str).map(str::to_string);
-        if let Some(content) = item.get_mut("content").and_then(Value::as_array_mut) {
+        // A message without tool blocks, such as one with a file, stays shared
+        // instead of being copied.
+        if blocks(&item)
+            .any(|block| is_tool_block(block, "tool_use") || is_tool_block(block, "tool_result"))
+            && let Some(content) = content_mut(&mut item)
+        {
             let blocks = std::mem::take(content);
             *content = blocks
                 .into_iter()
@@ -622,21 +637,20 @@ pub fn research_as_text(turn_items: Vec<Value>) -> Vec<Value> {
                     json!({ "type": "text", "text": research::exchange_as_text(&brief, found) })
                 })
                 .collect();
-            if content.is_empty() {
-                continue;
-            }
+        }
+        if item
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        {
+            continue;
         }
         match rewritten.last_mut() {
-            Some(previous)
-                if role.as_deref() == Some("assistant")
-                    && previous.get("role").and_then(Value::as_str) == Some("assistant") =>
-            {
-                let more = item
-                    .get_mut("content")
-                    .and_then(Value::as_array_mut)
+            Some(previous) if is_assistant(&item) && is_assistant(previous) => {
+                let more = content_mut(&mut item)
                     .map(std::mem::take)
                     .unwrap_or_default();
-                if let Some(content) = previous.get_mut("content").and_then(Value::as_array_mut) {
+                if let Some(content) = content_mut(previous) {
                     content.extend(more);
                 }
             }
@@ -644,6 +658,23 @@ pub fn research_as_text(turn_items: Vec<Value>) -> Vec<Value> {
         }
     }
     rewritten
+}
+
+/// The content blocks of a message.
+fn blocks(message: &Value) -> impl Iterator<Item = &Value> {
+    message
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
+/// The content blocks of a message to change, in a copy of the message when
+/// something else still holds it.
+fn content_mut(message: &mut Arc<Value>) -> Option<&mut Vec<Value>> {
+    Arc::make_mut(message)
+        .get_mut("content")
+        .and_then(Value::as_array_mut)
 }
 
 /// The sources a web-searching reply cites, from the `citations` of its
@@ -761,41 +792,68 @@ fn ephemeral() -> Value {
     json!({ "type": "ephemeral" })
 }
 
+/// A message, or a block of one, as a request sends it: borrowed, since a
+/// block can hold a whole file.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum Outgoing<'a> {
+    Stored(&'a Value),
+    /// A message whose last block carries a cache breakpoint.
+    Marked {
+        role: &'a str,
+        content: Vec<Outgoing<'a>>,
+    },
+    /// That block.
+    Breakpoint {
+        #[serde(flatten)]
+        block: &'a serde_json::Map<String, Value>,
+        cache_control: Value,
+    },
+}
+
 /// Puts a cache breakpoint where the previous request of the conversation
 /// ended: the last block of the last user message before the final message.
 /// That request's automatic breakpoint wrote a cache entry there, so this one
 /// is found even when the reply after it added more blocks than the lookback
 /// reaches. A first message has no earlier user message and gets none.
-fn mark_previous_request_end(messages: &mut [Value]) {
+fn mark_previous_request_end(messages: &mut [Outgoing<'_>]) {
     let Some((_, earlier)) = messages.split_last_mut() else {
         return;
     };
-    let last_block = earlier
-        .iter_mut()
-        .rev()
-        .find(|message| message.get("role").and_then(Value::as_str) == Some("user"))
-        .and_then(|message| message.get_mut("content"))
-        .and_then(Value::as_array_mut)
-        .and_then(|content| content.last_mut())
-        .and_then(Value::as_object_mut);
-    if let Some(block) = last_block {
-        block.insert("cache_control".to_string(), ephemeral());
+    for message in earlier.iter_mut().rev() {
+        let Outgoing::Stored(stored) = *message else {
+            continue;
+        };
+        let Some(role @ "user") = stored.get("role").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some((Value::Object(last), others)) = stored
+            .get("content")
+            .and_then(Value::as_array)
+            .and_then(|content| content.split_last())
+        {
+            let mut content: Vec<_> = others.iter().map(Outgoing::Stored).collect();
+            content.push(Outgoing::Breakpoint {
+                block: last,
+                cache_control: ephemeral(),
+            });
+            *message = Outgoing::Marked { role, content };
+        }
+        return;
     }
 }
 
-fn request_body(
+/// Every field of a request but its `messages`.
+fn request_fields(
     request: &ChatRequest,
-    mut messages: Vec<Value>,
     off_effort: Option<&str>,
     max_effort: Option<&str>,
     max_tokens: u32,
-    request_fields: &serde_json::Map<String, Value>,
+    configured: &serde_json::Map<String, Value>,
 ) -> Value {
-    mark_previous_request_end(&mut messages);
     let mut body = json!({
         "model": request.model,
         "max_tokens": max_tokens,
-        "messages": messages,
     });
 
     if let Some(system) = &request.system {
@@ -854,7 +912,7 @@ fn request_body(
         body["output_config"] = json!({ "effort": effort });
     }
 
-    merge_request_fields(&mut body, request_fields);
+    merge_request_fields(&mut body, configured);
     body
 }
 

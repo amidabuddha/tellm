@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tellm_core::{ThinkingLevel, Usage};
+use tellm_core::{ThinkingLevel, Usage, shared};
 
 use tellm_config::{ConfigError, ModelAuth, WireFormat};
 
@@ -81,7 +82,7 @@ impl RoomSettings {
 pub struct RoomState {
     pub settings: RoomSettings,
     pub wire_format: Option<WireFormat>,
-    pub history: Vec<Value>,
+    pub history: Vec<Arc<Value>>,
     /// Running cost of the current conversation; in memory only, like the
     /// conversation itself.
     pub cost: ChatCost,
@@ -152,7 +153,7 @@ pub struct TurnStart {
 
 pub struct FailedTurnRollback {
     wire_format: Option<WireFormat>,
-    history: Vec<Value>,
+    history: Vec<Arc<Value>>,
     history_turns: VecDeque<HistoryTurn>,
 }
 
@@ -334,8 +335,8 @@ impl RoomState {
         turns_before - self.history_turns.len()
     }
 
-    /// A copy of the conversation's turns, for a request that may have to
-    /// leave the oldest ones out.
+    /// The conversation's turns, for a request that may have to leave the
+    /// oldest ones out.
     pub fn turn_history(&self) -> TurnHistory {
         let mut items = self.history.iter();
         TurnHistory {
@@ -420,10 +421,10 @@ impl RoomState {
     /// summarized into a new one instead of losing its beginning, which would
     /// change the prefix every provider caches.
     fn push_turn(&mut self, turn_items: Vec<Value>) {
-        self.store_turn(turn_items);
+        self.store_turn(shared(turn_items));
     }
 
-    fn store_turn(&mut self, turn_items: Vec<Value>) {
+    fn store_turn(&mut self, turn_items: Vec<Arc<Value>>) {
         let turn = HistoryTurn {
             item_count: turn_items.len(),
             approx_bytes: turn_items.iter().fold(0_usize, |total, value| {
@@ -476,24 +477,24 @@ fn reply_measures_conversation(wire_format: WireFormat, usage: &Usage) -> bool {
     !usage.used_web() || !matches!(wire_format, WireFormat::Responses | WireFormat::Anthropic)
 }
 
+type Items = Vec<Arc<Value>>;
+
 /// How a wire format's crate rewrites a kept turn once what precedes it
 /// changed, or `None` when its turns replay unchanged. Anthropic removes
 /// thinking blocks; the other formats keep their turns as they are.
-fn replayable_after_prefix_change(
-    wire_format: Option<WireFormat>,
-) -> Option<fn(Vec<Value>) -> Vec<Value>> {
+fn replayable_after_prefix_change(wire_format: Option<WireFormat>) -> Option<fn(Items) -> Items> {
     match wire_format {
         Some(WireFormat::Anthropic) => Some(tellm_anthropic::without_thinking_blocks),
         Some(WireFormat::Responses | WireFormat::Compat | WireFormat::Gemini) | None => None,
     }
 }
 
-/// A copy of a conversation's turns, each a complete provider-native
-/// request/response exchange.
+/// A conversation's turns, each a complete provider-native request/response
+/// exchange. The items are the stored ones, shared.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnHistory {
     wire_format: Option<WireFormat>,
-    turns: Vec<Vec<Value>>,
+    turns: Vec<Vec<Arc<Value>>>,
 }
 
 impl TurnHistory {
@@ -506,7 +507,7 @@ impl TurnHistory {
     /// precedes the kept ones, so each kept turn then goes through its
     /// wire-format crate the way pruning does, and a turn that comes back
     /// empty is left out too.
-    pub fn newest(&self, keep: usize) -> Vec<Value> {
+    pub fn newest(&self, keep: usize) -> Vec<Arc<Value>> {
         let skip = self.turns.len().saturating_sub(keep);
         let kept = self.turns[skip..].iter().cloned();
         match replayable_after_prefix_change(self.wire_format).filter(|_| skip > 0) {
@@ -804,7 +805,9 @@ mod tests {
 
         assert_eq!(
             room.history,
-            vec![serde_json::json!({ "role": "assistant", "content": "one-off" })]
+            shared(vec![
+                serde_json::json!({ "role": "assistant", "content": "one-off" })
+            ])
         );
         assert_eq!(
             room.begin_turn(WireFormat::Compat).reset,
@@ -816,7 +819,9 @@ mod tests {
         );
         assert_eq!(
             room.history,
-            vec![serde_json::json!({ "role": "assistant", "content": "latest" })]
+            shared(vec![
+                serde_json::json!({ "role": "assistant", "content": "latest" })
+            ])
         );
     }
 
@@ -886,7 +891,7 @@ mod tests {
             room.append_turn(WireFormat::Anthropic, anthropic_turn(turn));
         }
         assert_eq!(thinking_blocks(&room.history), 40);
-        assert_eq!(room.history[2..4], anthropic_turn(1)[..]);
+        assert_eq!(room.history[2..4], shared(anthropic_turn(1))[..]);
 
         let mut big_last_turn = anthropic_turn(40);
         with_text(&mut big_last_turn, "z".repeat(MAX_HISTORY_BYTES / 2));
@@ -904,10 +909,7 @@ mod tests {
             room.history[1]["content"],
             serde_json::json!([{ "type": "text", "text": "answer 1" }])
         );
-        assert_eq!(
-            room.history_bytes(),
-            room.history.iter().map(approx_json_bytes).sum::<usize>()
-        );
+        assert_eq!(room.history_bytes(), items_bytes(&room.history));
     }
 
     #[test]
@@ -944,7 +946,7 @@ mod tests {
             room.append_turn(WireFormat::Responses, reasoning(turn));
         }
 
-        assert_eq!(room.turn_history().newest(1), reasoning(2));
+        assert_eq!(room.turn_history().newest(1), shared(reasoning(2)));
     }
 
     #[test]
@@ -1172,7 +1174,7 @@ mod tests {
 
         room.set_web_search(false);
 
-        assert_eq!(room.history, anthropic_turn(0));
+        assert_eq!(room.history, shared(anthropic_turn(0)));
     }
 
     #[test]
@@ -1189,7 +1191,7 @@ mod tests {
 
         room.set_web_search(true);
 
-        assert_eq!(room.history, turn);
+        assert_eq!(room.history, shared(turn));
     }
 
     fn research_turn(question: &str) -> Vec<serde_json::Value> {
@@ -1224,7 +1226,7 @@ mod tests {
         room.append_turn(WireFormat::Responses, research_turn("old"));
         room.append_turn(WireFormat::Responses, research_turn("new"));
         let newest = room.turn_history().newest(1);
-        assert_eq!(newest, research_turn("new"));
+        assert_eq!(newest, shared(research_turn("new")));
     }
 
     #[test]
@@ -1257,10 +1259,7 @@ mod tests {
 
         // Two turns are left. A turn that fills the byte cap together with
         // the newer of them makes the backstop drop exactly the older one.
-        let kept_bytes = room.history[2..]
-            .iter()
-            .map(approx_json_bytes)
-            .sum::<usize>();
+        let kept_bytes = items_bytes(&room.history[2..]);
         let mut big_turn = anthropic_turn(3);
         with_text(&mut big_turn, String::new());
         let overhead = big_turn.iter().map(approx_json_bytes).sum::<usize>();
@@ -1269,11 +1268,7 @@ mod tests {
         room.append_turn(WireFormat::Anthropic, big_turn);
         assert_eq!(
             room.history_bytes(),
-            MAX_HISTORY_BYTES
-                + room.history[..2]
-                    .iter()
-                    .map(approx_json_bytes)
-                    .sum::<usize>()
+            MAX_HISTORY_BYTES + items_bytes(&room.history[..2])
         );
 
         assert_eq!(room.prune_to_byte_cap(), 1);
@@ -1283,10 +1278,7 @@ mod tests {
         assert_eq!(room.history[0]["content"][0]["text"], "question 2");
         assert_eq!(room.history[2]["content"][0]["text"], "question 3");
         assert_eq!(thinking_blocks(&room.history), 0);
-        assert_eq!(
-            room.history_bytes(),
-            room.history.iter().map(approx_json_bytes).sum::<usize>()
-        );
+        assert_eq!(room.history_bytes(), items_bytes(&room.history));
     }
 
     #[test]
@@ -1580,7 +1572,11 @@ mod tests {
             .push(serde_json::json!({ "type": "text", "text": text }));
     }
 
-    fn thinking_blocks(history: &[Value]) -> usize {
+    fn items_bytes(items: &[Arc<Value>]) -> usize {
+        items.iter().map(|item| approx_json_bytes(item)).sum()
+    }
+
+    fn thinking_blocks(history: &[Arc<Value>]) -> usize {
         history
             .iter()
             .filter_map(|item| item["content"].as_array())

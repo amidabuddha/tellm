@@ -7,7 +7,7 @@ use tellm_anthropic::{
     WEB_SEARCH_MAX_USES, WEB_SEARCH_TOOL_TYPE, request_timeout_for,
 };
 use tellm_core::research::{self, ResearchCall, ResearchResult};
-use tellm_core::{ChatRequest, ContentPart, Provider, ProviderError, ThinkingLevel};
+use tellm_core::{ChatRequest, ContentPart, Provider, ProviderError, ThinkingLevel, shared};
 use tellm_test_support::{MockHttpServer as MockAnthropic, MockResponse};
 use tokio::time::timeout;
 
@@ -15,7 +15,7 @@ fn request() -> ChatRequest {
     ChatRequest {
         model: "claude-opus-4-8".to_string(),
         system: Some("Be precise.".to_string()),
-        history: vec![
+        history: shared(vec![
             json!({
                 "role": "user",
                 "content": [{ "type": "text", "text": "Earlier question" }]
@@ -38,7 +38,7 @@ fn request() -> ChatRequest {
                     { "type": "text", "text": "Earlier answer" }
                 ]
             }),
-        ],
+        ]),
         input: vec![
             ContentPart::Image {
                 media_type: "image/png".to_string(),
@@ -879,7 +879,7 @@ async fn a_continuation_puts_the_results_first_and_replays_the_thinking() {
 
     let first = anthropic.chat(&research_request()).await.unwrap();
     let mut continuation = research_request();
-    continuation.history = first.turn_items.clone();
+    continuation.history = shared(first.turn_items.clone());
     continuation.input = Vec::new();
     continuation.research_results = vec![ResearchResult {
         call_id: "toolu_1".to_string(),
@@ -1010,7 +1010,7 @@ async fn a_research_turn_after_a_cited_reply_meets_api_version_2026_10_21() {
 
     // The user sends a document, and the reply calls the research function.
     let mut ask = research_request();
-    ask.history = earlier.clone();
+    ask.history = shared(earlier.clone());
     ask.input = vec![
         ContentPart::Document {
             media_type: "application/pdf".to_string(),
@@ -1026,7 +1026,7 @@ async fn a_research_turn_after_a_cited_reply_meets_api_version_2026_10_21() {
     // The findings, with the research model's sources, as research.rs
     // writes them.
     let mut answer = research_request();
-    answer.history = [earlier, first.turn_items].concat();
+    answer.history = shared([earlier, first.turn_items].concat());
     answer.input = Vec::new();
     answer.research_results = vec![ResearchResult {
         call_id: "toolu_1".to_string(),
@@ -1036,8 +1036,9 @@ async fn a_research_turn_after_a_cited_reply_meets_api_version_2026_10_21() {
 
     // The next turn has research off, so the exchange is rewritten as text.
     let mut next = research_request();
-    next.history =
-        tellm_anthropic::research_as_text([answer.history.clone(), second.turn_items].concat());
+    next.history = tellm_anthropic::research_as_text(
+        [answer.history.clone(), shared(second.turn_items)].concat(),
+    );
     next.input = vec![ContentPart::Text {
         text: "And in US dollars?".to_string(),
     }];
@@ -1135,7 +1136,7 @@ async fn each_request_marks_where_the_previous_one_ended_and_stores_no_markers()
 
     let first = anthropic.chat(&research_request()).await.unwrap();
     let mut continuation = research_request();
-    continuation.history = first.turn_items.clone();
+    continuation.history = shared(first.turn_items.clone());
     continuation.input = Vec::new();
     continuation.research_results = vec![ResearchResult {
         call_id: "toolu_1".to_string(),
@@ -1168,7 +1169,7 @@ async fn each_request_marks_where_the_previous_one_ended_and_stores_no_markers()
     for item in first.turn_items.iter().chain(&second.turn_items) {
         assert!(!item.to_string().contains("cache_control"), "{item}");
     }
-    assert_eq!(continuation.history, first.turn_items);
+    assert_eq!(continuation.history, shared(first.turn_items));
 }
 
 #[tokio::test]

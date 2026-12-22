@@ -114,6 +114,10 @@ state, so:
   extraction API for display — never the storage format.
 - Each `ChatResponse` returns `turn_items` (the full exchange in the
   provider's own history shape); the runtime appends them verbatim.
+- Requests share the stored items instead of copying them (`Arc`), and a
+  provider crate writes them straight into the bytes it sends
+  (`RequestBody`). An item can hold a whole file, so a running request takes
+  the size of the chat once more, not once per step.
 - Switching a room's wire format resets the opaque history (announced to the
   user).
 - History is append-only within a conversation. Dropping its oldest turns

@@ -27,8 +27,10 @@
 //! the findings; see the [`research`] module.
 
 use core::future::Future;
+use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Serialize, Serializer};
 
 /// Unified reasoning depth. Translated per wire format:
 ///
@@ -124,8 +126,9 @@ pub struct ChatRequest {
     /// [`ChatResponse`]s of the **same wire format** (and normally the same
     /// model). Opaque to the runtime; interpreted only by the provider crate,
     /// which is also the only one to rewrite a kept turn after the runtime
-    /// pruned or left out earlier turns or changed the tool list.
-    pub history: Vec<serde_json::Value>,
+    /// pruned or left out earlier turns or changed the tool list. An item can
+    /// hold a whole file, so requests share the stored items (see [`shared`]).
+    pub history: Vec<Arc<serde_json::Value>>,
     /// The new user turn, unified. Empty on a continuation that only
     /// carries [`ChatRequest::research_results`].
     pub input: Vec<ContentPart>,
@@ -603,6 +606,73 @@ pub const CUT_OFF_NOTE: &str = "\n\n(Reply cut off: it reached the output limit.
 pub const OUTPUT_LIMIT_BEFORE_TEXT: &str =
     "the reply reached the provider's output limit before any answer text";
 
+/// Conversation items that a stored history and the requests built from it
+/// can hold together, without a copy for each.
+pub fn shared(items: Vec<serde_json::Value>) -> Vec<Arc<serde_json::Value>> {
+    items.into_iter().map(Arc::new).collect()
+}
+
+/// `object` with one more field, moved into it: `json!` copies every value it
+/// is given, and these can hold whole files.
+pub fn with_field(
+    mut object: serde_json::Value,
+    name: &str,
+    value: impl Into<serde_json::Value>,
+) -> serde_json::Value {
+    object[name] = value.into();
+    object
+}
+
+/// A provider request that only borrows its conversation: the items go
+/// straight from where they are stored into the bytes sent. Copying them into
+/// one JSON value first would hold every file of the chat in memory again.
+#[derive(Debug)]
+pub struct RequestBody<T> {
+    /// Every other field, as a JSON object.
+    pub fields: serde_json::Value,
+    /// The field the conversation goes in. One of that name in `fields` is
+    /// not sent.
+    pub conversation_field: &'static str,
+    pub conversation: Vec<T>,
+}
+
+impl<T: Serialize> RequestBody<T> {
+    /// The JSON to send. It is measured first, so its buffer has the right
+    /// size from the start: one that grows is copied each time it doubles,
+    /// which can take three times the size of the request.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        struct Size(usize);
+        impl std::io::Write for Size {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 += bytes.len();
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        const SERIALIZES: &str = "JSON values always serialize";
+        let mut size = Size(0);
+        serde_json::to_writer(&mut size, self).expect(SERIALIZES);
+        let mut bytes = Vec::with_capacity(size.0);
+        serde_json::to_writer(&mut bytes, self).expect(SERIALIZES);
+        bytes
+    }
+}
+
+impl<T: Serialize> Serialize for RequestBody<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut body = serializer.serialize_map(None)?;
+        for (name, value) in self.fields.as_object().into_iter().flatten() {
+            if name != self.conversation_field {
+                body.serialize_entry(name, value)?;
+            }
+        }
+        body.serialize_entry(self.conversation_field, &self.conversation)?;
+        body.end()
+    }
+}
+
 /// Merges extra per-model request fields into a provider request JSON object
 /// without overwriting any key already set by tellm. When both `body` and
 /// `extra` hold a JSON object under the same key (for example Gemini's
@@ -650,7 +720,29 @@ pub fn usage_count(value: &serde_json::Value, pointer: &str) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    #[test]
+    fn a_request_body_sends_the_borrowed_conversation_once_beside_its_fields() {
+        let stored = shared(vec![json!({ "role": "user", "content": "hi" })]);
+        let body = RequestBody {
+            fields: json!({ "model": "m", "input": "from the config", "store": false }),
+            conversation_field: "input",
+            conversation: stored.iter().map(Arc::as_ref).collect(),
+        };
+        let sent = String::from_utf8(body.to_bytes()).unwrap();
+        assert_eq!(sent.matches("\"input\"").count(), 1, "{sent}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&sent).unwrap(),
+            json!({
+                "model": "m",
+                "store": false,
+                "input": [{ "role": "user", "content": "hi" }]
+            })
+        );
+    }
 
     #[test]
     fn usage_add_sums_tokens_and_keeps_a_cost_only_when_both_report_one() {

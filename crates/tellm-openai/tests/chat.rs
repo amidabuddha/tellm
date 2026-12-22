@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use tellm_core::research::{self, ResearchCall, ResearchResult};
 use tellm_core::{
     CUT_OFF_NOTE, ChatRequest, ContentPart, OUTPUT_LIMIT_BEFORE_TEXT, Provider, ProviderError,
-    ThinkingLevel,
+    ThinkingLevel, shared,
 };
 use tellm_openai::{
     CONTENT_FILTER_REFUSAL, INCOMPLETE_NOTE, Responses, cited_sources, research_as_text,
@@ -16,7 +16,7 @@ fn request() -> ChatRequest {
     ChatRequest {
         model: "gpt-5.5".to_string(),
         system: Some("Be concise.".to_string()),
-        history: vec![
+        history: shared(vec![
             json!({
                 "role": "user",
                 "content": [{ "type": "input_text", "text": "Earlier question" }]
@@ -38,7 +38,7 @@ fn request() -> ChatRequest {
                 "role": "assistant",
                 "content": [{ "type": "output_text", "text": "Earlier answer" }]
             }),
-        ],
+        ]),
         input: vec![
             ContentPart::Image {
                 media_type: "image/png".to_string(),
@@ -1081,7 +1081,7 @@ async fn a_continuation_answers_the_calls_with_the_same_tools_and_no_new_message
 
     let first = responses.chat(&research_request()).await.unwrap();
     let mut continuation = research_request();
-    continuation.history = first.turn_items.clone();
+    continuation.history = shared(first.turn_items.clone());
     continuation.input = Vec::new();
     continuation.research_results = vec![ResearchResult {
         call_id: "call_1".to_string(),
@@ -1198,11 +1198,11 @@ fn research_as_text_keeps_the_facts_without_the_calls() {
         }),
     ];
 
-    let rewritten = research_as_text(turn.clone());
+    let rewritten = research_as_text(shared(turn.clone()));
 
     assert_eq!(
         rewritten,
-        vec![
+        shared(vec![
             turn[0].clone(),
             turn[1].clone(),
             json!({
@@ -1214,9 +1214,9 @@ fn research_as_text_keeps_the_facts_without_the_calls() {
                 "content": research::exchange_as_text("unreadable", "Bad call.")
             }),
             turn[6].clone(),
-        ]
+        ])
     );
-    let plain = vec![turn[0].clone(), turn[6].clone()];
+    let plain = shared(vec![turn[0].clone(), turn[6].clone()]);
     assert_eq!(research_as_text(plain.clone()), plain);
 }
 

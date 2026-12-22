@@ -12,11 +12,12 @@
 //! answer.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use tellm_config::{ModelConfig, WireFormat};
 use tellm_core::research::{CitedSource, MAX_CALLS_PER_MESSAGE, ResearchCall, ResearchResult};
-use tellm_core::{ChatRequest, ChatResponse, ContentPart, Usage};
+use tellm_core::{ChatRequest, ChatResponse, ContentPart, Usage, shared};
 use tokio::task::JoinSet;
 
 use crate::console;
@@ -172,7 +173,7 @@ where
         request.history = without_research_calls(main.wire_format, request.history);
     }
     let history = request.history.clone();
-    let mut turn_items = Vec::new();
+    let mut turn_items: Vec<Arc<serde_json::Value>> = Vec::new();
     let mut texts: Vec<String> = Vec::new();
     let mut images = Vec::new();
     let mut usage: Option<Usage> = None;
@@ -184,7 +185,14 @@ where
     let today = console::local_date(SystemTime::now());
 
     for _ in 0..limits.main_requests {
-        let response = dispatch(main.clone(), request.clone()).await?;
+        // The new message goes out once: a continuation finds it among the
+        // turn's items.
+        let input = std::mem::take(&mut request.input);
+        let sent = ChatRequest {
+            input,
+            ..request.clone()
+        };
+        let response = dispatch(main.clone(), sent).await?;
         add_sources(
             &mut sources,
             own_search_sources(main.wire_format, &response),
@@ -199,13 +207,16 @@ where
             }
             None => usage_known = false,
         }
-        turn_items.extend(response.turn_items);
+        turn_items.extend(shared(response.turn_items));
         if !response.text.trim().is_empty() {
             texts.push(response.text);
         }
         images.extend(response.images);
 
         if response.research_calls.is_empty() {
+            // Nothing else holds the turn's items after this, so they are
+            // moved into the reply, not copied.
+            drop(request);
             let text = texts.join("\n\n");
             return Ok(Some(Researched {
                 response: ChatResponse {
@@ -215,7 +226,7 @@ where
                         text
                     },
                     images,
-                    turn_items,
+                    turn_items: turn_items.into_iter().map(Arc::unwrap_or_clone).collect(),
                     usage: usage.filter(|_| usage_known),
                     request_usages: if usage_known {
                         main_request_usages
@@ -250,7 +261,6 @@ where
         }
 
         request.history = history.iter().chain(&turn_items).cloned().collect();
-        request.input = Vec::new();
         request.research_results = results;
     }
     Err(format!(
@@ -271,8 +281,8 @@ where
 /// stays cacheable.
 fn without_research_calls(
     wire_format: WireFormat,
-    history: Vec<serde_json::Value>,
-) -> Vec<serde_json::Value> {
+    history: Vec<Arc<serde_json::Value>>,
+) -> Vec<Arc<serde_json::Value>> {
     match wire_format {
         WireFormat::Responses => tellm_openai::research_as_text(history),
         WireFormat::Anthropic => tellm_anthropic::research_as_text(history),
@@ -613,7 +623,7 @@ mod tests {
         ChatRequest {
             model: "gpt-6.2-astra".to_string(),
             system: Some("Be brief.".to_string()),
-            history: vec![json!({"old": 1})],
+            history: shared(vec![json!({"old": 1})]),
             input: vec![ContentPart::Text {
                 text: "What's the EUR rate?".to_string(),
             }],
@@ -716,7 +726,7 @@ mod tests {
             json!({"type": "function_call_output", "call_id": "call_1", "output": "1.95583."});
         let mut off = request();
         off.research = false;
-        off.history = vec![json!({"old": 1}), call.clone(), output.clone()];
+        off.history = shared(vec![json!({"old": 1}), call.clone(), output.clone()]);
 
         let (sent, dispatch) = scripted(vec![answer(0, "Still 1.95583.")]);
         complete_turn(&astra(), off.clone(), None, Limits::MESSAGE, dispatch, yes)
@@ -724,13 +734,13 @@ mod tests {
             .unwrap();
         assert_eq!(
             sent.lock().unwrap()[0].1.history,
-            vec![
+            shared(vec![
                 json!({"old": 1}),
                 json!({
                     "role": "assistant",
                     "content": tellm_core::research::exchange_as_text("EUR to BGN", "1.95583.")
                 })
-            ]
+            ])
         );
 
         // Offered again, the calls replay as they were stored.
@@ -740,7 +750,28 @@ mod tests {
         complete_turn(&astra(), on, Some(&sol()), Limits::MESSAGE, dispatch, yes)
             .await
             .unwrap();
-        assert_eq!(sent.lock().unwrap()[0].1.history[1], call);
+        assert_eq!(*sent.lock().unwrap()[0].1.history[1], call);
+    }
+
+    /// An item can hold a whole file, so no request of a turn copies one.
+    #[tokio::test]
+    async fn every_request_of_a_turn_shares_the_items_before_it() {
+        let file_at = |item: &serde_json::Value| item["file"].as_str().map(str::as_ptr);
+        let mut call = calling(0, &[Some("EUR to BGN rate today")]);
+        call.turn_items[0]["file"] = json!("a whole file");
+        let new_file = file_at(&call.turn_items[0]);
+        let asked = request();
+        let (sent, dispatch) = scripted(vec![call, answer(1, "It's 1.9558.")]);
+        let limits = Limits::MESSAGE;
+        complete_turn(&astra(), asked.clone(), Some(&sol()), limits, dispatch, yes)
+            .await
+            .unwrap();
+
+        let sent = sent.lock().unwrap();
+        for (_, request) in [&sent[0], &sent[2]] {
+            assert!(Arc::ptr_eq(&request.history[0], &asked.history[0]));
+        }
+        assert_eq!(file_at(&sent[2].1.history[1]), new_file);
     }
 
     #[tokio::test]
@@ -801,7 +832,7 @@ mod tests {
         let (_, continuation) = &sent[2];
         assert_eq!(
             continuation.history,
-            vec![json!({"old": 1}), json!({"round": 0, "calls": 1})]
+            shared(vec![json!({"old": 1}), json!({"round": 0, "calls": 1})])
         );
         assert!(continuation.input.is_empty());
         assert_eq!(continuation.research_results.len(), 1);

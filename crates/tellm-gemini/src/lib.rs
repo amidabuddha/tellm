@@ -76,16 +76,17 @@
 //!   non-safety string error code) map to [`ProviderError::Refusal`]; all
 //!   other HTTP 400 errors stay [`ProviderError::Api`].
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use reqwest::header::CONTENT_TYPE;
 use serde_json::{Value, json};
 use tellm_core::research;
 pub use tellm_core::research::CitedSource;
 use tellm_core::{
     ChatRequest, ChatResponse, ContentPart, GeneratedImage, Provider, ProviderError, ProviderReply,
-    ThinkingLevel, Usage, merge_request_fields, read_provider_response, trim_trailing_slash,
-    unsupported_file, usage_count,
+    RequestBody, ThinkingLevel, Usage, merge_request_fields, read_provider_response,
+    trim_trailing_slash, unsupported_file, usage_count, with_field,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
@@ -209,14 +210,24 @@ impl Provider for Gemini {
             ));
         }
         let user_step = user_input_step(&request.input)?;
-        let mut body = request_body(
+        let mut fields = request_fields(
             request,
-            user_step.clone(),
             self.off_effort.as_deref(),
             self.max_effort.as_deref(),
         )?;
-        merge_request_fields(&mut body, &self.request_fields);
-        let response_body = self.send_request(body).await?;
+        merge_request_fields(&mut fields, &self.request_fields);
+        let response_body = self
+            .send_request(&RequestBody {
+                fields,
+                conversation_field: "input",
+                conversation: request
+                    .history
+                    .iter()
+                    .map(Arc::as_ref)
+                    .chain([&user_step])
+                    .collect(),
+            })
+            .await?;
         let steps = response_body
             .get("steps")
             .and_then(Value::as_array)
@@ -354,12 +365,13 @@ pub fn usage_from_response(body: &Value) -> Option<Usage> {
 }
 
 impl Gemini {
-    async fn send_request(&self, body: Value) -> Result<Value, ProviderError> {
+    async fn send_request(&self, body: &RequestBody<&Value>) -> Result<Value, ProviderError> {
         let response = self
             .http
             .post(format!("{}/v1/interactions", self.base_url))
             .header("x-goog-api-key", &self.api_key)
-            .json(&body)
+            .header(CONTENT_TYPE, "application/json")
+            .body(body.to_bytes())
             .send()
             .await?;
 
@@ -370,18 +382,14 @@ impl Gemini {
     }
 }
 
-fn request_body(
+/// Every field of a request but its `input`.
+fn request_fields(
     request: &ChatRequest,
-    user_step: Value,
     off_effort: Option<&str>,
     max_effort: Option<&str>,
 ) -> Result<Value, ProviderError> {
-    let mut input = request.history.clone();
-    input.push(user_step);
-
     let mut body = json!({
         "model": request.model,
-        "input": input,
         "store": false,
         "stream": false,
     });
@@ -436,10 +444,11 @@ fn user_input_step(input: &[ContentPart]) -> Result<Value, ProviderError> {
         .iter()
         .map(content_part)
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(json!({
-        "type": "user_input",
-        "content": content,
-    }))
+    Ok(with_field(
+        json!({ "type": "user_input" }),
+        "content",
+        content,
+    ))
 }
 
 fn content_part(part: &ContentPart) -> Result<Value, ProviderError> {

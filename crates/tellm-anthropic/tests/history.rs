@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use tellm_anthropic::{cited_sources, research_as_text, without_thinking_blocks};
-use tellm_core::research;
+use tellm_core::{research, shared};
 
 fn user(text: &str) -> Value {
     json!({ "role": "user", "content": [{ "type": "text", "text": text }] })
@@ -38,7 +38,7 @@ fn removes_every_thinking_block_and_keeps_the_rest_verbatim() {
             }
         ]
     });
-    let turn = vec![
+    let turn = shared(vec![
         user("What changed?"),
         assistant(json!([
             thinking("Plan the search."),
@@ -48,54 +48,73 @@ fn removes_every_thinking_block_and_keeps_the_rest_verbatim() {
             thinking(""),
             text("Here is what changed.")
         ])),
-    ];
+    ]);
 
     let rewritten = without_thinking_blocks(turn);
 
     assert_eq!(
         rewritten,
-        vec![
+        shared(vec![
             user("What changed?"),
             assistant(json!([
                 search_use,
                 search_result,
                 text("Here is what changed.")
             ])),
-        ],
+        ]),
         "thinking goes as a whole; search state must stay verbatim"
     );
 }
 
+/// A message can hold a whole file, so one that doesn't change isn't copied.
+#[test]
+fn messages_that_do_not_change_stay_shared() {
+    let turn = shared(vec![
+        user("a long file"),
+        assistant(json!([thinking("plan"), tool_use("toolu_1", "EUR to BGN")])),
+        tool_results(&[("toolu_1", "1.95583.")]),
+        assistant(json!([text("It's 1.95583.")])),
+    ]);
+
+    for rewritten in [
+        without_thinking_blocks(turn.clone()),
+        research_as_text(turn.clone()),
+    ] {
+        assert!(std::sync::Arc::ptr_eq(&rewritten[0], &turn[0]));
+    }
+    assert_eq!(turn[1]["content"][0]["type"], "thinking", "still as stored");
+}
+
 #[test]
 fn turn_without_thinking_is_returned_unchanged() {
-    let turn = vec![user("Hi"), assistant(json!([text("Hello.")]))];
+    let turn = shared(vec![user("Hi"), assistant(json!([text("Hello.")]))]);
 
     assert_eq!(without_thinking_blocks(turn.clone()), turn);
 }
 
 #[test]
 fn paused_assistant_message_with_only_thinking_is_removed_from_the_turn() {
-    let turn = vec![
+    let turn = shared(vec![
         user("Search for it."),
         assistant(json!([thinking("Still working.")])),
         assistant(json!([thinking("Done."), text("Final answer.")])),
-    ];
+    ]);
 
     assert_eq!(
         without_thinking_blocks(turn),
-        vec![
+        shared(vec![
             user("Search for it."),
             assistant(json!([text("Final answer.")])),
-        ]
+        ])
     );
 }
 
 #[test]
 fn turn_whose_reply_was_only_thinking_is_dropped_whole() {
-    let turn = vec![
+    let turn = shared(vec![
         user("Hard question."),
         assistant(json!([thinking("Cut off mid-thought.")])),
-    ];
+    ]);
 
     assert!(
         without_thinking_blocks(turn).is_empty(),
@@ -105,11 +124,11 @@ fn turn_whose_reply_was_only_thinking_is_dropped_whole() {
 
 #[test]
 fn items_of_unknown_shape_pass_through() {
-    let turn = vec![
+    let turn = shared(vec![
         json!({ "turn": 1, "marker": "opaque" }),
         json!({ "role": "assistant", "content": "plain string content" }),
         assistant(json!([])),
-    ];
+    ]);
 
     assert_eq!(without_thinking_blocks(turn.clone()), turn);
 }
@@ -128,7 +147,7 @@ fn tool_results(results: &[(&str, &str)]) -> Value {
 
 #[test]
 fn research_as_text_keeps_the_facts_and_the_alternation() {
-    let turn = vec![
+    let turn = shared(vec![
         user("rate?"),
         assistant(json!([
             thinking("plan"),
@@ -139,13 +158,13 @@ fn research_as_text_keeps_the_facts_and_the_alternation() {
         assistant(json!([thinking("more"), tool_use("toolu_3", "ECB note")])),
         tool_results(&[("toolu_3", "Unchanged.")]),
         assistant(json!([thinking("done"), text("It's 1.95583.")])),
-    ];
+    ]);
 
     let rewritten = research_as_text(turn);
 
     assert_eq!(
         rewritten,
-        vec![
+        shared(vec![
             user("rate?"),
             assistant(json!([
                 text(&research::exchange_as_text("EUR to BGN", "1.95583.")),
@@ -156,16 +175,16 @@ fn research_as_text_keeps_the_facts_and_the_alternation() {
                 text(&research::exchange_as_text("ECB note", "Unchanged.")),
                 text("It's 1.95583.")
             ])),
-        ]
+        ])
     );
 }
 
 #[test]
 fn research_as_text_leaves_turns_without_an_exchange_alone() {
-    let turn = vec![
+    let turn = shared(vec![
         user("hi"),
         assistant(json!([thinking("short"), text("Hello.")])),
-    ];
+    ]);
     assert_eq!(research_as_text(turn.clone()), turn);
 }
 

@@ -3093,7 +3093,7 @@ async fn run_model_turn(
         keep_history_under_cap(chat_id, handles, cancelled).await;
     }
 
-    let prepared = match kind {
+    let mut prepared = match kind {
         TurnKind::Conversation => build_chat_request(chat_id, input, handles).await?,
         TurnKind::Standalone => build_standalone_request(chat_id, input, handles).await?,
     };
@@ -3112,7 +3112,7 @@ async fn run_model_turn(
     let generation = prepared.generation;
     let completed = research::complete_turn(
         &prepared.model_config,
-        prepared.request.clone(),
+        std::mem::take(&mut prepared.request),
         prepared.researcher.as_ref(),
         research::Limits::MESSAGE,
         dispatch_fn(handles),
@@ -5107,6 +5107,7 @@ mod tests {
     use std::sync::mpsc as std_mpsc;
 
     use tellm_config::ModelConfig;
+    use tellm_core::shared;
     use tellm_test_support::{MockHttpServer, MockResponse};
 
     use super::*;
@@ -6244,7 +6245,7 @@ mod tests {
         let room = rooms.get(GROUP).unwrap();
         assert_eq!(
             room.history,
-            compat_turn("I move in May.", "Noted."),
+            shared(compat_turn("I move in May.", "Noted.")),
             "the room's conversation is untouched"
         );
         assert_eq!(room.summary.as_deref(), Some("- The owner moves in May."));
@@ -6600,7 +6601,7 @@ mod tests {
         );
         assert!(sent_texts(&telegram)[0].starts_with("Hello to you too."));
         let rooms = handles.rooms.lock().await;
-        assert_eq!(rooms.get(42).unwrap().history[0], voice, "kept for later");
+        assert_eq!(*rooms.get(42).unwrap().history[0], voice, "kept for later");
     }
 
     #[tokio::test]
@@ -6706,7 +6707,7 @@ mod tests {
                 assert!(history.is_empty(), "{case}: a shared group keeps nothing");
             } else {
                 assert_eq!(
-                    history.first(),
+                    history.first().map(Arc::as_ref),
                     Some(&quoted_turn),
                     "{case}: the quote is part of the stored turn"
                 );
@@ -8517,7 +8518,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             handles.rooms.lock().await.get(42).unwrap().history,
-            compat_turn("Sources?", written)
+            shared(compat_turn("Sources?", written))
         );
         handle_allowed_message(42, text_message("/summary"), &handles, &cancelled)
             .await
@@ -8611,7 +8612,7 @@ mod tests {
 
         let rooms = handles.rooms.lock().await;
         let room = rooms.get(42).unwrap();
-        assert_eq!(room.history, turn);
+        assert_eq!(room.history, shared(turn));
         assert_eq!(room.summary, None);
         drop(rooms);
         let sent = sent_texts(&telegram);
@@ -9924,7 +9925,7 @@ mod tests {
         expected.extend(compat_turn("And now?", "More."));
         assert_eq!(
             handles.rooms.lock().await.get(42).unwrap().history,
-            expected,
+            shared(expected),
             "the cut ran although no notice could be sent"
         );
     }
@@ -10033,7 +10034,10 @@ mod tests {
         }
         let calls = sent.lock().unwrap().clone();
         assert_eq!(calls.len(), 3);
-        assert_eq!(calls[1].1.history, vec![serde_json::json!({"turn": 1})]);
+        assert_eq!(
+            calls[1].1.history,
+            shared(vec![serde_json::json!({"turn": 1})])
+        );
         assert_eq!(calls[2].1.history.len(), 2);
         let texts = sent_texts(&telegram);
         assert_eq!(texts.len(), 3, "{texts:?}");
@@ -10513,10 +10517,10 @@ mod tests {
         let room = rooms.get(42).unwrap();
         assert_eq!(
             room.history,
-            vec![
+            shared(vec![
                 serde_json::json!({"round": 0}),
                 serde_json::json!({"round": 1})
-            ]
+            ])
         );
         assert_eq!(
             room.turn_history().len(),
@@ -11895,7 +11899,8 @@ mod tests {
             let rooms = handles.rooms.lock().await;
             let room = rooms.get(42).unwrap();
             assert_eq!(
-                room.history, existing_turn,
+                room.history,
+                shared(existing_turn.clone()),
                 "incomplete image summary must not clear original history"
             );
             assert_eq!(
@@ -11931,7 +11936,8 @@ mod tests {
             let rooms = handles.rooms.lock().await;
             let room = rooms.get(42).unwrap();
             assert_eq!(
-                room.history, existing_turn,
+                room.history,
+                shared(existing_turn.clone()),
                 "incomplete text summary must not clear original history"
             );
             assert_eq!(room.summary, None);
@@ -12061,7 +12067,8 @@ mod tests {
             let rooms = h.rooms.lock().await;
             let room = rooms.get(42).unwrap();
             assert_eq!(
-                room.history, turn,
+                room.history,
+                shared(turn),
                 "{label}: incomplete summary must leave original history intact"
             );
             assert_eq!(
@@ -12104,7 +12111,7 @@ mod tests {
         );
         let rooms = h_err.rooms.lock().await;
         let room = rooms.get(42).unwrap();
-        assert_eq!(room.history, turn_err);
+        assert_eq!(room.history, shared(turn_err));
         assert_eq!(room.summary, None);
         assert_eq!(room.cost, cost_err_before);
     }
@@ -12238,7 +12245,11 @@ mod tests {
             );
             let rooms = handles.rooms.lock().await;
             let room = rooms.get(42).unwrap();
-            assert_eq!(room.history, turn, "{label}: history must stay intact");
+            assert_eq!(
+                room.history,
+                shared(turn),
+                "{label}: history must stay intact"
+            );
             assert_eq!(room.summary, None, "{label}: summary must stay unset");
             assert_eq!(
                 room.cost, cost_before,
@@ -12789,7 +12800,7 @@ mod tests {
         assert_eq!(provider_no_reset.requests().len(), 1);
         assert_eq!(
             handles_no_reset.rooms.lock().await.get(42).unwrap().history,
-            existing_turn,
+            shared(existing_turn),
             "history must remain intact after incomplete summary"
         );
     }

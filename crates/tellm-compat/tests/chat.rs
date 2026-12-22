@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use tellm_compat::{Compat, NO_CHOICES};
 use tellm_core::{
     CUT_OFF_NOTE, ChatRequest, ContentPart, OUTPUT_LIMIT_BEFORE_TEXT, Provider, ProviderError,
-    ThinkingLevel,
+    ThinkingLevel, shared,
 };
 use tellm_test_support::{MockHttpServer as MockCompat, MockResponse};
 use tokio::time::timeout;
@@ -13,7 +13,7 @@ fn request() -> ChatRequest {
     ChatRequest {
         model: "llama3.2".to_string(),
         system: Some("Be concise.".to_string()),
-        history: vec![
+        history: shared(vec![
             json!({ "role": "user", "content": "Earlier question" }),
             json!({
                 "role": "assistant",
@@ -26,7 +26,7 @@ fn request() -> ChatRequest {
                     }
                 ]
             }),
-        ],
+        ]),
         input: vec![
             ContentPart::Image {
                 media_type: "image/png".to_string(),

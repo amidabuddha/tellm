@@ -34,14 +34,15 @@
 //!   without text is an error; `content_filter` is a refusal (checked
 //!   2026-11-27 against developers.openai.com, chat completions reference).
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use reqwest::header::CONTENT_TYPE;
 use serde_json::{Value, json};
 use tellm_core::{
     CUT_OFF_NOTE, ChatRequest, ChatResponse, ContentPart, GeneratedImage, OUTPUT_LIMIT_BEFORE_TEXT,
-    Provider, ProviderError, ProviderReply, ThinkingLevel, Usage, check_file_types,
-    merge_request_fields, read_provider_response, trim_trailing_slash, usage_count,
+    Provider, ProviderError, ProviderReply, RequestBody, ThinkingLevel, Usage, check_file_types,
+    merge_request_fields, read_provider_response, trim_trailing_slash, usage_count, with_field,
 };
 
 pub const PROVIDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -120,14 +121,28 @@ impl Provider for Compat {
         validate_supported(request)?;
 
         let user_message = user_message(&request.input);
-        let mut body = request_body(
+        let mut fields = request_fields(
             request,
-            user_message.clone(),
             self.off_effort.as_deref(),
             self.max_effort.as_deref(),
         );
-        merge_request_fields(&mut body, &self.request_fields);
-        let response_body = self.send_request(body).await?;
+        merge_request_fields(&mut fields, &self.request_fields);
+        // Checked 2026-07-04 against OpenAI chat-completions docs.
+        let system = request
+            .system
+            .as_ref()
+            .map(|system| json!({ "role": "system", "content": system }));
+        let response_body = self
+            .send_request(&RequestBody {
+                fields,
+                conversation_field: "messages",
+                conversation: system
+                    .iter()
+                    .chain(request.history.iter().map(Arc::as_ref))
+                    .chain([&user_message])
+                    .collect(),
+            })
+            .await?;
         // Checked 2026-11-27 against openrouter.ai (API errors): a provider
         // that fails after the headers went out yields a 200 whose body holds
         // only an `error` object and no `choices`, and one that fails partway
@@ -248,12 +263,16 @@ pub fn usage_from_response(body: &Value, trust_reported_cost: bool) -> Option<Us
 }
 
 impl Compat {
-    async fn send_request(&self, body: Value) -> Result<Value, ProviderError> {
+    async fn send_request(&self, body: &RequestBody<&Value>) -> Result<Value, ProviderError> {
         let mut request = self.http.post(&self.chat_completions_url);
         if let Some(api_key) = &self.api_key {
             request = request.bearer_auth(api_key);
         }
-        let response = request.json(&body).send().await?;
+        let response = request
+            .header(CONTENT_TYPE, "application/json")
+            .body(body.to_bytes())
+            .send()
+            .await?;
 
         match read_provider_response(response).await? {
             ProviderReply::Success(body) => Ok(body),
@@ -285,23 +304,14 @@ fn validate_supported(request: &ChatRequest) -> Result<(), ProviderError> {
     check_file_types(&request.input, "chat completions compat", |_| false)
 }
 
-fn request_body(
+/// Every field of a request but its `messages`.
+fn request_fields(
     request: &ChatRequest,
-    user_message: Value,
     off_effort: Option<&str>,
     max_effort: Option<&str>,
 ) -> Value {
-    let mut messages = Vec::new();
-    if let Some(system) = &request.system {
-        // Checked 2026-07-04 against OpenAI chat-completions docs.
-        messages.push(json!({ "role": "system", "content": system }));
-    }
-    messages.extend(request.history.clone());
-    messages.push(user_message);
-
     let mut body = json!({
         "model": request.model,
-        "messages": messages,
         "stream": false,
     });
 
@@ -315,10 +325,8 @@ fn request_body(
 }
 
 fn user_message(parts: &[ContentPart]) -> Value {
-    json!({
-        "role": "user",
-        "content": content_parts_to_chat(parts),
-    })
+    let content = content_parts_to_chat(parts);
+    with_field(json!({ "role": "user" }), "content", content)
 }
 
 /// A user turn of text parts only is one string, the shape every

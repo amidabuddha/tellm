@@ -96,17 +96,18 @@
 pub mod chatgpt;
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use reqwest::header::CONTENT_TYPE;
 use serde_json::{Value, json};
 pub use tellm_core::research::CitedSource;
 use tellm_core::research::{self, ResearchCall, ResearchResult};
 use tellm_core::{
     CUT_OFF_NOTE, ChatRequest, ChatResponse, ContentPart, GeneratedImage, OUTPUT_LIMIT_BEFORE_TEXT,
-    Provider, ProviderError, ProviderReply, ThinkingLevel, Usage, check_file_types,
+    Provider, ProviderError, ProviderReply, RequestBody, ThinkingLevel, Usage, check_file_types,
     check_image_types, merge_request_fields, read_provider_response, trim_trailing_slash,
-    usage_count,
+    usage_count, with_field,
 };
 
 pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -279,22 +280,34 @@ impl Provider for Responses {
             .iter()
             .map(function_call_output)
             .collect();
-        let mut body = request_body(
+        let mut fields = request_fields(
             request,
-            user_message.clone(),
-            &call_outputs,
             is_xai,
             is_meta,
             self.off_effort.as_deref(),
             self.max_effort.as_deref(),
         );
         if !self.chatgpt_plan {
-            merge_request_fields(&mut body, &self.request_fields);
+            merge_request_fields(&mut fields, &self.request_fields);
         }
+        let system = request
+            .system
+            .as_deref()
+            .map(|system| system_message(system, is_xai));
+        let body = RequestBody {
+            fields,
+            conversation_field: "input",
+            conversation: system
+                .iter()
+                .chain(request.history.iter().map(Arc::as_ref))
+                .chain(&user_message)
+                .chain(&call_outputs)
+                .collect(),
+        };
         let response_body = if self.chatgpt_plan {
             self.send_plan_request(body).await?
         } else {
-            self.send_request(body, !is_xai && !is_meta).await?
+            self.send_request(&body, !is_xai && !is_meta).await?
         };
         let output = response_body
             .get("output")
@@ -513,12 +526,17 @@ fn responses_usage(body: &Value, output: &[Value], openai: bool) -> Option<Usage
 
 impl Responses {
     /// `is_openai` says whether OpenAI's error codes apply to the reply.
-    async fn send_request(&self, body: Value, is_openai: bool) -> Result<Value, ProviderError> {
+    async fn send_request(
+        &self,
+        body: &RequestBody<&Value>,
+        is_openai: bool,
+    ) -> Result<Value, ProviderError> {
         let response = self
             .http
             .post(format!("{}/responses", self.base_url))
             .bearer_auth(&self.api_key)
-            .json(&body)
+            .header(CONTENT_TYPE, "application/json")
+            .body(body.to_bytes())
             .send()
             .await?;
 
@@ -531,8 +549,11 @@ impl Responses {
     /// Sends a request on a ChatGPT plan and reads its event stream into the
     /// finished response object, the same shape a non-streamed request
     /// returns.
-    async fn send_plan_request(&self, mut body: Value) -> Result<Value, ProviderError> {
-        body["stream"] = json!(true);
+    async fn send_plan_request(
+        &self,
+        mut body: RequestBody<&Value>,
+    ) -> Result<Value, ProviderError> {
+        body.fields["stream"] = json!(true);
         // The plan requires streaming and refuses `background` (checked
         // 2026-12-16 against developers.openai.com, Sign in with ChatGPT,
         // Preview limitations). Override only the total deadline. reqwest
@@ -541,7 +562,8 @@ impl Responses {
             .http
             .post(format!("{}/responses", self.base_url))
             .bearer_auth(&self.api_key)
-            .json(&body)
+            .header(CONTENT_TYPE, "application/json")
+            .body(body.to_bytes())
             .timeout(self.request_timeout.saturating_mul(PLAN_TIMEOUT_MULTIPLIER))
             .send()
             .await?;
@@ -592,26 +614,16 @@ pub fn is_meta_model_api_endpoint(base_url: Option<&str>, model_name: &str) -> b
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("muse-"))
 }
 
-fn request_body(
+/// Every field of a request but its `input`.
+fn request_fields(
     request: &ChatRequest,
-    user_message: Option<Value>,
-    call_outputs: &[Value],
     is_xai: bool,
     is_meta: bool,
     off_effort: Option<&str>,
     max_effort: Option<&str>,
 ) -> Value {
-    let mut input = Vec::new();
-    if let Some(system) = &request.system {
-        input.push(system_message(system, is_xai));
-    }
-    input.extend(request.history.clone());
-    input.extend(user_message);
-    input.extend(call_outputs.iter().cloned());
-
     let mut body = json!({
         "model": request.model,
-        "input": input,
         "store": false,
     });
 
@@ -777,7 +789,7 @@ pub fn cited_sources(items: &[Value]) -> Vec<CitedSource> {
 /// matching `function_call_output` is dropped, so the model keeps the facts
 /// without replaying a call to a function it no longer has. Everything
 /// else, reasoning items included, stays as it was.
-pub fn research_as_text(turn_items: Vec<Value>) -> Vec<Value> {
+pub fn research_as_text(turn_items: Vec<Arc<Value>>) -> Vec<Arc<Value>> {
     let outputs: HashMap<String, String> = turn_items
         .iter()
         .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call_output"))
@@ -807,10 +819,10 @@ pub fn research_as_text(turn_items: Vec<Value>) -> Vec<Value> {
                     .and_then(|value| research::brief_from_arguments(&value))
                     .unwrap_or_else(|| arguments.to_string());
                 let findings = outputs.get(call_id).map(String::as_str).unwrap_or("");
-                Some(json!({
+                Some(Arc::new(json!({
                     "role": "assistant",
                     "content": research::exchange_as_text(&brief, findings),
-                }))
+                })))
             }
             Some("function_call_output") => None,
             _ => Some(item),
@@ -819,10 +831,8 @@ pub fn research_as_text(turn_items: Vec<Value>) -> Vec<Value> {
 }
 
 fn user_message(parts: &[ContentPart], is_xai: bool) -> Value {
-    json!({
-        "role": "user",
-        "content": content_parts_to_responses(parts, is_xai),
-    })
+    let content = content_parts_to_responses(parts, is_xai);
+    with_field(json!({ "role": "user" }), "content", content)
 }
 
 fn content_parts_to_responses(parts: &[ContentPart], is_xai: bool) -> Vec<Value> {
@@ -833,22 +843,25 @@ fn content_parts_to_responses(parts: &[ContentPart], is_xai: bool) -> Vec<Value>
                 "type": "input_text",
                 "text": text,
             }),
-            ContentPart::Image { media_type, base64 } => json!({
-                "type": "input_image",
-                "image_url": data_url(media_type, base64),
-            }),
+            ContentPart::Image { media_type, base64 } => with_field(
+                json!({ "type": "input_image" }),
+                "image_url",
+                data_url(media_type, base64),
+            ),
             ContentPart::Document {
                 media_type, base64, ..
-            } if media_type.starts_with("audio/") => json!({
-                "type": "input_audio",
-                "audio_url": data_url(media_type, base64),
-            }),
+            } if media_type.starts_with("audio/") => with_field(
+                json!({ "type": "input_audio" }),
+                "audio_url",
+                data_url(media_type, base64),
+            ),
             ContentPart::Document {
                 media_type, base64, ..
-            } if media_type.starts_with("video/") => json!({
-                "type": "input_video",
-                "video_url": data_url(media_type, base64),
-            }),
+            } if media_type.starts_with("video/") => with_field(
+                json!({ "type": "input_video" }),
+                "video_url",
+                data_url(media_type, base64),
+            ),
             ContentPart::Document {
                 media_type,
                 base64,
@@ -866,7 +879,7 @@ fn content_parts_to_responses(parts: &[ContentPart], is_xai: bool) -> Vec<Value>
                     file["mime_type"] = json!(media_type);
                     file["file_data"] = json!(base64);
                 } else {
-                    file["file_data"] = json!(data_url(media_type, base64));
+                    file["file_data"] = data_url(media_type, base64).into();
                 }
                 file
             }
