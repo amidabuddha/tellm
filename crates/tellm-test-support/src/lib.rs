@@ -17,7 +17,10 @@ pub struct RecordedRequest {
 }
 
 impl RecordedRequest {
+    /// The body of a JSON request. It must say that it is JSON: servers may
+    /// refuse a body without its content type (xAI answers 415).
     pub fn json_body(&self) -> Value {
+        assert_eq!(self.header("content-type"), Some("application/json"));
         serde_json::from_slice(&self.body).expect("request body must be valid JSON")
     }
 
