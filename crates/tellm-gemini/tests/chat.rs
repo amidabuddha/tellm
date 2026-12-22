@@ -52,6 +52,7 @@ fn request() -> ChatRequest {
         research: false,
         research_results: Vec::new(),
         one_off: false,
+        max_requests: None,
     }
 }
 

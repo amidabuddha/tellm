@@ -156,8 +156,10 @@ pub fn prompt_block(summary: &str) -> String {
     format!("{PROMPT_HEADER}\n{summary}")
 }
 
-/// The most requests one summary takes. A second one goes on where the
-/// first one stopped, so nothing is sent twice.
+/// The most requests one summary has answered, the answers to a refused tool
+/// call and to a paused reply included. A second part goes on where the first
+/// one stopped, so no turn is sent in both. A request that the provider turns
+/// down as too large costs nothing and doesn't count.
 pub const MAX_REQUESTS: usize = 2;
 
 /// How many of the oldest turns one summary request takes in, given the
@@ -186,15 +188,18 @@ pub fn carried_reply(notes: &str, kept: usize) -> String {
     format!("Summary carried into a new chat{kept}:\n\n{notes}")
 }
 
-/// What the chat gets when its first part is summarized and the request for
-/// the next one failed. The notes are in place already, and `/summary` goes
-/// on after them.
-pub fn partly_done_reply(notes: &str, error: &str) -> String {
+/// What the chat gets when a summary covered only a part of what it was to
+/// cover: its last request failed with `error`, or its requests are used up.
+/// The notes are in place already, and `/summary` goes on after them.
+pub fn partly_done_reply(notes: &str, error: Option<&str>) -> String {
+    let why = match error {
+        Some(error) => format!("The last request failed: {error}"),
+        None => format!("One summary takes at most {MAX_REQUESTS} requests, and both are used."),
+    };
     format!(
         "Only the oldest part of this chat is summarized so far; everything after it stays \
          word for word. Running /summary again goes on from there with a new request that may \
-         incur another charge or use more plan quota.\n\
-         The last request failed: {error}\n\n\
+         incur another charge or use more plan quota.\n{why}\n\n\
          Notes so far:\n\n{notes}"
     )
 }
@@ -291,12 +296,16 @@ mod tests {
              word:\n\nNotes."
         );
         assert_eq!(
-            partly_done_reply("Notes.", "api error 500: boom"),
+            partly_done_reply("Notes.", Some("api error 500: boom")),
             "Only the oldest part of this chat is summarized so far; everything after it stays \
              word for word. Running /summary again goes on from there with a new request that \
              may incur another charge or use more plan quota.\n\
              The last request failed: api error 500: boom\n\n\
              Notes so far:\n\nNotes."
+        );
+        assert!(
+            partly_done_reply("Notes.", None)
+                .contains("\nOne summary takes at most 2 requests, and both are used.\n\nNotes")
         );
         assert_eq!(
             failed_reply("api error 500: boom"),

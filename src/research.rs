@@ -94,6 +94,9 @@ pub(crate) struct Limits {
     /// Requests to the room's model; a model still calling research at the
     /// last one fails the turn.
     pub(crate) main_requests: usize,
+    /// Whether going on with a reply that its provider paused counts as one
+    /// of them too.
+    pub(crate) counts_pauses: bool,
     pub(crate) refusal: &'static str,
     /// Whether the reply gets a line listing its sources (see
     /// [`with_sources`]). A summary's text becomes the new chat's start, so
@@ -106,19 +109,24 @@ impl Limits {
     pub(crate) const MESSAGE: Self = Self {
         calls: MAX_CALLS_PER_MESSAGE,
         main_requests: 5,
+        counts_pauses: false,
         refusal: LIMIT_REACHED,
         lists_sources: true,
     };
     /// A summary request declares the function too, so its tool list (and
     /// with it the cached prefix) is the conversation's, but it never
-    /// researches. It gets one more request to answer after a refused call:
-    /// each one resends the whole conversation.
-    pub(crate) const SUMMARY: Self = Self {
-        calls: 0,
-        main_requests: 2,
-        refusal: NOT_WHILE_SUMMARIZING,
-        lists_sources: false,
-    };
+    /// researches. After a refused call it can answer in one more request, if
+    /// the summary has one left: each resends its part of the conversation,
+    /// so all of them count.
+    pub(crate) const fn summary(requests_left: usize) -> Self {
+        Self {
+            calls: 0,
+            main_requests: requests_left,
+            counts_pauses: true,
+            refusal: NOT_WHILE_SUMMARIZING,
+            lists_sources: false,
+        }
+    }
 }
 
 /// What a turn's research calls used.
@@ -183,12 +191,21 @@ where
     let mut sources = Vec::new();
     let today = console::local_date(SystemTime::now());
 
-    for _ in 0..limits.main_requests {
+    for sent in 0..limits.main_requests {
+        let taken = if limits.counts_pauses {
+            answered.len()
+        } else {
+            sent
+        };
+        if taken >= limits.main_requests {
+            break;
+        }
         // The new message goes out once: a continuation finds it among the
         // turn's items.
         let input = std::mem::take(&mut request.input);
         let sent = ChatRequest {
             input,
+            max_requests: limits.counts_pauses.then(|| limits.main_requests - taken),
             ..request.clone()
         };
         let response = match dispatch(main.clone(), sent).await {
@@ -253,8 +270,9 @@ where
         request.research_results = results;
     }
     let error = format!(
-        "the model was still calling research after {} requests, so this turn was not saved",
-        limits.main_requests
+        "the model was still calling research after {} request{}, so this turn was not saved",
+        limits.main_requests,
+        if limits.main_requests == 1 { "" } else { "s" }
     );
     Err(TurnError::from(error).after(answered))
 }
@@ -440,6 +458,7 @@ pub(crate) fn research_request(config: &ModelConfig, brief: &str, today: &str) -
         research: false,
         research_results: Vec::new(),
         one_off: true,
+        max_requests: None,
     }
 }
 
@@ -1047,7 +1066,7 @@ mod tests {
     #[tokio::test]
     async fn a_summary_never_researches() {
         let (sent, dispatch) = scripted(vec![calling(0, &[Some("x")]), answer(1, "Summary.")]);
-        let done = complete_turn(&astra(), request(), None, Limits::SUMMARY, dispatch, yes)
+        let done = complete_turn(&astra(), request(), None, Limits::summary(2), dispatch, yes)
             .await
             .unwrap()
             .unwrap();
@@ -1058,10 +1077,41 @@ mod tests {
         assert!(done.research.is_none());
 
         let (_, dispatch) = scripted(vec![calling(0, &[Some("x")]), calling(1, &[Some("y")])]);
-        let error = complete_turn(&astra(), request(), None, Limits::SUMMARY, dispatch, yes)
+        let error = complete_turn(&astra(), request(), None, Limits::summary(2), dispatch, yes)
             .await
             .unwrap_err();
         assert!(error.message.contains("after 2 requests"), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn every_request_of_a_summary_counts_against_its_limit() {
+        let most = |sent: &Sent| {
+            let sent = sent.lock().unwrap();
+            let most = sent.iter().map(|(_, request)| request.max_requests);
+            most.collect::<Vec<_>>()
+        };
+        let limits = Limits::summary(2);
+        let (sent, dispatch) = scripted(vec![calling(0, &[Some("x")]), answer(1, "Notes.")]);
+        complete_turn(&astra(), request(), None, limits, dispatch, yes)
+            .await
+            .unwrap();
+        assert_eq!(most(&sent), [Some(2), Some(1)]);
+
+        // A paused reply took both already, so its call isn't answered.
+        let mut paused = calling(0, &[Some("x")]);
+        paused.request_usages = vec![usage(10, 1, 0), usage(20, 1, 0)];
+        let (sent, dispatch) = scripted(vec![paused]);
+        let error = complete_turn(&astra(), request(), None, limits, dispatch, yes)
+            .await
+            .unwrap_err();
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        assert_eq!(error.answered, [usage(10, 1, 0), usage(20, 1, 0)]);
+
+        let (sent, dispatch) = scripted(vec![answer(0, "Hi.")]);
+        complete_turn(&astra(), request(), None, Limits::MESSAGE, dispatch, yes)
+            .await
+            .unwrap();
+        assert_eq!(most(&sent), [None], "an ordinary reply may pause as often");
     }
 
     #[tokio::test]
@@ -1321,7 +1371,7 @@ mod tests {
 
         // A summary stays the model's own text.
         let (_, dispatch) = scripted(vec![claude_searched("Summary.")]);
-        let done = complete_turn(&fable, native, None, Limits::SUMMARY, dispatch, yes)
+        let done = complete_turn(&fable, native, None, Limits::summary(2), dispatch, yes)
             .await
             .unwrap()
             .unwrap();

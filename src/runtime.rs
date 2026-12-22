@@ -3446,9 +3446,10 @@ async fn send_best_effort(handles: &RuntimeHandles, chat_id: i64, text: &str) {
 /// (`/summary`, also the "Summarize" button under the offer). A part that
 /// one request can't take in is split over two. The summary is the old
 /// conversation's last reply: what its requests cost, failed ones included,
-/// joins that conversation's total. A failed request leaves the conversation
-/// as it was, with the notes of the part before it, if any. Returns whether a
-/// new conversation now continues from a summary.
+/// joins that conversation's total. One that fails, or runs out of requests
+/// before it covered that part, leaves the rest of the conversation as it
+/// was, after the notes it has so far. Returns whether a new conversation now
+/// continues from a finished summary.
 async fn summarize_into_new_chat(
     chat_id: i64,
     handles: &RuntimeHandles,
@@ -3475,9 +3476,16 @@ async fn summarize_into_new_chat(
     let mut spent = SummarySpend::default();
     let mut stored_parts = 0;
     let mut most_turns = usize::MAX;
-    let failure = loop {
-        let turns = PartTurns { keep, most_turns };
-        let part = summarize_part(chat_id, generation, turns, &mut spent, handles, cancelled);
+    let unfinished = loop {
+        let part = PartLimits {
+            keep,
+            most_turns,
+            requests: summary::MAX_REQUESTS.saturating_sub(spent.answered.len()),
+        };
+        if part.requests == 0 {
+            break Some(Unfinished::OutOfRequests);
+        }
+        let part = summarize_part(chat_id, generation, part, &mut spent, handles, cancelled);
         let part = match part.await {
             Ok(part) => part,
             // Such as a model that was removed from the config meanwhile.
@@ -3498,7 +3506,7 @@ async fn summarize_into_new_chat(
                 generation = stored;
                 stored_parts += 1;
                 most_turns = usize::MAX;
-                if finished || stored_parts == summary::MAX_REQUESTS {
+                if finished {
                     break None;
                 }
             }
@@ -3517,7 +3525,7 @@ async fn summarize_into_new_chat(
                     "summary failed chat_id={chat_id} stored_parts={stored_parts} error={:?}",
                     error.turn.message
                 );
-                break Some(error);
+                break Some(Unfinished::Failed(error));
             }
             SummaryPart::NothingToReplay => {
                 send_command_reply(handles, chat_id, summary::NOTHING_TO_SUMMARIZE).await?;
@@ -3533,7 +3541,7 @@ async fn summarize_into_new_chat(
         return Ok(false);
     }
 
-    let carried = failure.is_none();
+    let finished = unfinished.is_none();
     let (reply, reset_rx) = {
         let mut rooms = handles.rooms.lock().await;
         let Some(room) = rooms
@@ -3548,23 +3556,24 @@ async fn summarize_into_new_chat(
             room.cost.record_reply(&cost, model_config, shown, None)
         });
         let notes = room.summary.as_deref().unwrap_or_default();
-        let mut reply = match &failure {
+        let mut reply = match &unfinished {
             None => summary::carried_reply(notes, room.turn_count()),
-            Some(error) if stored_parts > 0 => {
-                summary::partly_done_reply(notes, &error.turn.message)
+            Some(Unfinished::OutOfRequests) => summary::partly_done_reply(notes, None),
+            Some(Unfinished::Failed(error)) if stored_parts > 0 => {
+                summary::partly_done_reply(notes, Some(&error.turn.message))
             }
-            Some(error) if error.incomplete => summary::incomplete_reply(),
-            Some(error) => summary::failed_reply(&error.turn.message),
+            Some(Unfinished::Failed(error)) if error.incomplete => summary::incomplete_reply(),
+            Some(Unfinished::Failed(error)) => summary::failed_reply(&error.turn.message),
         };
         if let Some(line) = cost_line {
             reply = model_turn::with_cost_line(&reply, &line);
         }
-        match (&failure, &spent.model_config) {
+        match (&unfinished, &spent.model_config) {
             (None, Some(model)) => {
                 room.start_from_summary(model.auth, model.summary_token_threshold());
             }
-            (Some(error), _) => room.at_limit |= error.turn.context_window,
-            (None, None) => {}
+            (Some(Unfinished::Failed(error)), _) => room.at_limit |= error.turn.context_window,
+            (Some(Unfinished::OutOfRequests), _) | (None, None) => {}
         }
         (reply, handles.reset_epoch.subscribe())
     };
@@ -3574,10 +3583,17 @@ async fn summarize_into_new_chat(
         .send_message(chat_id, &reply)
         .await
     {
-        Ok(()) => Ok(carried),
+        Ok(()) => Ok(finished),
         Err(error) if error.is_retry_suppressed() => Ok(false),
         Err(error) => Err(error.to_string()),
     }
+}
+
+/// Why a summary ended before it covered all it was to cover.
+enum Unfinished {
+    Failed(SummaryError),
+    /// Its requests are used up; the last one stored its notes.
+    OutOfRequests,
 }
 
 /// What the requests of one summary used together, whether or not their
@@ -3619,14 +3635,17 @@ struct SummaryError {
     incomplete: bool,
 }
 
-/// Which turns a summary request may take in: any but the newest `keep`, and
-/// at most `most_turns` of them.
-struct PartTurns {
+/// How far one part of a summary may go.
+struct PartLimits {
+    /// The newest turns, which stay as they are.
     keep: usize,
+    /// The most turns to take in.
     most_turns: usize,
+    /// The requests the summary has left.
+    requests: usize,
 }
 
-/// Sends one summary request with as many of the conversation's oldest turns
+/// Asks for the notes of one part: a request with as many of the conversation's oldest turns
 /// as fit. It is built exactly like a turn in the room (model, system
 /// prompt, history, tools and effort), so only its user message differs from
 /// what the provider has cached. The notes are stored at once, so that a
@@ -3635,7 +3654,7 @@ struct PartTurns {
 async fn summarize_part(
     chat_id: i64,
     generation: u64,
-    PartTurns { keep, most_turns }: PartTurns,
+    limits: PartLimits,
     spent: &mut SummarySpend,
     handles: &RuntimeHandles,
     cancelled: &AtomicBool,
@@ -3661,7 +3680,7 @@ async fn summarize_part(
         if prepared.generation != generation {
             return Ok(SummaryPart::Superseded);
         }
-        let turns = room.next_summary_part(keep).min(most_turns);
+        let turns = room.next_summary_part(limits.keep).min(limits.most_turns);
         prepared.request.history = room.oldest_turns(turns);
         turns
     };
@@ -3677,7 +3696,7 @@ async fn summarize_part(
         &model_config,
         prepared.request,
         None,
-        research::Limits::SUMMARY,
+        research::Limits::summary(limits.requests),
         dispatch_fn(handles),
         still_wanted,
     )
@@ -3721,7 +3740,7 @@ async fn summarize_part(
     room.condense(turns, notes);
     Ok(SummaryPart::Stored {
         generation: room.generation(),
-        finished: room.turn_count() <= keep,
+        finished: room.turn_count() <= limits.keep,
     })
 }
 
@@ -8941,7 +8960,7 @@ mod tests {
         }
         let texts = sent_texts(&telegram);
         assert_eq!(texts.len(), 1);
-        let explained = summary::partly_done_reply("- First.", "api error 500: boom");
+        let explained = summary::partly_done_reply("- First.", Some("api error 500: boom"));
         assert_eq!(
             texts[0],
             format!("{explained}\n\nTokens 600k in · 1k out · no price set")
@@ -8989,6 +9008,77 @@ mod tests {
         let room = rooms.get(42).unwrap();
         assert_eq!(room.summary.as_deref(), Some("- All."));
         assert_eq!(questions(&room.history), ["q5"]);
+    }
+
+    /// Runs a summary that uses up both its requests before it is done, and
+    /// checks that the chat says so.
+    async fn run_out_of_requests(handles: &RuntimeHandles, telegram: &MockHttpServer, notes: &str) {
+        let carried = summarize_into_new_chat(42, handles, &AtomicBool::new(false)).await;
+        assert_eq!(carried, Ok(false), "some of the older part is left");
+        let texts = sent_texts(telegram);
+        let unfinished = summary::partly_done_reply(notes, None);
+        assert!(texts[0].starts_with(&unfinished), "{texts:?}");
+        let rooms = handles.rooms.lock().await;
+        let room = rooms.get(42).unwrap();
+        assert_eq!(room.summary.as_deref(), Some(notes));
+        assert_ne!(room.cost, cost::ChatCost::default(), "still the same chat");
+    }
+
+    #[tokio::test]
+    async fn a_summary_that_two_requests_dont_finish_says_so() {
+        let telegram = telegram_mock();
+        let answers = vec![
+            Err(too_long()),
+            model_answer("- First.", 40_000, 1_000),
+            Err(too_long()),
+            model_answer("- Second.", 10_000, 1_000),
+        ];
+        let (handles, sent) = scripted_handles(&telegram, answers);
+        let sizes = [10_000, 20_000, 30_000, 40_000, 50_000, 60_000];
+        fill_chat(&handles, &sizes).await;
+
+        run_out_of_requests(&handles, &telegram, "- Second.").await;
+
+        let sent = sent.lock().unwrap().clone();
+        let histories = sent
+            .iter()
+            .map(|(_, request)| questions(&request.history).join(" "));
+        assert_eq!(
+            histories.collect::<Vec<_>>(),
+            ["q1 q2 q3 q4 q5", "q1 q2", "q3 q4 q5", "q3"],
+            "what the provider turned down cost nothing and doesn't count"
+        );
+        let rooms = handles.rooms.lock().await;
+        let left = questions(&rooms.get(42).unwrap().history).join(" ");
+        assert_eq!(left, "q4 q5 q6");
+    }
+
+    #[tokio::test]
+    async fn a_refused_research_call_uses_one_of_the_summarys_two_requests() {
+        let telegram = telegram_mock();
+        let reply = |text: &str, round: u64, calls: &[&str]| {
+            main_reply(
+                text,
+                serde_json::json!({ "round": round }),
+                600_000,
+                10,
+                calls,
+            )
+        };
+        let answers = vec![reply("", 0, &["prices"]), reply("- First.", 1, &[])];
+        let (handles, sent) = research_handles(&telegram, answers).await;
+        fill_chat_to_its_limit(&handles).await;
+        handles.rooms.lock().await.get_or_default(42).wire_format = Some(WireFormat::Responses);
+
+        run_out_of_requests(&handles, &telegram, "- First.").await;
+
+        let sent = sent.lock().unwrap().clone();
+        let results = sent
+            .iter()
+            .map(|(_, request)| request.research_results.len());
+        assert_eq!(results.collect::<Vec<_>>(), [0, 1], "no third request");
+        let rooms = handles.rooms.lock().await;
+        assert_eq!(questions(&rooms.get(42).unwrap().history), ["q3"]);
     }
 
     #[tokio::test]

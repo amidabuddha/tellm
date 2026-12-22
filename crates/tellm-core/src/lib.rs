@@ -153,6 +153,10 @@ pub struct ChatRequest {
     /// system prompt. Set from the room's mode, not from an empty history: a
     /// chat's first turn is read back by its second.
     pub one_off: bool,
+    /// The most requests the reply may take, for a caller that counts them:
+    /// a provider can pause a reply partway (Anthropic's `pause_turn`), and
+    /// going on with it is one more. `None` leaves that to the provider crate.
+    pub max_requests: Option<usize>,
 }
 
 #[derive(Debug, Clone)]

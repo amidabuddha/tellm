@@ -59,6 +59,7 @@ fn request() -> ChatRequest {
         research: false,
         research_results: Vec::new(),
         one_off: false,
+        max_requests: None,
     }
 }
 
@@ -452,6 +453,31 @@ fn answered_before(error: &ProviderError) -> &[Option<tellm_core::Usage>] {
         ProviderError::AfterAnswers { usages, .. } => usages,
         _ => &[],
     }
+}
+
+#[tokio::test]
+async fn a_paused_reply_stops_at_the_callers_limit_of_requests() {
+    let paused = || {
+        MockResponse::json(
+            200,
+            json!({
+                "content": [{ "type": "text", "text": "Part one. " }],
+                "stop_reason": "pause_turn",
+                "usage": { "input_tokens": 900, "output_tokens": 40 }
+            }),
+        )
+    };
+    let mock = MockAnthropic::start(vec![paused(), paused(), paused()]);
+    let limited = ChatRequest {
+        max_requests: Some(2),
+        ..request()
+    };
+
+    let error = client(&mock).chat(&limited).await.unwrap_err();
+
+    assert_eq!(mock.requests().len(), 2);
+    assert_eq!(answered_before(&error).len(), 2);
+    assert!(error.to_string().contains("pause_turn"), "{error}");
 }
 
 #[tokio::test]

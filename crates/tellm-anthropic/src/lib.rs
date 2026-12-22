@@ -294,8 +294,12 @@ impl Anthropic {
 
         let mut assistant_messages: Vec<Value> = Vec::new();
         let mut text_parts = Vec::new();
+        let most_requests = request
+            .max_requests
+            .unwrap_or(usize::MAX)
+            .min(1 + MAX_PAUSE_TURN_CONTINUATIONS);
 
-        for continuation in 0..=MAX_PAUSE_TURN_CONTINUATIONS {
+        loop {
             let mut messages: Vec<Outgoing> = request
                 .history
                 .iter()
@@ -416,7 +420,7 @@ impl Anthropic {
             }
 
             if stop_reason == "pause_turn" {
-                if continuation == MAX_PAUSE_TURN_CONTINUATIONS {
+                if answered.len() >= most_requests {
                     return Err(ProviderError::Api {
                         status: 200,
                         message: "Anthropic pause_turn continuation limit exceeded".to_string(),
@@ -448,8 +452,6 @@ impl Anthropic {
                 incomplete: cut_off || context_full,
             });
         }
-
-        unreachable!("pause_turn loop always returns")
     }
 }
 

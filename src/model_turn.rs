@@ -162,6 +162,7 @@ fn chat_request_from_room(
         research,
         research_results: Vec::new(),
         one_off: room.settings.mode == ChatMode::Message,
+        max_requests: None,
     }
 }
 

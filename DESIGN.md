@@ -320,7 +320,8 @@ Notes:
 - Handle Anthropic `stop_reason: pause_turn` inside the provider crate by
   continuing the request with the paused assistant message appended; return all
   assistant messages from the loop in `turn_items` so opaque history remains
-  replayable.
+  replayable. A request with a `max_requests` stops there with an error; a
+  summary sets it (§ Summaries).
 - Handle Anthropic `stop_reason: max_tokens` (checked 2026-11-16 against
   platform.claude.com, stop reasons and the Claude Fable 5.2 migration
   guide): thinking counts toward the limit, so a reply can stop mid-answer or
@@ -812,30 +813,34 @@ calls a billing API and never fetches prices.
   leaves a sixteenth of the conversation's size free, or 4,000 tokens (a
   quarter of a small one) if that is more. A second request then goes on where
   the first one stopped, with the first notes in its system prompt; a turn too
-  large for that room goes alone. There are at most two, and no turn is sent in
-  both. If the provider turns the input down as over the window all the same,
-  which costs nothing, the older half of its turns goes next. After any other
-  failure, a reply that filled the window included, only the user sends the
-  summary again.
+  large for that room goes alone. No turn is sent in both.
+- A summary takes at most two requests that the model answers, all told: the
+  answer after a refused research call and the rest of a paused reply
+  (`pause_turn`) count too. If the provider turns an input down as over the
+  window, which costs nothing and doesn't count, the older half of its turns
+  goes next. After any other failure, a reply that filled the window included,
+  only the user sends the summary again.
 - The notes of each request replace the turns they cover at once. When the
-  second one fails, the chat goes on with the first notes and everything after
-  them, says so, and `/summary` goes on from there.
+  second one fails, or both are used and some of the older part is left, the
+  chat goes on with the notes so far and everything after them, says so, and
+  `/summary` goes on from there.
 - The summary is the old conversation's last reply: what its requests cost,
-  failed ones included, joins that conversation's total and gets the usual cost
-  line, without a chat size, but it is not stored as a turn. The room keeps the notes in memory
-  only, like the conversation. The kept turns now follow a different history,
-  so they go through their wire-format crate (§ Opaque provider state).
+  failed ones included, joins that conversation's total and gets the usual
+  cost line, without a chat size, but it is not stored as a turn. The room
+  keeps the notes in memory only, like the conversation. The kept turns now
+  follow a different history, so they go through their wire-format crate (§
+  Opaque provider state).
 - The new conversation's system prompt is the role, the memory block as of its
   first message, and then "Summary of the earlier part of this conversation:"
   with the summary, each separated by a blank line. The summary is fixed from
   the reset until the conversation ends, so the system prompt stays
   byte-stable like the memory block. `/new`, `/model`, `/role`, `/mode
   message` and the terminal `reset` clear it with the conversation.
-- A summary never researches. In a room whose model has a research model,
-  the summary request offers the research function like every turn, so its
-  tool list and cached prefix stay the conversation's, but a call gets a
-  fixed answer that research is not available while summarizing, and the
-  request is sent at most twice.
+- A summary never researches. In a room whose model has a research model, the
+  summary request offers the research function like every turn, so its tool
+  list and cached prefix stay the conversation's, but a call gets a fixed
+  answer that research is not available while summarizing. That answer takes
+  one of the summary's two requests.
 - A chat without history, or in message mode, has nothing to summarize and
   is told so. A failed summary request, or a reply without text, leaves the
   conversation unchanged, and the chat says so, with what it cost.
