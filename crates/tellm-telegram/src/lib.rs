@@ -1483,9 +1483,77 @@ fn trim_trailing_slash(mut value: String) -> String {
     value
 }
 
+/// A refused rich message goes out as HTML when an older self-hosted Bot API
+/// server doesn't know the method (404), or for what is in it.
 fn should_fallback_from_rich_message_error(error: &TelegramError) -> bool {
-    matches!(error, TelegramError::Api { code, .. } if (400..=499).contains(code) && *code != 429)
-        && should_fallback_from_rich_message_error_text(&error.to_string())
+    matches!(
+        error,
+        TelegramError::Api {
+            code: 400 | 404,
+            ..
+        }
+    ) && should_fallback_from_rich_message_error_text(&error.to_string())
+        || is_content_refusal(error)
+}
+
+/// Whether Telegram refused a message for what is in it, so the same text in
+/// a plainer format can still arrive. The status doesn't tell: the Bot API
+/// server also answers 400 for missing rights, a closed topic or an unknown
+/// chat (`fail_query_with_error` in Client.cpp of
+/// github.com/tdlib/telegram-bot-api), where sending again can't help. So the
+/// description has to name the content and nothing about access. Its words
+/// are those of that server and of the errors listed at
+/// core.telegram.org/method/messages.sendMessage (checked 2026-12-22); an
+/// unknown refusal is final.
+fn is_content_refusal(error: &TelegramError) -> bool {
+    const CONTENT: [&str; 17] = [
+        "parse",
+        "entit",
+        "too long",
+        "too_long",
+        "message text is empty",
+        "message_empty",
+        "non-empty",
+        "utf-8",
+        "url",
+        "web page",
+        "webpage_",
+        "media_",
+        "rich",
+        "block",
+        "heading",
+        "expression",
+        "is unsupported",
+    ];
+    const ACCESS: [&str; 16] = [
+        "forbidden",
+        "restricted",
+        "rights",
+        "admin",
+        "blocked",
+        "banned",
+        "chat",
+        "channel",
+        "peer",
+        "user",
+        "topic",
+        "thread",
+        "repl",
+        "business",
+        "payment",
+        "premium",
+    ];
+    let TelegramError::Api {
+        code: 400,
+        description,
+        ..
+    } = error
+    else {
+        return false;
+    };
+    let description = description.to_lowercase();
+    let names = |words: &[&str]| words.iter().any(|word| description.contains(word));
+    names(&CONTENT) && !names(&ACCESS)
 }
 
 fn should_fallback_from_rich_message_error_text(error_text: &str) -> bool {
@@ -1505,8 +1573,9 @@ fn should_fallback_from_rich_message_error_text(error_text: &str) -> bool {
 }
 
 fn should_fallback_from_html_message_error(error: &TelegramError) -> bool {
-    matches!(error, TelegramError::Api { code, .. } if (400..=499).contains(code) && *code != 429)
+    matches!(error, TelegramError::Api { code: 400, .. })
         && should_fallback_from_html_message_error_text(&error.to_string())
+        || is_content_refusal(error)
 }
 
 fn wrap_partial_delivery(error: TelegramError, sent_any_chunk: bool) -> TelegramError {

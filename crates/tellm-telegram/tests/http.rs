@@ -413,6 +413,166 @@ async fn non_fallback_error_propagates_without_retry() {
     assert_eq!(requests[0].path, format!("/bot{TOKEN}/sendRichMessage"));
 }
 
+/// How many requests one text takes when Telegram refuses its rich form.
+async fn requests_after_a_refusal(code: i64, description: &str) -> Vec<String> {
+    let description = description.to_string();
+    let mock = MockTelegram::start_with(move |request| {
+        if request.path.ends_with("/sendRichMessage") {
+            MockResponse::json(
+                code as u16,
+                json!({ "ok": false, "error_code": code, "description": description }),
+            )
+        } else {
+            MockResponse::json_ok(json!({ "message_id": 2 }))
+        }
+    });
+    let sent = client(&mock).send_message(42, "**Hi**").await;
+    let paths: Vec<String> = mock
+        .requests()
+        .iter()
+        .map(|request| request.path.rsplit('/').next().unwrap().to_string())
+        .collect();
+    assert_eq!(sent.is_ok(), paths.len() == 2, "{paths:?}");
+    paths
+}
+
+/// Refusals of the content, in the words of the Bot API server (Client.cpp
+/// and td's RichText.cpp and WebPageBlock.cpp) and of
+/// core.telegram.org/method/messages.sendMessage, checked 2026-12-22.
+#[tokio::test]
+async fn a_refused_format_is_followed_by_a_plainer_one() {
+    for (code, description) in [
+        (404, "Not Found: method not found"),
+        (400, "Bad Request: can't parse rich message JSON object"),
+        (400, "Bad Request: MESSAGE_TOO_LONG"),
+        (400, "Bad Request: message is too long"),
+        (400, "Bad Request: ENTITIES_TOO_LONG"),
+        (400, "Bad Request: ENTITY_BOUNDS_INVALID"),
+        (400, "Bad Request: MESSAGE_EMPTY"),
+        (400, "Bad Request: wrong HTTP URL specified"),
+        (400, "Bad Request: failed to get HTTP URL content"),
+        (400, "Bad Request: wrong type of the web page content"),
+        (400, "Bad Request: rich text URL must be encoded in UTF-8"),
+        (400, "Bad Request: unsupported rich text type"),
+        (400, "Bad Request: block must be non-empty"),
+        (400, "Bad Request: list must be non-empty"),
+        (400, "Bad Request: invalid section heading size specified"),
+        (
+            400,
+            "Bad Request: mathematical expression must be encoded in UTF-8",
+        ),
+        (400, "Bad Request: type \"table\" is unsupported"),
+    ] {
+        assert_eq!(
+            requests_after_a_refusal(code, description).await,
+            ["sendRichMessage", "sendMessage"],
+            "{code} {description}"
+        );
+    }
+}
+
+/// The Bot API server reports missing rights and closed topics as HTTP 400
+/// too (`fail_query_with_error` in its Client.cpp), so the status alone says
+/// nothing about the content.
+#[tokio::test]
+async fn a_refusal_that_a_plainer_format_cannot_fix_is_final() {
+    for (code, description) in [
+        (400, "Bad Request: chat not found"),
+        (400, "Bad Request: CHAT_WRITE_FORBIDDEN"),
+        (400, "Bad Request: CHAT_ADMIN_REQUIRED"),
+        (400, "Bad Request: CHAT_RESTRICTED"),
+        (400, "Bad Request: CHAT_SEND_PLAIN_FORBIDDEN"),
+        (400, "Bad Request: CHAT_SEND_MEDIA_FORBIDDEN"),
+        (400, "Bad Request: CHAT_SEND_WEBPAGE_FORBIDDEN"),
+        (
+            400,
+            "Bad Request: not enough rights to send rich messages to the chat",
+        ),
+        (400, "Bad Request: have no rights to send a message"),
+        (400, "Bad Request: ALLOW_PAYMENT_REQUIRED_5"),
+        (400, "Bad Request: TOPIC_CLOSED"),
+        (400, "Bad Request: TOPIC_DELETED"),
+        (400, "Bad Request: message thread not found"),
+        (400, "Bad Request: message to be replied not found"),
+        (400, "Bad Request: PEER_ID_INVALID"),
+        (400, "Bad Request: CHANNEL_MONOFORUM_UNSUPPORTED"),
+        (400, "Bad Request: USER_BANNED_IN_CHANNEL"),
+        (400, "Bad Request: YOU_BLOCKED_USER"),
+        (400, "Bad Request: SCHEDULE_TOO_MUCH"),
+        (400, "Bad Request: something tellm has never seen"),
+        (401, "Unauthorized"),
+        (403, "Forbidden: bot was blocked by the user"),
+        (403, "Forbidden: bot can't send rich messages"),
+        (409, "Conflict: terminated by other getUpdates request"),
+        (500, "Internal Server Error: can't parse rich message"),
+        (502, "Bad Gateway"),
+    ] {
+        assert_eq!(
+            requests_after_a_refusal(code, description).await,
+            ["sendRichMessage"],
+            "{code} {description}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_the_refused_part_of_a_long_text_goes_out_again() {
+    let first = "a".repeat(31_000);
+    let second = "b".repeat(5_000);
+    let mock = MockTelegram::start_with(|request| {
+        if request.path.ends_with("/sendRichMessage") && body_contains(&request.body, b"bbb") {
+            MockResponse::json_error(400, "Bad Request: MESSAGE_TOO_LONG")
+        } else {
+            MockResponse::json_ok(json!({ "message_id": 2 }))
+        }
+    });
+
+    client(&mock)
+        .send_message(42, &format!("{first}\n{second}"))
+        .await
+        .unwrap();
+
+    let sent: Vec<(String, usize, usize)> = mock
+        .requests()
+        .iter()
+        .map(|request| {
+            let body = request.json_body().to_string();
+            let method = request.path.rsplit('/').next().unwrap().to_string();
+            (
+                method,
+                body.matches("aa").count(),
+                body.matches("bb").count(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            ("sendRichMessage".to_string(), 15_500, 0),
+            ("sendRichMessage".to_string(), 0, 2_500),
+            ("sendMessage".to_string(), 0, 1_950),
+            ("sendMessage".to_string(), 0, 550),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn html_refused_for_its_content_goes_out_as_plain_text() {
+    let mock = MockTelegram::start_with(|request| {
+        if request.path.ends_with("/sendRichMessage") {
+            MockResponse::json_error(404, "Not Found: method not found")
+        } else if request.json_body()["parse_mode"] == "HTML" {
+            MockResponse::json_error(400, "Bad Request: ENTITIES_TOO_LONG")
+        } else {
+            MockResponse::json_ok(json!({ "message_id": 2 }))
+        }
+    });
+
+    client(&mock).send_message(42, "**Hi**").await.unwrap();
+
+    assert_eq!(mock.requests()[2].json_body()["text"], "**Hi**");
+}
+
 #[tokio::test]
 async fn send_chat_action_posts_typing() {
     let mock = MockTelegram::start(vec![MockResponse::json_ok(json!(true))]);

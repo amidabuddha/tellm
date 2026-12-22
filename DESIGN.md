@@ -1166,9 +1166,15 @@ calls a billing API and never fetches prices.
   and a table wider than 20 columns shows as its Markdown. No format shows a
   link preview. The stored history keeps the model's text as written.
 - Delivery: `sendRichMessage` → HTML `sendMessage` → plain text, with
-  chunking at 32000/3900 chars. Fallback triggers ported from the Python
-  implementation's error-marker list apply only on explicit 4xx formatting
-  or method rejections (never on rate limits, timeouts, or 5xx). Choices
+  chunking at 32000/3900 chars. A plainer format follows only a definite
+  refusal it can fix, and only for the refused part: HTTP 404 from an older
+  self-hosted Bot API server without the method, or HTTP 400 whose
+  description names the content (its markup, links, length or blocks). The
+  Bot API server also answers 400 for missing rights, closed topics and
+  unknown chats (`fail_query_with_error` in Client.cpp of
+  github.com/tdlib/telegram-bot-api, checked 2026-12-22), so a 400 that names
+  access, or nothing tellm knows, is final, like 401, 403, 409, rate limits,
+  timeouts and 5xx. Choices
   (the model picker, a group's private or shared marking, the summary
   offer) and reply prompts fall back to plainer text only on explicit HTTP
   400 Bad Request descriptions naming the keyboard, button, markup, or
