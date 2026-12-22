@@ -2138,7 +2138,9 @@ async fn handle_button(
             } else if let Some(note) = kept_choice(chat_id, &action, handles).await {
                 remove_buttons(chat_id, message.message_id, handles).await;
                 (note, false)
-            } else if let Some(note) = outdated_choice(&action) {
+            } else if let Some(note) =
+                outdated_choice(chat_id, &action, message.message_id, handles).await
+            {
                 remove_buttons(chat_id, message.message_id, handles).await;
                 (note, true)
             } else if makes_choice(&action) {
@@ -2261,17 +2263,35 @@ async fn kept_choice(
     }
 }
 
-/// For a button that may no longer stand for what it did when tellm sent it,
-/// how to go on.
-fn outdated_choice(action: &CommandAction) -> Option<String> {
-    match action {
-        // From before the buttons named the fact itself: another fact may
-        // have the number by now.
+/// For a button that no longer stands for what it did when tellm sent it,
+/// how to go on: one that would clear a conversation that went on after its
+/// menu, or a role set after it, and a numbered `/forget` button of an
+/// earlier version, whose number another fact may have by now.
+async fn outdated_choice(
+    chat_id: i64,
+    action: &CommandAction,
+    menu_id: i64,
+    handles: &RuntimeHandles,
+) -> Option<String> {
+    let mut rooms = handles.rooms.lock().await;
+    let room = rooms.get_or_default(chat_id);
+    let (command, loses) = match action {
         CommandAction::Forget { .. } => {
-            Some("This list is out of date. Send /forget for a new one.".to_string())
+            return Some("This list is out of date. Send /forget for a new one.".to_string());
         }
-        _ => None,
-    }
+        CommandAction::SetModel { .. } => ("/model", room.has_conversation()),
+        CommandAction::SetMode {
+            mode: ChatMode::Message,
+        } => ("/mode", room.has_conversation()),
+        CommandAction::SetRole { role: None } => ("/role", true),
+        _ => return None,
+    };
+    (loses && !room.is_current_menu(menu_id)).then(|| {
+        format!(
+            "This menu is from earlier, and this button would clear the chat as it is now. \
+             Send {command} for a new menu."
+        )
+    })
 }
 
 /// Removes the buttons under a message once its choice is made. A failure
@@ -2497,11 +2517,11 @@ async fn handle_command(
             let current = effective.clone();
             let reply = format_model_status(selected, effective, pinned, available.clone());
             if show_picker {
-                handles
+                let sent = handles
                     .telegram
                     .send_model_picker(chat_id, &reply, &available, Some(&current))
-                    .await
-                    .map_err(|error| error.to_string())
+                    .await;
+                note_menu(handles, chat_id, sent).await
             } else {
                 send_command_reply(handles, chat_id, &reply).await
             }
@@ -4428,11 +4448,13 @@ async fn send_room_setup(
         return Ok(());
     }
     match setup.model_keys {
-        Some(model_keys) => handles
-            .telegram
-            .send_model_picker(chat_id, &setup.text, &model_keys, Some(&setup.model_key))
-            .await
-            .map_err(|error| error.to_string())?,
+        Some(model_keys) => {
+            let sent = handles
+                .telegram
+                .send_model_picker(chat_id, &setup.text, &model_keys, Some(&setup.model_key))
+                .await;
+            note_menu(handles, chat_id, sent).await?;
+        }
         None => send_command_reply(handles, chat_id, &setup.text).await?,
     }
     if setup.ask_group {
@@ -4492,11 +4514,11 @@ async fn ask(
         Some(message_id) if chat_id < 0 => Target::reply(chat_id, message_id),
         _ => Target::from(chat_id),
     };
-    handles
+    let sent = handles
         .telegram
         .send_prompt(target, &text, prompt.placeholder(), rows)
-        .await
-        .map_err(|error| error.to_string())
+        .await;
+    note_menu(handles, chat_id, sent).await
 }
 
 /// A command reply with its choices as buttons under it.
@@ -4506,12 +4528,22 @@ async fn send_choices(
     text: &str,
     rows: &[Vec<tellm_telegram::Button>],
 ) -> Result<(), String> {
-    handles
-        .telegram
-        .send_buttons(chat_id, text, rows)
-        .await
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+    let sent = handles.telegram.send_buttons(chat_id, text, rows).await;
+    note_menu(handles, chat_id, sent).await
+}
+
+/// Remembers a menu just sent, if it went out with its buttons, as one for
+/// the chat as it is now (see [`outdated_choice`]).
+async fn note_menu(
+    handles: &RuntimeHandles,
+    chat_id: i64,
+    sent: Result<Option<i64>, TelegramError>,
+) -> Result<(), String> {
+    if let Some(message_id) = sent.map_err(|error| error.to_string())? {
+        let mut rooms = handles.rooms.lock().await;
+        rooms.get_or_default(chat_id).menu_sent(message_id);
+    }
+    Ok(())
 }
 
 fn spawn_typing_indicator(telegram: Telegram, chat_id: i64) -> JoinHandle<()> {
@@ -7262,6 +7294,142 @@ mod tests {
         remove_memory_file(&handles);
     }
 
+    /// A private group with a second model, "other", and a role.
+    async fn group_with_choices(
+        telegram: &MockHttpServer,
+        provider: &MockHttpServer,
+    ) -> RuntimeHandles {
+        let handles = group_handles(telegram, provider, true).await;
+        {
+            let mut config = handles.config.lock().await;
+            let local = config.models["local"].clone();
+            config.models.insert("other".to_string(), local);
+        }
+        let mut rooms = handles.rooms.lock().await;
+        rooms.get_or_default(GROUP).settings.role = Some("You are terse.".to_string());
+        drop(rooms);
+        handles
+    }
+
+    async fn say(handles: &RuntimeHandles, text: &str) {
+        handle_allowed_message(
+            GROUP,
+            group_message(7, text),
+            handles,
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn press_on(handles: &RuntimeHandles, menu_id: i64, command: &str) {
+        let mut press = button_press(7, command);
+        press.message_id = menu_id;
+        handle_allowed_message(GROUP, press, handles, &AtomicBool::new(false))
+            .await
+            .unwrap();
+    }
+
+    /// The room's settings and how many items its conversation has.
+    async fn room_state(handles: &RuntimeHandles) -> (rooms::RoomSettings, usize) {
+        let mut rooms = handles.rooms.lock().await;
+        let room = rooms.get_or_default(GROUP);
+        (room.settings.clone(), room.history.len())
+    }
+
+    #[tokio::test]
+    async fn a_menu_from_before_the_latest_answer_cannot_clear_the_chat() {
+        for (menu, choice, kept) in [
+            ("/model", "/model other", "Keeping other."),
+            ("/mode", "/mode message", "Keeping message mode."),
+            ("/role", "/role clear", "No role is set."),
+        ] {
+            let telegram = telegram_mock_with_offer_ids(30);
+            let provider = MockHttpServer::start(vec![completion("Yes.", 10, 5)]);
+            let handles = group_with_choices(&telegram, &provider).await;
+            say(&handles, menu).await;
+            say(&handles, "Is it raining?").await;
+            let before = room_state(&handles).await;
+            assert_eq!(
+                before.1, 2,
+                "{menu}: the chat has a question and its answer"
+            );
+
+            press_on(&handles, 30, choice).await;
+            press_on(&handles, 30, choice).await;
+
+            assert_eq!(room_state(&handles).await, before, "{menu}");
+            let refused = serde_json::json!({
+                "callback_query_id": "query-7",
+                "text": format!(
+                    "This menu is from earlier, and this button would clear the chat as it is \
+                     now. Send {menu} for a new menu."
+                ),
+                "show_alert": true
+            });
+            assert_eq!(
+                request_bodies(&telegram, "answerCallbackQuery"),
+                [refused.clone(), refused]
+            );
+            assert_eq!(request_bodies(&telegram, "editMessageReplyMarkup").len(), 2);
+
+            // A new menu is for the chat as it is, and works once.
+            say(&handles, menu).await;
+            press_on(&handles, 31, choice).await;
+            let after = room_state(&handles).await;
+            assert_eq!(after.1, 0, "{menu}: the choice clears the chat");
+            assert_ne!(after.0, before.0, "{menu}: the choice is made");
+            press_on(&handles, 31, choice).await;
+            assert_eq!(room_state(&handles).await, after);
+            assert_eq!(
+                request_bodies(&telegram, "answerCallbackQuery")[3]["text"],
+                *kept
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn after_a_restart_an_old_menu_only_works_where_nothing_is_lost() {
+        let telegram = telegram_mock();
+        let provider = MockHttpServer::start(vec![completion("Yes.", 10, 5)]);
+        let handles = group_with_choices(&telegram, &provider).await;
+
+        press_on(&handles, 7, "/model other").await;
+        let (settings, _) = room_state(&handles).await;
+        assert_eq!(settings.model_key.as_deref(), Some("other"));
+
+        press_on(&handles, 7, "/role clear").await;
+        assert!(
+            room_state(&handles).await.0.role.is_some(),
+            "the menu may have shown another role"
+        );
+
+        say(&handles, "Is it raining?").await;
+        press_on(&handles, 7, "/model local").await;
+        let (settings, items) = room_state(&handles).await;
+        assert_eq!((settings.model_key.as_deref(), items), (Some("other"), 2));
+    }
+
+    #[tokio::test]
+    async fn a_press_waiting_behind_a_question_cannot_clear_its_answer() {
+        let telegram = telegram_mock_with_offer_ids(30);
+        let provider = MockHttpServer::start(vec![completion("Yes.", 10, 5)]);
+        let handles = group_with_choices(&telegram, &provider).await;
+        say(&handles, "/model").await;
+        let mut dispatchers = BTreeMap::new();
+
+        // Both are queued before the chat's worker gets to run.
+        let question = group_message(7, "Is it raining?");
+        send_to_chat_worker(GROUP, question, &handles, &mut dispatchers);
+        let press = raw_press("/model other", Some(&["/model local", "/model other"]));
+        handle_button_press(press, &handles, &mut dispatchers).await;
+
+        assert_eq!(answers(&telegram, 1).await[0]["show_alert"], true);
+        stop_chat_workers(dispatchers, &handles.workers).await;
+        let (settings, items) = room_state(&handles).await;
+        assert_eq!((settings.model_key, items), (None, 2));
+    }
+
     #[tokio::test]
     async fn bare_commands_offer_their_choices_and_the_checked_one_keeps_it() {
         let telegram = MockHttpServer::start(
@@ -7363,11 +7531,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_bare_role_asks_for_the_role_and_a_reply_sets_it() {
-        let telegram = MockHttpServer::start(
-            (0..20)
-                .map(|_| MockResponse::json(200, serde_json::json!({ "ok": true, "result": true })))
-                .collect(),
-        );
+        let telegram = telegram_mock();
         let provider = MockHttpServer::start(Vec::new());
         let handles = group_handles(&telegram, &provider, true).await;
         let cancelled = AtomicBool::new(false);

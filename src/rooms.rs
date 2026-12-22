@@ -106,6 +106,11 @@ pub struct RoomState {
     /// Whether tellm has offered to summarize the current conversation,
     /// which it does once, when the conversation reaches its budget.
     pub summary_offer: SummaryOffer,
+    /// The menus sent since the conversation last changed, by message id.
+    /// Their buttons were pressed for the conversation as it still is; an
+    /// older menu stays in the chat, where a button that clears the
+    /// conversation is easily pressed by mistake.
+    current_menus: Vec<i64>,
     history_turns: VecDeque<HistoryTurn>,
     generation: u64,
 }
@@ -163,9 +168,26 @@ impl RoomState {
             context_tokens: None,
             context_at_least: false,
             summary_offer: SummaryOffer::NotMade,
+            current_menus: Vec::new(),
             history_turns: VecDeque::new(),
             generation: 0,
         }
+    }
+
+    /// Whether clearing the chat would lose anything the model goes by.
+    pub fn has_conversation(&self) -> bool {
+        !self.history.is_empty() || self.summary.is_some()
+    }
+
+    /// Remembers that `message_id` is a menu for the conversation as it is.
+    pub fn menu_sent(&mut self, message_id: i64) {
+        self.current_menus.push(message_id);
+    }
+
+    /// Whether the conversation is still what it was when the menu was sent.
+    /// Menus from before a restart are not known.
+    pub fn is_current_menu(&self, message_id: i64) -> bool {
+        self.current_menus.contains(&message_id)
     }
 
     /// Changes whenever pending provider work must no longer affect this room.
@@ -199,6 +221,7 @@ impl RoomState {
     }
 
     pub fn append_turn(&mut self, wire_format: WireFormat, turn_items: Vec<Value>) {
+        self.current_menus.clear();
         if self.wire_format != Some(wire_format) {
             self.wire_format = Some(wire_format);
             self.invalidate_history();
@@ -226,6 +249,7 @@ impl RoomState {
         self.context_tokens = None;
         self.context_at_least = false;
         self.summary_offer = SummaryOffer::NotMade;
+        self.current_menus.clear();
     }
 
     /// Records the conversation's size after a committed reply, from the
@@ -1419,6 +1443,35 @@ mod tests {
         assert!(!file(&settings).contains("memory"));
         settings.memory = Some(false);
         assert!(file(&settings).contains("memory = false"));
+    }
+
+    #[test]
+    fn a_menu_is_current_until_the_conversation_changes() {
+        let mut room = RoomState::new(RoomSettings::default());
+        assert!(!room.has_conversation());
+        room.append_turn(
+            WireFormat::Compat,
+            vec![serde_json::json!({ "role": "user" })],
+        );
+        assert!(room.has_conversation());
+
+        room.menu_sent(30);
+        room.menu_sent(31);
+        assert!(room.is_current_menu(30) && room.is_current_menu(31));
+        assert!(!room.is_current_menu(29), "from before a restart");
+
+        room.append_turn(
+            WireFormat::Compat,
+            vec![serde_json::json!({ "role": "user" })],
+        );
+        assert!(!room.is_current_menu(30) && !room.is_current_menu(31));
+
+        room.menu_sent(32);
+        room.reset_history();
+        assert!(!room.is_current_menu(32));
+        assert!(!room.has_conversation());
+        room.summary = Some("- Notes".to_string());
+        assert!(room.has_conversation(), "a carried summary can be lost too");
     }
 
     #[test]

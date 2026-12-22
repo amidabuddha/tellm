@@ -123,10 +123,11 @@ All direct, with no middleware.
 ## Commands
 
 The "/" menu and `/help` list only what applies in that chat and to you.
-"Owner" marks commands only owners can use. The menu sends a command
-without arguments; then `/model`, `/mode`, `/reasoning`, `/cost`, `/memory`,
-`/forget` and `/group` answer with buttons for their choices. Tap the
-checked one to keep it. `/role`, `/remember`, `/allow` and `/deny` ask
+"Owner" marks commands only owners can use. The menu sends a command without
+arguments; then `/model`, `/mode`, `/reasoning`, `/cost`, `/memory`, `/forget`
+and `/group` answer with buttons for their choices. Tap the checked one to
+keep it. A menu from before your latest answer can't clear the chat: send the
+command again for a new one. `/role`, `/remember`, `/allow` and `/deny` ask
 for their text instead: reply to the question to answer it.
 
 | Command | Does |

@@ -895,14 +895,14 @@ impl Telegram {
     /// placeholder and can't single anyone out; if Telegram refuses that,
     /// the prompt goes out without its buttons. If it refuses the prompt
     /// too, the text goes out as a normal message, which can still be
-    /// replied to.
+    /// replied to. Returns the message's id when it carries the buttons.
     pub async fn send_prompt(
         &self,
         target: impl Into<Target>,
         text: &str,
         placeholder: &str,
         rows: &[Vec<Button>],
-    ) -> Result<(), TelegramError> {
+    ) -> Result<Option<i64>, TelegramError> {
         let target = target.into();
         // Checked 2026-11-29 against core.telegram.org/bots/api#forcereply,
         // #inlinekeyboardmarkup (force_reply, added in Bot API 10.3) and
@@ -936,7 +936,10 @@ impl Telegram {
                 })
                 .await;
             match sent {
-                Ok(_) => return Ok(()),
+                Ok(message) => {
+                    let has_buttons = payload["reply_markup"].get("inline_keyboard").is_some();
+                    return Ok(message["message_id"].as_i64().filter(|_| has_buttons));
+                }
                 Err(error) if should_fallback_from_markup_error(&error) => log::warn!(
                     target: "tellm::telegram",
                     "reply prompt refused; trying a plainer one error=\"{error}\""
@@ -944,25 +947,26 @@ impl Telegram {
                 Err(error) => return Err(error),
             }
         }
-        self.send_message(target, text).await
+        self.send_message(target, text).await?;
+        Ok(None)
     }
 
     /// Send a model picker: a button per model, two to a row, each standing
     /// for `/model KEY`, with the room's current model checked. A key too
-    /// long for a button's data is left out.
+    /// long for a button's data is left out. Returns what
+    /// [`Self::send_buttons`] does.
     pub async fn send_model_picker(
         &self,
         target: impl Into<Target>,
         text: &str,
         model_keys: &[String],
         current: Option<&str>,
-    ) -> Result<(), TelegramError> {
+    ) -> Result<Option<i64>, TelegramError> {
         let rows = model_picker_rows(model_keys, current);
         if rows.is_empty() {
             return Err(TelegramError::EmptyModelPicker);
         }
-        self.send_buttons(target, text, &rows).await?;
-        Ok(())
+        self.send_buttons(target, text, &rows).await
     }
 
     /// Replace the buttons under one of the bot's messages; no rows removes

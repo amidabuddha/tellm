@@ -1113,11 +1113,18 @@ calls a billing API and never fetches prices.
   dialog. A choice that changes something removes the message's buttons, which
   would be stale, and replies as the command does. Pressing the checked choice
   (a model, a mode or a reasoning level) keeps it: the buttons go away and
-  only the presser sees a brief "Keeping …". A press in a chat that isn't
-  approved, or of a button the message doesn't show (any more), gets "This
-  button no longer works." The model picker has a button per model, two to a
-  row, the current model checked; a key too long for the callback data is left
-  out.
+  only the presser sees a brief "Keeping …". A menu stays in the chat, so a
+  button that would clear the conversation (another model, message mode,
+  "Clear role") works only on a menu sent since the conversation last changed;
+  the room keeps the ids of those menus in memory. On an older menu, or one
+  from before a restart, it is refused with the command that brings a new one,
+  and the old buttons go away. With no conversation and no carried summary
+  there is nothing to lose, so the model and mode buttons still work; "Clear
+  role" doesn't, since another role may be set by then. A press in a chat that
+  isn't approved, or of a button the message doesn't show (any more), gets
+  "This button no longer works." The model picker has a button per model, two
+  to a row, the current model checked; a key too long for the callback data is
+  left out.
 - Choices for bare commands: Telegram's command menu, and the `/command` links
   in a message, send a command without arguments, and the Bot API offers no
   way to put a command into the input field for editing instead (checked
