@@ -60,8 +60,8 @@ pub(crate) fn research_model_for(
 }
 
 /// `fresh_memory` is what a conversation starting now would get. It is used
-/// only when this request sends no history; a running conversation keeps the
-/// memory it started with.
+/// only when this request starts one, with no history or with the turns a
+/// summary kept; a running conversation keeps the memory it started with.
 pub(crate) fn prepare_chat_request(
     room: &mut RoomState,
     model_config: ModelConfig,
@@ -72,7 +72,8 @@ pub(crate) fn prepare_chat_request(
     let start = room.begin_turn(model_config.wire_format);
     let reset_notice = reset_notice(start.reset);
     let mut request = chat_request_from_room(room, &model_config, researcher.is_some(), input);
-    let (memory, memory_notice) = if request.history.is_empty() {
+    let starts = request.history.is_empty() || room.awaits_first_turn;
+    let (memory, memory_notice) = if starts {
         (fresh_memory.prompt, fresh_memory.notice)
     } else {
         (room.memory.clone(), None)
@@ -233,7 +234,7 @@ fn temporary_plan_error(message: &str) -> bool {
 /// error can still surface per-message; suggest the off switch. A reply that
 /// used its whole output limit on thinking gets the two settings that help:
 /// less thinking, or a higher limit. A chat the model can no longer take in
-/// gets `/summary`, which can leave the oldest turns out.
+/// gets `/summary`, which sends it in parts that fit.
 pub(crate) fn provider_error_reply(error: &TurnError) -> String {
     let message = error.message.as_str();
     if error.usage_limit {
@@ -859,6 +860,8 @@ fn missing_provider_secret_error(secret_name: &str) -> String {
 mod tests {
     use std::collections::BTreeMap;
 
+    use tellm_core::shared;
+
     use super::*;
     use crate::rooms::RoomSettings;
 
@@ -1437,7 +1440,16 @@ mod tests {
             role: Some("Be brief.".to_string()),
             ..RoomSettings::default()
         });
-        room.continue_from_summary("Moving in May.".to_string());
+        // Two turns, of which the summary keeps the newer one.
+        for turn in 1..=2 {
+            room.append_turn(
+                WireFormat::Responses,
+                vec![serde_json::json!({"turn": turn})],
+            );
+        }
+        room.memory = Some("Facts v0".to_string());
+        room.condense(1, "Moving in May.".to_string());
+        room.start_from_summary(ModelAuth::ApiKey, 150_000);
         let expected = "Be brief.\n\nFacts v1\n\n\
             Summary of the earlier part of this conversation:\nMoving in May.";
 
@@ -1449,7 +1461,11 @@ mod tests {
             fresh("Facts v1", None),
         );
         assert_eq!(first.request.system.as_deref(), Some(expected));
-        room.append_turn(WireFormat::Responses, vec![serde_json::json!({"turn": 1})]);
+        assert_eq!(
+            first.request.history,
+            shared(vec![serde_json::json!({"turn": 2})])
+        );
+        room.append_turn(WireFormat::Responses, vec![serde_json::json!({"turn": 3})]);
         room.memory = first.memory;
 
         let later = prepare_chat_request(

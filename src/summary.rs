@@ -1,13 +1,14 @@
 //! Carrying a conversation into a new one as a summary: `/summary`, or its
 //! button under tellm's offer once a chat reaches its budget, asks the
-//! room's model to summarize the chat, then starts a new conversation whose
-//! system prompt holds the summary. tellm never summarizes on its own: each
-//! summary is one more request over the whole conversation.
+//! room's model for notes on the older part of the chat, then starts a new
+//! conversation whose system prompt holds the notes and whose history is the
+//! newest turns, unchanged. tellm never summarizes on its own: each summary
+//! sends the older part of the conversation once more.
 //!
 //! The summary request is an ordinary turn of the conversation: same model,
-//! system prompt, tools and effort, and the full history. Only the user
-//! message differs, so the provider can serve everything before it from its
-//! prompt cache.
+//! system prompt, tools and effort, and its history from the start. Only the
+//! user message differs, so the provider can serve everything before it from
+//! its prompt cache.
 
 use crate::cost::format_tokens;
 use crate::rooms::MAX_HISTORY_BYTES;
@@ -50,7 +51,7 @@ pub enum Trigger {
 impl Trigger {
     fn offer_parts(self) -> (String, &'static str, String) {
         let cap = MAX_HISTORY_BYTES / (1024 * 1024);
-        let files_note = " Files and pictures carry over only as what the notes say about them.";
+        let files_note = " Files and pictures in the older part carry over only as what the notes say about them.";
         let prune_note = format!(
             "stay in this chat; before your next message I drop its oldest turns \
              to get back under {cap} MiB."
@@ -93,8 +94,8 @@ impl Trigger {
         let (reached, summarized, kept) = self.offer_parts();
         format!(
             "{reached}\n\n\
-             Summarize: one more request over the whole chat writes notes, and a new chat \
-             continues from them.{summarized}\n\
+             Summarize: sends the older part once more to turn it into notes. A new chat \
+             continues from them and your latest messages, word for word.{summarized}\n\
              New chat: start fresh, at no cost.\n\
              Keep going: {kept} I won't ask again in this chat."
         )
@@ -109,8 +110,8 @@ impl Trigger {
         let (reached, summarized, kept) = self.offer_parts();
         format!(
             "{reached}\n\n\
-             /summary: one more request over the whole chat writes notes, and a new chat \
-             continues from them.{summarized}\n\
+             /summary: sends the older part once more to turn it into notes. A new chat \
+             continues from them and your latest messages, word for word.{summarized}\n\
              /new: start fresh, at no cost.\n\
              Keep going: {kept} Just send your next message; I won't ask again in this chat."
         )
@@ -155,23 +156,46 @@ pub fn prompt_block(summary: &str) -> String {
     format!("{PROMPT_HEADER}\n{summary}")
 }
 
-/// How many turns the next summary request sends after the provider said
-/// `sent` turns are over the model's context window: the older half is left
-/// out. `None` once a single turn was too much, since nothing is left to cut.
-pub fn fewer_turns(sent: usize) -> Option<usize> {
-    (sent > 1).then(|| sent - sent / 2)
+/// The most requests one summary takes. A second one goes on where the
+/// first one stopped, so nothing is sent twice.
+pub const MAX_REQUESTS: usize = 2;
+
+/// How many of the oldest turns one summary request takes in, given the
+/// conversation's size after each of them. The notes, and any thinking
+/// before them, share the model's context window with the input. So at a
+/// known `limit` the request leaves a sixteenth of it free, or 4,000 tokens
+/// (a quarter of a small one) if that is more. A first turn that is too
+/// large for that goes alone.
+pub fn turns_that_fit(sizes: &[u64], limit: Option<u64>) -> usize {
+    let Some(limit) = limit else {
+        return sizes.len();
+    };
+    let room = (limit / 16).max(4_000.min(limit / 4));
+    let fitting = sizes.iter().take_while(|size| **size <= limit - room);
+    fitting.count().max(1).min(sizes.len())
 }
 
-/// What the chat gets once the summary has been carried over. `left_out`
-/// counts the oldest turns that had to stay out of the summary request.
-pub fn carried_reply(summary: &str, left_out: usize) -> String {
-    if left_out == 0 {
-        return format!("Summary carried into a new chat:\n\n{summary}");
-    }
+/// What the chat gets once the summary has been carried over. `kept` counts
+/// the newest turns, which the new chat has as they were.
+pub fn carried_reply(notes: &str, kept: usize) -> String {
+    let kept = match kept {
+        0 => String::new(),
+        1 => ", which keeps the latest exchange word for word".to_string(),
+        count => format!(", which keeps the latest {count} exchanges word for word"),
+    };
+    format!("Summary carried into a new chat{kept}:\n\n{notes}")
+}
+
+/// What the chat gets when its first part is summarized and the request for
+/// the next one failed. The notes are in place already, and `/summary` goes
+/// on after them.
+pub fn partly_done_reply(notes: &str, error: &str) -> String {
     format!(
-        "Summary carried into a new chat. The oldest {} didn't fit the model's context window, \
-         so the summary leaves them out:\n\n{summary}",
-        turns(left_out)
+        "Only the oldest part of this chat is summarized so far; everything after it stays \
+         word for word. Running /summary again goes on from there with a new request that may \
+         incur another charge or use more plan quota.\n\
+         The last request failed: {error}\n\n\
+         Notes so far:\n\n{notes}"
     )
 }
 
@@ -257,9 +281,22 @@ mod tests {
             "Summary carried into a new chat:\n\nNotes."
         );
         assert_eq!(
+            carried_reply("Notes.", 1),
+            "Summary carried into a new chat, which keeps the latest exchange word for word:\n\n\
+             Notes."
+        );
+        assert_eq!(
             carried_reply("Notes.", 3),
-            "Summary carried into a new chat. The oldest 3 turns didn't fit the model's \
-             context window, so the summary leaves them out:\n\nNotes."
+            "Summary carried into a new chat, which keeps the latest 3 exchanges word for \
+             word:\n\nNotes."
+        );
+        assert_eq!(
+            partly_done_reply("Notes.", "api error 500: boom"),
+            "Only the oldest part of this chat is summarized so far; everything after it stays \
+             word for word. Running /summary again goes on from there with a new request that \
+             may incur another charge or use more plan quota.\n\
+             The last request failed: api error 500: boom\n\n\
+             Notes so far:\n\nNotes."
         );
         assert_eq!(
             failed_reply("api error 500: boom"),
@@ -300,25 +337,25 @@ mod tests {
         assert_eq!(
             Trigger::TokenBudget(CONTEXT_SUMMARY_TOKENS).offer(),
             "This chat reached 150k tokens, so each reply now sends all of it again.\n\n\
-             Summarize: one more request over the whole chat writes notes, and a new chat \
-             continues from them.\n\
+             Summarize: sends the older part once more to turn it into notes. A new chat \
+             continues from them and your latest messages, word for word.\n\
              New chat: start fresh, at no cost.\n\
              Keep going: stay in this chat. I won't ask again in this chat."
         );
         assert_eq!(
             Trigger::TokenBudget(24_000).offer(),
             "This chat reached 24k tokens, so each reply now sends all of it again.\n\n\
-             Summarize: one more request over the whole chat writes notes, and a new chat \
-             continues from them.\n\
+             Summarize: sends the older part once more to turn it into notes. A new chat \
+             continues from them and your latest messages, word for word.\n\
              New chat: start fresh, at no cost.\n\
              Keep going: stay in this chat. I won't ask again in this chat."
         );
         assert_eq!(
             Trigger::HistoryBytes.offer(),
             "This chat's history reached 4 MiB, mostly files and pictures.\n\n\
-             Summarize: one more request over the whole chat writes notes, and a new chat \
-             continues from them. Files and pictures carry over only as what the notes say \
-             about them.\n\
+             Summarize: sends the older part once more to turn it into notes. A new chat \
+             continues from them and your latest messages, word for word. Files and pictures in the \
+             older part carry over only as what the notes say about them.\n\
              New chat: start fresh, at no cost.\n\
              Keep going: stay in this chat; before your next message I drop its oldest turns \
              to get back under 4 MiB. I won't ask again in this chat."
@@ -326,8 +363,8 @@ mod tests {
         assert_eq!(
             Trigger::TokenBudget(CONTEXT_SUMMARY_TOKENS).offer_fallback(),
             "This chat reached 150k tokens, so each reply now sends all of it again.\n\n\
-             /summary: one more request over the whole chat writes notes, and a new chat \
-             continues from them.\n\
+             /summary: sends the older part once more to turn it into notes. A new chat \
+             continues from them and your latest messages, word for word.\n\
              /new: start fresh, at no cost.\n\
              Keep going: stay in this chat. Just send your next message; I won't ask again in \
              this chat."
@@ -335,9 +372,9 @@ mod tests {
         assert_eq!(
             Trigger::HistoryBytes.offer_fallback(),
             "This chat's history reached 4 MiB, mostly files and pictures.\n\n\
-             /summary: one more request over the whole chat writes notes, and a new chat \
-             continues from them. Files and pictures carry over only as what the notes say \
-             about them.\n\
+             /summary: sends the older part once more to turn it into notes. A new chat \
+             continues from them and your latest messages, word for word. Files and pictures in the \
+             older part carry over only as what the notes say about them.\n\
              /new: start fresh, at no cost.\n\
              Keep going: stay in this chat; before your next message I drop its oldest turns \
              to get back under 4 MiB. Just send your next message; I won't ask again in this \
@@ -347,9 +384,9 @@ mod tests {
             Trigger::Both(CONTEXT_SUMMARY_TOKENS).offer(),
             "This chat reached 150k tokens (each reply now sends all of it again) and its \
              history reached 4 MiB, mostly files and pictures.\n\n\
-             Summarize: one more request over the whole chat writes notes, and a new chat \
-             continues from them. Files and pictures carry over only as what the notes say \
-             about them.\n\
+             Summarize: sends the older part once more to turn it into notes. A new chat \
+             continues from them and your latest messages, word for word. Files and pictures in the \
+             older part carry over only as what the notes say about them.\n\
              New chat: start fresh, at no cost.\n\
              Keep going: stay in this chat; before your next message I drop its oldest turns \
              to get back under 4 MiB. I won't ask again in this chat."
@@ -358,9 +395,9 @@ mod tests {
             Trigger::Both(200_000).offer_fallback(),
             "This chat reached 200k tokens (each reply now sends all of it again) and its \
              history reached 4 MiB, mostly files and pictures.\n\n\
-             /summary: one more request over the whole chat writes notes, and a new chat \
-             continues from them. Files and pictures carry over only as what the notes say \
-             about them.\n\
+             /summary: sends the older part once more to turn it into notes. A new chat \
+             continues from them and your latest messages, word for word. Files and pictures in the \
+             older part carry over only as what the notes say about them.\n\
              /new: start fresh, at no cost.\n\
              Keep going: stay in this chat; before your next message I drop its oldest turns \
              to get back under 4 MiB. Just send your next message; I won't ask again in this \
@@ -369,16 +406,16 @@ mod tests {
     }
 
     #[test]
-    fn each_retry_leaves_the_older_half_out_until_one_turn_is_left() {
-        let mut sent = 5;
-        let mut sequence = vec![sent];
-        while let Some(next) = fewer_turns(sent) {
-            sent = next;
-            sequence.push(sent);
-        }
-        assert_eq!(sequence, vec![5, 3, 2, 1]);
-        assert_eq!(fewer_turns(2), Some(1));
-        assert_eq!(fewer_turns(1), None);
-        assert_eq!(fewer_turns(0), None);
+    fn a_request_at_the_limit_leaves_room_for_the_notes() {
+        let sizes = [200_000, 400_000, 600_000, 940_000, 970_000];
+        assert_eq!(turns_that_fit(&sizes, None), 5, "no limit is known");
+        assert_eq!(turns_that_fit(&sizes, Some(1_000_000)), 3);
+        assert_eq!(turns_that_fit(&sizes, Some(1_100_000)), 5);
+        // 4,000 tokens in a window of 32k, a quarter in one of 4k.
+        assert_eq!(turns_that_fit(&[20_000, 28_000, 28_001], Some(32_000)), 2);
+        assert_eq!(turns_that_fit(&[1_000, 3_000, 3_001], Some(4_000)), 2);
+        // What can't be split goes alone, even without that room.
+        assert_eq!(turns_that_fit(&[990_000, 995_000], Some(1_000_000)), 1);
+        assert_eq!(turns_that_fit(&[], Some(1_000_000)), 0);
     }
 }

@@ -90,11 +90,18 @@ pub struct RoomState {
     /// until the conversation ends, so the system prompt never changes under
     /// replayed provider state and prompt caching keeps working.
     pub memory: Option<String>,
-    /// The summary of an earlier conversation that the current one carries
-    /// (`/summary`). It is set when that conversation ends and stays
-    /// until this one does, so it keeps the system prompt byte-stable the
-    /// same way `memory` does.
+    /// The notes that stand for everything before the stored turns
+    /// (`/summary`). They stay until the conversation ends or is summarized
+    /// again, so they keep the system prompt byte-stable the same way
+    /// `memory` does.
     pub summary: Option<String>,
+    /// Whether the next turn starts a conversation although turns before it
+    /// are kept: those that a summary left word for word. It gets the memory
+    /// of a new conversation.
+    pub awaits_first_turn: bool,
+    /// Whether the conversation is about as large as its model takes: the
+    /// provider refused more, or had no room to finish a summary of it.
+    pub at_limit: bool,
     /// The conversation's size in tokens as of its latest committed reply:
     /// everything that reply's request sent, plus what it wrote, as the
     /// provider reported it. `None` when the provider reported no usage, in
@@ -135,6 +142,20 @@ pub enum SummaryOffer {
 struct HistoryTurn {
     item_count: usize,
     approx_bytes: usize,
+    /// The conversation's size in tokens after this turn: as its reply
+    /// measured it or, for a turn that a summary kept, what is left of that.
+    /// `None` when the reply couldn't measure it.
+    size_after: Option<u64>,
+}
+
+/// A conversation's size after each of its turns, oldest first (see
+/// [`RoomState::sizes`]).
+#[derive(Debug, PartialEq, Eq)]
+struct Sizes {
+    after: Vec<u64>,
+    /// `false` when no reply has measured the conversation: the sizes are
+    /// then bytes, which only compare with each other.
+    in_tokens: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +187,8 @@ impl RoomState {
             cost: ChatCost::default(),
             memory: None,
             summary: None,
+            awaits_first_turn: false,
+            at_limit: false,
             context_tokens: None,
             context_at_least: false,
             summary_offer: SummaryOffer::NotMade,
@@ -223,6 +246,7 @@ impl RoomState {
 
     pub fn append_turn(&mut self, wire_format: WireFormat, turn_items: Vec<Value>) {
         self.current_menus.clear();
+        self.awaits_first_turn = false;
         if self.wire_format != Some(wire_format) {
             self.wire_format = Some(wire_format);
             self.invalidate_history();
@@ -247,6 +271,8 @@ impl RoomState {
         self.cost = ChatCost::default();
         self.memory = None;
         self.summary = None;
+        self.awaits_first_turn = false;
+        self.at_limit = false;
         self.context_tokens = None;
         self.context_at_least = false;
         self.summary_offer = SummaryOffer::NotMade;
@@ -271,6 +297,10 @@ impl RoomState {
             usage => {
                 self.context_tokens = usage.map(Usage::context_size);
                 self.context_at_least = false;
+                if let Some(turn) = self.history_turns.back_mut() {
+                    // Some servers report zeros instead of no usage.
+                    turn.size_after = self.context_tokens.filter(|size| *size > 0);
+                }
             }
         }
     }
@@ -298,13 +328,21 @@ impl RoomState {
         {
             return None;
         }
+        self.budget_reached(self.context_tokens, auth, summary_tokens)
+    }
+
+    /// Which limit a conversation of `tokens` has reached.
+    fn budget_reached(
+        &self,
+        tokens: Option<u64>,
+        auth: ModelAuth,
+        summary_tokens: u64,
+    ) -> Option<summary::Trigger> {
         // The token budget protects against rising API bills or a smaller
         // loaded context window. Plan usage is illustrative, but the memory
         // cap applies to every route.
-        let over_tokens = auth != ModelAuth::ChatGpt
-            && self
-                .context_tokens
-                .is_some_and(|tokens| tokens >= summary_tokens);
+        let over_tokens =
+            auth != ModelAuth::ChatGpt && tokens.is_some_and(|tokens| tokens >= summary_tokens);
         let over_bytes = self.history_bytes() > MAX_HISTORY_BYTES;
         match (over_tokens, over_bytes) {
             (true, true) => Some(summary::Trigger::Both(summary_tokens)),
@@ -321,40 +359,157 @@ impl RoomState {
     /// history, so their wire-format crate decides what is still replayable.
     pub fn prune_to_byte_cap(&mut self) -> usize {
         let turns_before = self.history_turns.len();
-        let mut pruned = false;
-        while self.history_bytes() > MAX_HISTORY_BYTES {
-            let Some(oldest) = self.history_turns.pop_front() else {
-                break;
-            };
-            self.history.drain(..oldest.item_count);
-            pruned = true;
-        }
-        if pruned {
-            self.history_prefix_changed();
+        let mut bytes = self.history_bytes();
+        let over = self
+            .history_turns
+            .iter()
+            .take_while(|turn| {
+                let over = bytes > MAX_HISTORY_BYTES;
+                bytes = bytes.saturating_sub(turn.approx_bytes);
+                over
+            })
+            .count();
+        if over > 0 {
+            self.drop_oldest(over);
         }
         turns_before - self.history_turns.len()
     }
 
-    /// The conversation's turns, for a request that may have to leave the
-    /// oldest ones out.
-    pub fn turn_history(&self) -> TurnHistory {
-        let mut items = self.history.iter();
-        TurnHistory {
-            wire_format: self.wire_format,
-            turns: self
-                .history_turns
-                .iter()
-                .map(|turn| items.by_ref().take(turn.item_count).cloned().collect())
-                .collect(),
-        }
+    pub fn turn_count(&self) -> usize {
+        self.history_turns.len()
     }
 
-    /// Starts a new conversation that carries `summary` of the one ending
-    /// now. Like [`Self::reset_history`], it drops the history, its cost and
-    /// its memory.
-    pub fn continue_from_summary(&mut self, summary: String) {
-        self.reset_history();
-        self.summary = Some(summary);
+    /// The items of the oldest `count` turns, as every request so far sent
+    /// them.
+    pub fn oldest_turns(&self, count: usize) -> Vec<Arc<Value>> {
+        let items = self.history_turns.iter().take(count);
+        let items = items.map(|turn| turn.item_count).sum();
+        self.history[..items].to_vec()
+    }
+
+    /// How many of the newest turns a summary leaves word for word: as many
+    /// as fit in a quarter of the conversation.
+    pub fn kept_by_summary(&self) -> usize {
+        let sizes = self.sizes().after;
+        let total = sizes.last().copied().unwrap_or(0);
+        sizes
+            .iter()
+            .rev()
+            .skip(1)
+            .take_while(|before| total - **before <= total / 4)
+            .count()
+    }
+
+    /// How many of the oldest turns the next summary request takes in when
+    /// the newest `keep` stay: all of the others, or as many as leave room
+    /// for the notes in a conversation at its model's limit.
+    pub fn next_summary_part(&self, keep: usize) -> usize {
+        let sizes = self.sizes().after;
+        let limit = sizes.last().copied().filter(|_| self.at_limit);
+        let older = sizes.len().saturating_sub(keep);
+        summary::turns_that_fit(&sizes[..older], limit)
+    }
+
+    /// Puts `notes` in the place of the oldest `turns` turns and of any
+    /// earlier summary. The turns after them stay.
+    pub fn condense(&mut self, turns: usize, notes: String) {
+        self.summary = Some(notes);
+        self.drop_oldest(turns);
+        self.at_limit = false;
+        self.context_tokens = None;
+        self.context_at_least = false;
+        self.current_menus.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Starts a new conversation from what [`Self::condense`] left: the notes
+    /// and the turns after them. Its cost and its memory start over. One that
+    /// starts at its budget isn't offered another summary.
+    pub fn start_from_summary(&mut self, auth: ModelAuth, summary_tokens: u64) {
+        let sizes = self.sizes();
+        let size = sizes.after.last().copied().filter(|_| sizes.in_tokens);
+        let starts_over_budget = self.budget_reached(size, auth, summary_tokens).is_some();
+        self.cost = ChatCost::default();
+        self.memory = None;
+        self.awaits_first_turn = true;
+        self.summary_offer = if starts_over_budget {
+            SummaryOffer::Closed
+        } else {
+            SummaryOffer::NotMade
+        };
+    }
+
+    /// The conversation's size after each turn, in tokens. A turn whose reply
+    /// couldn't measure it gets its share, by bytes, of what the next one
+    /// measured; after the last measurement a byte counts as much as before
+    /// it. No size is above a later one, since a provider may stop counting
+    /// thinking that an earlier reply still included.
+    fn sizes(&self) -> Sizes {
+        let mut total = 0;
+        let bytes = self.history_turns.iter().map(|turn| {
+            total += turn.approx_bytes as u64;
+            total
+        });
+        let bytes = bytes.collect::<Vec<_>>();
+        let measured = self.history_turns.iter().map(|turn| turn.size_after);
+        let mut measured = measured.collect::<Vec<_>>();
+        let in_tokens = measured.iter().any(Option::is_some);
+        let mut later = u64::MAX;
+        for size in measured.iter_mut().rev().flatten() {
+            later = later.min(*size);
+            *size = later;
+        }
+
+        let share = |amount: u64, part: u64, whole: u64| {
+            (u128::from(amount) * u128::from(part) / u128::from(whole.max(1))) as u64
+        };
+        let mut last = (0, 0);
+        let mut after = Vec::with_capacity(bytes.len());
+        for (index, &reached) in bytes.iter().enumerate() {
+            let (last_bytes, last_size) = last;
+            let next = measured[index..].iter().position(Option::is_some);
+            let next = next.map(|ahead| index + ahead);
+            let size = match next.and_then(|next| Some((bytes[next], measured[next]?))) {
+                Some((next_bytes, next_size)) => {
+                    let grown = next_size - last_size;
+                    last_size + share(grown, reached - last_bytes, next_bytes - last_bytes)
+                }
+                None if in_tokens => last_size + share(last_size, reached - last_bytes, last_bytes),
+                None => reached,
+            };
+            if measured[index].is_some() {
+                last = (reached, size);
+            }
+            after.push(size);
+        }
+        Sizes { after, in_tokens }
+    }
+
+    /// About how many tokens the system prompt takes: at least three bytes
+    /// make one in any language.
+    fn prompt_tokens(&self) -> u64 {
+        [&self.settings.role, &self.memory, &self.summary]
+            .into_iter()
+            .flatten()
+            .map(|text| text.len() as u64 / 3 + 1)
+            .sum()
+    }
+
+    /// Drops the oldest `count` turns. The kept ones then follow a different
+    /// history, and their sizes start from the system prompt.
+    fn drop_oldest(&mut self, count: usize) {
+        let sizes = self.sizes();
+        let prompt = self.prompt_tokens();
+        let dropped = count.checked_sub(1).map_or(0, |last| sizes.after[last]);
+        let items = self.history_turns.drain(..count);
+        let items: usize = items.map(|turn| turn.item_count).sum();
+        self.history.drain(..items);
+        if sizes.in_tokens {
+            for (turn, size) in self.history_turns.iter_mut().zip(&sizes.after[count..]) {
+                turn.size_after = Some(prompt + (size - dropped));
+            }
+        }
+        self.history_prefix_changed();
     }
 
     /// Apply a `/websearch` change. The tool list precedes the whole
@@ -421,21 +576,22 @@ impl RoomState {
     /// summarized into a new one instead of losing its beginning, which would
     /// change the prefix every provider caches.
     fn push_turn(&mut self, turn_items: Vec<Value>) {
-        self.store_turn(shared(turn_items));
+        self.store_turn(shared(turn_items), None);
     }
 
-    fn store_turn(&mut self, turn_items: Vec<Arc<Value>>) {
+    fn store_turn(&mut self, turn_items: Vec<Arc<Value>>, size_after: Option<u64>) {
         let turn = HistoryTurn {
             item_count: turn_items.len(),
             approx_bytes: turn_items.iter().fold(0_usize, |total, value| {
                 total.saturating_add(approx_json_bytes(value))
             }),
+            size_after,
         };
         self.history.extend(turn_items);
         self.history_turns.push_back(turn);
     }
 
-    /// tellm changed what precedes the kept turns: it pruned earlier turns or
+    /// tellm changed what precedes the kept turns: it dropped earlier ones or
     /// changed the tool list. Opaque items are interpreted only by the
     /// wire-format crate that produced them, so that crate decides what is
     /// still replayable. A turn it returns empty is dropped whole.
@@ -448,7 +604,7 @@ impl RoomState {
         for turn in std::mem::take(&mut self.history_turns) {
             let turn_items = replayable(items.by_ref().take(turn.item_count).collect());
             if !turn_items.is_empty() {
-                self.store_turn(turn_items);
+                self.store_turn(turn_items, turn.size_after);
             }
         }
     }
@@ -486,34 +642,6 @@ fn replayable_after_prefix_change(wire_format: Option<WireFormat>) -> Option<fn(
     match wire_format {
         Some(WireFormat::Anthropic) => Some(tellm_anthropic::without_thinking_blocks),
         Some(WireFormat::Responses | WireFormat::Compat | WireFormat::Gemini) | None => None,
-    }
-}
-
-/// A conversation's turns, each a complete provider-native request/response
-/// exchange. The items are the stored ones, shared.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TurnHistory {
-    wire_format: Option<WireFormat>,
-    turns: Vec<Vec<Arc<Value>>>,
-}
-
-impl TurnHistory {
-    pub fn len(&self) -> usize {
-        self.turns.len()
-    }
-
-    /// The newest `keep` turns, as a request sends them. All of them is the
-    /// stored history unchanged. Leaving older turns out changes what
-    /// precedes the kept ones, so each kept turn then goes through its
-    /// wire-format crate the way pruning does, and a turn that comes back
-    /// empty is left out too.
-    pub fn newest(&self, keep: usize) -> Vec<Arc<Value>> {
-        let skip = self.turns.len().saturating_sub(keep);
-        let kept = self.turns[skip..].iter().cloned();
-        match replayable_after_prefix_change(self.wire_format).filter(|_| skip > 0) {
-            Some(replayable) => kept.flat_map(replayable).collect(),
-            None => kept.flatten().collect(),
-        }
     }
 }
 
@@ -912,41 +1040,131 @@ mod tests {
         assert_eq!(room.history_bytes(), items_bytes(&room.history));
     }
 
-    #[test]
-    fn a_summary_request_leaving_turns_out_strips_anthropic_thinking_from_the_rest() {
+    /// A room whose turns each hold `bytes` of text and, where the provider
+    /// said so, left the conversation at `size` tokens.
+    fn room_with_turns(
+        wire_format: WireFormat,
+        turns: impl IntoIterator<Item = (usize, Option<u64>)>,
+    ) -> RoomState {
         let mut room = RoomState::new(RoomSettings::default());
-        for turn in 0..3 {
-            room.append_turn(WireFormat::Anthropic, anthropic_turn(turn));
+        for (turn, (bytes, size)) in turns.into_iter().enumerate() {
+            let mut items = anthropic_turn(turn);
+            with_text(&mut items, "x".repeat(bytes));
+            room.append_turn(wire_format, items);
+            let usage = size.map(|input_tokens| Usage {
+                input_tokens,
+                ..Usage::default()
+            });
+            room.record_context(wire_format, usage.as_ref());
         }
-        let turns = room.turn_history();
-        assert_eq!(turns.len(), 3);
-
-        // All turns: the stored history, verbatim.
-        assert_eq!(turns.newest(3), room.history);
-        assert_eq!(turns.newest(10), room.history);
-
-        let newest = turns.newest(2);
-        assert_eq!(newest.len(), 4);
-        assert_eq!(newest[0]["content"][0]["text"], "question 1");
-        assert_eq!(thinking_blocks(&newest), 0);
-        // The room itself is untouched.
-        assert_eq!(thinking_blocks(&room.history), 3);
+        room
     }
 
     #[test]
-    fn other_wire_formats_leave_turns_out_without_rewriting_the_rest() {
-        let mut room = RoomState::new(RoomSettings::default());
-        let reasoning = |turn: usize| {
-            vec![
-                serde_json::json!({ "role": "user", "content": format!("q{turn}") }),
-                serde_json::json!({ "type": "reasoning", "encrypted_content": format!("r{turn}") }),
-            ]
+    fn sizes_are_measured_or_shared_out_by_bytes() {
+        let sizes = |turns: &[(usize, Option<u64>)]| {
+            let mut room = room_with_turns(WireFormat::Compat, turns.iter().copied());
+            // Round numbers instead of the turns' own JSON around the text.
+            for (turn, (bytes, _)) in room.history_turns.iter_mut().zip(turns) {
+                turn.approx_bytes = *bytes;
+            }
+            let sizes = room.sizes();
+            (sizes.after, sizes.in_tokens)
         };
-        for turn in 0..3 {
-            room.append_turn(WireFormat::Responses, reasoning(turn));
-        }
 
-        assert_eq!(room.turn_history().newest(1), shared(reasoning(2)));
+        assert_eq!(
+            sizes(&[(10, Some(100)), (900, Some(300))]),
+            (vec![100, 300], true)
+        );
+        // Two replies that measured nothing, between two that did.
+        assert_eq!(
+            sizes(&[(10, Some(100)), (20, None), (40, None), (20, Some(500))]),
+            (vec![100, 200, 400, 500], true)
+        );
+        assert_eq!(
+            sizes(&[(30, None), (10, Some(400))]),
+            (vec![300, 400], true)
+        );
+        assert_eq!(
+            sizes(&[(50, Some(200)), (25, None)]),
+            (vec![200, 300], true)
+        );
+        // The second reply's thinking no longer counted for the third.
+        assert_eq!(
+            sizes(&[(10, Some(100)), (10, Some(900)), (10, Some(250))]),
+            (vec![100, 250, 250], true)
+        );
+        // No usage at all, or zeros instead of it.
+        assert_eq!(
+            sizes(&[(10, None), (30, Some(0)), (5, None)]),
+            (vec![10, 40, 45], false)
+        );
+        assert_eq!(sizes(&[]), (vec![], false));
+    }
+
+    #[test]
+    fn a_summary_keeps_the_newest_turns_up_to_a_quarter() {
+        let kept = |sizes: &[u64]| {
+            let turns = sizes.iter().map(|size| (10, Some(*size)));
+            room_with_turns(WireFormat::Compat, turns).kept_by_summary()
+        };
+        assert_eq!(kept(&[10, 20, 30, 40, 50, 60, 70, 80]), 2);
+        assert_eq!(kept(&[10, 60, 80]), 1);
+        assert_eq!(kept(&[10, 59, 80]), 0, "the newest is more than a quarter");
+        assert_eq!(kept(&[80]), 0, "a single one is summarized");
+        // By bytes when no reply reported usage.
+        let unmeasured = room_with_turns(WireFormat::Compat, [(5_000, None); 8]);
+        assert_eq!(unmeasured.kept_by_summary(), 2);
+    }
+
+    #[test]
+    fn condensing_keeps_the_newer_turns_after_the_notes() {
+        let turns = (1..=4).map(|turn| (10, Some(turn * 10_000)));
+        let mut room = room_with_turns(WireFormat::Anthropic, turns);
+        room.settings.role = Some("r".repeat(30));
+        let generation = room.generation();
+        let oldest = room.oldest_turns(3);
+        assert_eq!(oldest[..], room.history[..6], "sent as every request did");
+        assert_eq!(thinking_blocks(&oldest), 3);
+
+        room.condense(3, "n".repeat(300));
+
+        assert_eq!(room.summary.as_deref(), Some("n".repeat(300).as_str()));
+        assert_eq!(room.turn_count(), 1);
+        assert_eq!(room.history[0]["content"][0]["text"], "question 3");
+        assert_eq!(
+            thinking_blocks(&room.history),
+            0,
+            "it was written after a different history"
+        );
+        assert_ne!(room.generation(), generation);
+        assert_eq!(
+            room.context_tokens, None,
+            "until the next reply measures it"
+        );
+        // The role, the notes and the fourth turn.
+        assert_eq!(room.sizes().after, [11 + 101 + 10_000]);
+
+        // The other formats replay their turns as they are.
+        let turns = (1..=3).map(|turn| (10, Some(turn * 10_000)));
+        let mut room = room_with_turns(WireFormat::Responses, turns);
+        let last = room.history[4..].to_vec();
+        room.condense(2, "Notes.".to_string());
+        assert_eq!(room.history, last);
+    }
+
+    #[test]
+    fn at_its_limit_a_conversation_is_summarized_in_parts() {
+        let turns = [300_000, 600_000, 1_000_000].map(|size| (10, Some(size)));
+        let mut room = room_with_turns(WireFormat::Compat, turns);
+        assert_eq!(room.kept_by_summary(), 0);
+        assert_eq!(room.next_summary_part(0), 3);
+        room.at_limit = true;
+        assert_eq!(room.next_summary_part(0), 2, "room for the notes");
+        room.condense(2, "Notes.".to_string());
+        assert!(!room.at_limit);
+        assert_eq!(room.next_summary_part(0), 1);
+        assert_eq!(room.next_summary_part(1), 0);
     }
 
     #[test]
@@ -1218,15 +1436,16 @@ mod tests {
     }
 
     #[test]
-    fn pruning_keeps_a_research_turn_whole() {
+    fn a_research_turn_is_summarized_or_kept_whole() {
         let mut room = RoomState::new(RoomSettings {
             web_search: true,
             ..RoomSettings::default()
         });
         room.append_turn(WireFormat::Responses, research_turn("old"));
         room.append_turn(WireFormat::Responses, research_turn("new"));
-        let newest = room.turn_history().newest(1);
-        assert_eq!(newest, shared(research_turn("new")));
+        assert_eq!(room.oldest_turns(1), shared(research_turn("old")));
+        room.condense(1, "Notes.".to_string());
+        assert_eq!(room.history, shared(research_turn("new")));
     }
 
     #[test]
@@ -1494,19 +1713,45 @@ mod tests {
         ));
         let generation = room.generation();
 
-        room.continue_from_summary("Notes.".to_string());
+        room.condense(1, "Notes.".to_string());
+        assert_eq!(room.memory.as_deref(), Some("Facts"), "still the same chat");
+        assert_ne!(room.cost, crate::cost::ChatCost::default());
+        room.start_from_summary(ModelAuth::ApiKey, summary::CONTEXT_SUMMARY_TOKENS);
 
         assert_eq!(room.summary.as_deref(), Some("Notes."));
         assert!(room.history.is_empty());
         assert_eq!(room.memory, None);
+        assert!(room.awaits_first_turn);
         assert_eq!(room.cost, crate::cost::ChatCost::default());
         assert_ne!(room.generation(), generation);
 
         room.append_turn(WireFormat::Responses, vec![serde_json::json!({"turn": 2})]);
         assert_eq!(room.summary.as_deref(), Some("Notes."));
+        assert!(!room.awaits_first_turn);
 
         room.reset_history();
         assert_eq!(room.summary, None);
+    }
+
+    #[test]
+    fn a_chat_that_starts_at_its_budget_after_a_summary_is_not_offered_another() {
+        let started = |sizes: [u64; 5], auth| {
+            let turns = sizes.map(|size| (10, Some(size)));
+            let mut room = room_with_turns(WireFormat::Compat, turns);
+            room.summary_offer = SummaryOffer::Closed;
+            room.condense(4, "Notes.".to_string());
+            room.start_from_summary(auth, 150_000);
+            room.summary_offer
+        };
+        let large = [200_000, 400_000, 600_000, 700_000, 900_000];
+        assert_eq!(started(large, ModelAuth::ApiKey), SummaryOffer::Closed);
+        assert_eq!(
+            started(large, ModelAuth::ChatGpt),
+            SummaryOffer::NotMade,
+            "a plan chat has no token budget"
+        );
+        let small = [40_000, 80_000, 100_000, 120_000, 150_000];
+        assert_eq!(started(small, ModelAuth::ApiKey), SummaryOffer::NotMade);
     }
 
     #[test]

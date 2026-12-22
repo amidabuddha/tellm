@@ -522,9 +522,10 @@ final word.
 - **Conversation size:** at 4 MiB of history, and outside the ChatGPT plan
   at the model's `summary_tokens` threshold (150k by default), tellm asks
   once whether to summarize the chat into a fresh one. Buttons answer:
-  Summarize, New chat (free) or Keep going. It never summarizes on its own,
-  since a summary is one more request over the whole chat. Keeping going
-  past 4 MiB drops the oldest turns before your next message. `/summary`
+  Summarize, New chat (free) or Keep going. A summary turns the older part of
+  the chat into notes; the newest quarter goes on word for word. tellm never
+  summarizes on its own, since that sends the older part once more. Keeping
+  going past 4 MiB drops the oldest turns before your next message. `/summary`
   summarizes at any time.
 - **Attachments:** up to 20 MB each, the most Telegram lets bots download.
   - Text files of any kind (notes, Markdown, CSV, code, subtitles) work with

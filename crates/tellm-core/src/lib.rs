@@ -126,7 +126,7 @@ pub struct ChatRequest {
     /// [`ChatResponse`]s of the **same wire format** (and normally the same
     /// model). Opaque to the runtime; interpreted only by the provider crate,
     /// which is also the only one to rewrite a kept turn after the runtime
-    /// pruned or left out earlier turns or changed the tool list. An item can
+    /// dropped or summarized earlier turns or changed the tool list. An item can
     /// hold a whole file, so requests share the stored items (see [`shared`]).
     pub history: Vec<Arc<serde_json::Value>>,
     /// The new user turn, unified. Empty on a continuation that only

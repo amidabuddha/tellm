@@ -132,7 +132,7 @@ state, so:
   and reported, but never skips the prune.
 - Verbatim replay holds only while history is append-only. When the runtime
   itself changes what precedes the kept turns (the last-resort pruning
-  above, a summary request that leaves the oldest turns out, or a
+  above, a summary that takes the place of the turns before them, or a
   `/websearch` toggle, which changes the tool list), it hands each kept turn
   back to the wire-format crate that produced it and sends or stores what
   that crate says is still replayable; a turn returned empty is dropped
@@ -365,8 +365,8 @@ Notes:
   xAI, Meta, Gemini, DeepSeek and the rest of the chat-completions dialect
   document none, so theirs stay ordinary API errors. A recognized one
   becomes `ProviderError::ContextWindowExceeded`: the chat's error reply
-  suggests `/summary`, and a summary request is retried with fewer
-  turns (§ Summaries).
+  suggests `/summary`, and a summary request goes out again with the older
+  half of its turns (§ Summaries).
 - A reply with neither text nor an image is a failed turn in every wire
   format: nothing is stored and the chat gets an error. Stored, it would be
   replayed as a question without a visible answer, and a reasoning-only turn
@@ -377,10 +377,9 @@ Notes:
   `system`, `tools`, and every earlier message (checked 2026-11-16 against
   platform.claude.com, preserved thinking / prefix checks). Replaying one
   after any of that changed is a 400 on Claude Fable 5.2 and can be one on the
-  other models with preserved thinking. `system` cannot change under a kept
-  history (`/role` resets it), so the edits tellm makes are the last-resort
-  pruning, a summary request that leaves older turns out, and the
-  web-search tool toggle. After any of them, `tellm-anthropic` removes every
+  other models with preserved thinking. `/role` resets the history, so the
+  edits tellm makes under a kept one are the last-resort pruning, a summary in
+  place of its older turns, and the web-search tool toggle. After any of them, `tellm-anthropic` removes every
   `thinking` and `redacted_thinking` block from the kept turns — all of them,
   because a block may not be left out from between two that stay — and the
   model continues without that earlier reasoning. An assistant message that
@@ -768,21 +767,27 @@ calls a billing API and never fetches prices.
 
 ## Summaries
 
-- `/summary` (also typed as `/new summary`) asks the room's current model to
-  summarize the conversation, sends the summary to the chat, and starts a
-  new conversation that carries it. tellm never summarizes on its own: a
-  summary is one more request over the whole conversation, so it runs only
-  when asked. Like `/new`, `/summary` is not owner-gated. It is its own
-  command so the command menu reaches it, and so a tip that names it links
-  to it: Telegram links only the command name, and in "/new summary" the
-  link would start a fresh chat.
-- The summary request is an ordinary turn of the conversation: the same
-  model, system prompt, full history, tools, web-search and image settings,
-  and effort as any turn in the room, built by the same request path. Only
-  the user message differs: a fixed instruction in `summary.rs` asking for
-  compact notes (facts, decisions and why, open questions, next steps) in
-  the conversation's language, without web search. The request prefix is
-  therefore the one the provider has cached.
+- `/summary` (also typed as `/new summary`) asks the room's current model for
+  notes on the older part of the conversation, sends them to the chat, and
+  starts a new conversation that carries them and the newest turns, word for
+  word. tellm never summarizes on its own: a summary sends the older part of
+  the conversation once more, so it runs only when asked. Like `/new`,
+  `/summary` is not owner-gated. It is its own command so the command menu
+  reaches it, and so a tip that names it links to it: Telegram links only the
+  command name, and in "/new summary" the link would start a fresh chat.
+- The newest whole turns stay as they are, up to a quarter of the
+  conversation's size. A turn's size is what the conversation grew by, as its
+  replies measured it (see Budget below). A turn whose reply couldn't measure
+  it gets its share of the next measurement by its bytes, and bytes decide
+  alone when a server reports no usage. When the newest turn is over a quarter,
+  the notes cover everything.
+- The summary request is an ordinary turn of the conversation: the same model,
+  system prompt, tools, web-search and image settings, and effort as any turn
+  in the room, built by the same request path, with the history from its start
+  up to the turns that stay. Only the user message differs: a fixed
+  instruction in `summary.rs` asking for compact notes (facts, decisions and
+  why, open questions, next steps) in the conversation's language, without web
+  search. The request prefix is therefore the one the provider has cached.
 - The summary leaves out what the new conversation gets on its own: the
   instruction says the role and the saved memory facts come again, so the
   notes skip what they already say unless the conversation changed it. A
@@ -790,16 +795,30 @@ calls a billing API and never fetches prices.
   matters from it. The role and memory stay in the summary request itself:
   without them its system prompt would differ, and the provider could not
   serve the history from its cache.
-- Its reply is the old conversation's last reply: its cost joins that
-  conversation's total and gets the usual cost line, but its turn is not
-  stored. The conversation then resets, and the room keeps the summary text,
-  in memory only like the conversation.
-- The new conversation's system prompt is the role, the memory block, and
-  then "Summary of the earlier part of this conversation:" with the summary,
-  each separated by a blank line. The summary is fixed from the reset until
-  the conversation ends, so the system prompt stays byte-stable like the
-  memory block. `/new`, `/model`, `/role`, `/mode message` and the terminal
-  `reset` clear it with the conversation.
+- One request is enough unless the conversation is at the model's limit and
+  its newest turn is over a quarter of it. The notes, and any thinking before
+  them, share the context window with the input. So once the provider has
+  refused a message as over the window (§ Unified parameter set), each request
+  leaves a sixteenth of the conversation's size free, or 4,000 tokens (a
+  quarter of a small one) if that is more. A second request then goes on where
+  the first one stopped, with the first notes in its system prompt; a turn too
+  large for that room goes alone. There are at most two, and no turn is sent in
+  both. If a request is over the window all the same, the older half of its
+  turns goes first.
+- The notes of each request replace the turns they cover at once. When the
+  second one fails, the chat goes on with the first notes and everything after
+  them, says so, and `/summary` goes on from there.
+- The summary is the old conversation's last reply: what its requests cost
+  joins that conversation's total and gets the usual cost line, without a chat
+  size, but it is not stored as a turn. The room keeps the notes in memory
+  only, like the conversation. The kept turns now follow a different history,
+  so they go through their wire-format crate (§ Opaque provider state).
+- The new conversation's system prompt is the role, the memory block as of its
+  first message, and then "Summary of the earlier part of this conversation:"
+  with the summary, each separated by a blank line. The summary is fixed from
+  the reset until the conversation ends, so the system prompt stays
+  byte-stable like the memory block. `/new`, `/model`, `/role`, `/mode
+  message` and the terminal `reset` clear it with the conversation.
 - A summary never researches. In a room whose model has a research model,
   the summary request offers the research function like every turn, so its
   tool list and cached prefix stay the conversation's, but a call gets a
@@ -832,7 +851,9 @@ calls a billing API and never fetches prices.
   which limit the chat reached and what each choice does and costs, with
   three buttons. "Summarize" runs `/summary`, "New chat" runs `/new`, and
   "Keep going" runs `/summary later`, which keeps the conversation and
-  closes the offer. Nothing goes to the model until "Summarize" is pressed.
+  closes the offer. Nothing goes to the model until "Summarize" is pressed. A
+  conversation that starts at its limit after a summary, by the size of the
+  turns it kept, isn't offered another.
   The same model threshold drives the offer copy, the reply cost footer, and
   `/cost`. Because the check runs after a reply completes, a warning
   threshold does not guarantee that a large next request will fit inside the
@@ -857,8 +878,9 @@ calls a billing API and never fetches prices.
   never re-sends a model request to recover a missing notice. A pressed
   summary that fails leaves the conversation unchanged and says so;
   `/summary` tries again. At the byte cap — including when a turn crosses
-  both the token budget and the byte cap at once — the offer says that
-  files and pictures carry over only as what the summary says about them,
+  both the token budget and the byte cap at once — the offer says that files
+  and pictures in the older part carry over only as what the notes say about
+  them,
   since files are nearly always what reaches the cap, and that the chat's
   oldest turns are dropped before its next message when it keeps going.
   Before every turn of the conversation a history over the cap is pruned
@@ -897,15 +919,9 @@ calls a billing API and never fetches prices.
   generic summary failure notice (which preserves the provider diagnostic)
   explain that running `/summary` again sends a new request that may incur
   another charge or use more plan quota.
-- When the provider says a summary request is over the model's context
-  window (see Notes in § Unified parameter set), the request is sent again
-  with the older half of the turns left out, until it fits or a single turn
-  was too much. The kept turns go through their wire-format crate as after
-  any history edit (§ Opaque provider state), and the summary message says
-  how many of the oldest turns it leaves out. Every summary request, a
-  retry included, first checks that the chat still wants the turn, as a
-  turn with research does; one no longer wanted ends the summary without a
-  notice.
+- Every summary request, a second one or a smaller one included, first checks
+  that the chat still wants it, as a turn with research does; one no longer
+  wanted ends the summary without a notice.
 
 ## Research
 
@@ -994,7 +1010,7 @@ calls a billing API and never fetches prices.
   is stored and sent to the room model's provider on every later request. An error from the room's model fails the turn as usual, and
   nothing of it is stored.
 - One turn: every request of the turn and every answer are stored as one
-  turn of the history, so pruning and summary trimming never split them. The
+  turn of the history, so neither pruning nor a summary splits them. The
   reply's text is each request's text, joined by a blank line. Before each
   round of research, and again before the room's model gets the findings,
   tellm checks that the chat still wants the turn (no reset, revocation or

@@ -34,7 +34,7 @@
 //!   after any of that changed is a 400 on Claude Fable 5.2 ("The block is
 //!   bound to a different conversation") and can be one on the other models
 //!   with preserved thinking. Verbatim, append-only history keeps them valid;
-//!   once the runtime prunes earlier turns, leaves them out of a request, or
+//!   once the runtime drops earlier turns, puts a summary in their place, or
 //!   the tool list changes, every kept turn must go through
 //!   [`without_thinking_blocks`] before it is sent again.
 //! - Images must be JPEG, PNG, GIF or WebP (checked 2026-11-27, see
@@ -535,7 +535,7 @@ fn api_error(status: u16, body: &Value) -> ProviderError {
 
 /// Rewrites one stored turn (the `turn_items` of an earlier
 /// [`ChatResponse`]) so it can still be replayed after the runtime changed
-/// what precedes it: earlier turns were pruned or left out of the request,
+/// what precedes it: earlier turns were dropped or summarized,
 /// or the tool list changed.
 ///
 /// Checked 2026-11-16 against platform.claude.com (preserved thinking:
