@@ -1100,24 +1100,9 @@ mod tests {
                 id: 42,
                 title: None,
             },
-            from: None,
-            sender_chat: None,
             date: 1000,
             text: Some(" \n ".to_string()),
-            caption: None,
-            rich_message: None,
-            photo: None,
-            document: None,
-            media_group_id: None,
-            album: Vec::new(),
-            split_parts: 0,
-            button_press: None,
-            migrate_to_chat_id: None,
-            migrate_from_chat_id: None,
-            message_thread_id: None,
-            is_topic_message: false,
-            reply_to_message: None,
-            new_chat_members: Vec::new(),
+            ..IncomingMessage::default()
         };
 
         assert!(!message_has_input(&message));
@@ -1534,29 +1519,15 @@ mod tests {
                 id: 42,
                 title: None,
             },
-            from: None,
-            sender_chat: None,
             date: 1000,
-            text: None,
-            caption: None,
-            rich_message: None,
             photo: Some(vec![PhotoSize {
                 file_id: file_id.to_string(),
                 width: 1,
                 height: 1,
                 file_size: Some(5),
             }]),
-            document: None,
             media_group_id: Some("album".to_string()),
-            album: Vec::new(),
-            split_parts: 0,
-            button_press: None,
-            migrate_to_chat_id: None,
-            migrate_from_chat_id: None,
-            message_thread_id: None,
-            is_topic_message: false,
-            reply_to_message: None,
-            new_chat_members: Vec::new(),
+            ..IncomingMessage::default()
         }
     }
 

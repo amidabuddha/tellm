@@ -312,7 +312,7 @@ impl ChatMember {
 }
 
 /// The subset of Telegram's `Message` that tellm consumes.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct IncomingMessage {
     /// Unique inside its chat and always present (0 for ephemeral
     /// messages). Checked 2026-11-27 against
@@ -395,7 +395,7 @@ impl IncomingMessage {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Chat {
     pub id: i64,
     pub title: Option<String>,

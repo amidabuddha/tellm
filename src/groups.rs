@@ -223,23 +223,9 @@ mod tests {
                 title: None,
             },
             from: Some(user(from, "Ana")),
-            sender_chat: None,
             date: 1000,
             text: Some(text.to_string()),
-            caption: None,
-            rich_message: None,
-            photo: None,
-            document: None,
-            media_group_id: None,
-            reply_to_message: None,
-            new_chat_members: Vec::new(),
-            album: Vec::new(),
-            split_parts: 0,
-            button_press: None,
-            migrate_to_chat_id: None,
-            migrate_from_chat_id: None,
-            message_thread_id: None,
-            is_topic_message: false,
+            ..IncomingMessage::default()
         }
     }
 
