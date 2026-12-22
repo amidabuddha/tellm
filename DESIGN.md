@@ -507,9 +507,11 @@ Notes:
   again.
 - **File upload requires no extraction.** PDFs/images pass through natively:
   Anthropic `document`/`image` blocks, OpenAI `input_file`/`input_image`,
-  Gemini `document`/`image` content blocks. Providers that can't take a part
-  get a clear "unsupported" message, not silent degradation; for a PDF on a
-  chat-completions model, the reply suggests sending a screenshot as a photo
+  Gemini `document`/`image` content blocks. OpenAI and Meta take a file's
+  bytes as a data URL, xAI as plain base64 with the type in `mime_type`
+  (checked 2026-12-22, docs.x.ai/openapi.json). Providers that can't take a
+  part get a clear "unsupported" message, not silent degradation; for a PDF on
+  a chat-completions model, the reply suggests sending a screenshot as a photo
   or switching to a model that reads PDFs.
 - **A text file goes to every model as text**, under a heading with its name
   (`File notes.md:`): plain text, Markdown, CSV, code, subtitles, SVG and any

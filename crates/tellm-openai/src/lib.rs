@@ -251,7 +251,8 @@ impl Provider for Responses {
 
         // A continuation that only answers research calls has no new user
         // message: the request ends with the answers.
-        let user_message = (!request.input.is_empty()).then(|| user_message(&request.input));
+        let user_message =
+            (!request.input.is_empty()).then(|| user_message(&request.input, is_xai));
         let call_outputs: Vec<Value> = request
             .research_results
             .iter()
@@ -752,14 +753,14 @@ pub fn research_as_text(turn_items: Vec<Value>) -> Vec<Value> {
         .collect()
 }
 
-fn user_message(parts: &[ContentPart]) -> Value {
+fn user_message(parts: &[ContentPart], is_xai: bool) -> Value {
     json!({
         "role": "user",
-        "content": content_parts_to_responses(parts),
+        "content": content_parts_to_responses(parts, is_xai),
     })
 }
 
-fn content_parts_to_responses(parts: &[ContentPart]) -> Vec<Value> {
+fn content_parts_to_responses(parts: &[ContentPart], is_xai: bool) -> Vec<Value> {
     parts
         .iter()
         .map(|part| match part {
@@ -775,11 +776,23 @@ fn content_parts_to_responses(parts: &[ContentPart]) -> Vec<Value> {
                 media_type,
                 base64,
                 name,
-            } => json!({
-                "type": "input_file",
-                "filename": name.as_deref().unwrap_or("document"),
-                "file_data": data_url(media_type, base64),
-            }),
+            } => {
+                let mut file = json!({
+                    "type": "input_file",
+                    "filename": name.as_deref().unwrap_or("document"),
+                });
+                if is_xai {
+                    // Checked 2026-12-22 against xAI's OpenAPI schema
+                    // (docs.x.ai/openapi.json, ModelInputContentItem):
+                    // `file_data` is plain base64, and the type goes in
+                    // `mime_type`.
+                    file["mime_type"] = json!(media_type);
+                    file["file_data"] = json!(base64);
+                } else {
+                    file["file_data"] = json!(data_url(media_type, base64));
+                }
+                file
+            }
         })
         .collect()
 }

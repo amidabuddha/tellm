@@ -792,6 +792,32 @@ async fn images_in_unsupported_formats_are_refused_before_sending() {
     assert!(mock.requests().is_empty());
 }
 
+#[tokio::test]
+async fn xai_gets_a_file_as_plain_base64_with_its_type() {
+    let mock = MockOpenAi::start(vec![MockResponse::json(200, json!({ "output": [] }))]);
+    let mut req = request();
+    req.model = "grok-4.7".to_string();
+    req.image_generation = false;
+    req.input = vec![ContentPart::Document {
+        media_type: "application/pdf".to_string(),
+        base64: "JVBERi0x".to_string(),
+        name: Some("paper.pdf".to_string()),
+    }];
+
+    client(&mock).chat(&req).await.unwrap();
+
+    let body = mock.requests()[0].json_body();
+    assert_eq!(
+        body["input"].as_array().unwrap().last().unwrap()["content"],
+        json!([{
+            "type": "input_file",
+            "filename": "paper.pdf",
+            "mime_type": "application/pdf",
+            "file_data": "JVBERi0x"
+        }])
+    );
+}
+
 /// A request whose room has a research model: web search on, so the
 /// research function is offered in place of the provider's search.
 fn research_request() -> ChatRequest {
