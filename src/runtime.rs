@@ -4843,7 +4843,7 @@ fn update_log_line(
 /// as in `text(12)+reply(rich(40))`, when that carries anything.
 fn input_shape(message: &IncomingMessage) -> String {
     let own = own_input_shape(message);
-    match message.reply_to_message.as_deref().map(own_input_shape) {
+    match message.replied_to().as_deref().map(own_input_shape) {
         Some(replied) if replied != "none" => format!("{own}+reply({replied})"),
         _ => own,
     }
@@ -6453,6 +6453,29 @@ mod tests {
             (
                 serde_json::json!({ "caption": "What is this?", "paid_media": {} }),
                 "I can't read this paid post, so nothing was sent to the model.",
+            ),
+            (
+                serde_json::json!({
+                    "text": "Sum it up",
+                    "external_reply": { "origin": { "type": "hidden_user" } }
+                }),
+                "Telegram doesn't show me the message you replied to, so nothing was sent to the \
+                 model. Forward it here instead.",
+            ),
+            (
+                serde_json::json!({
+                    "text": "Which one?",
+                    "external_reply": { "origin": { "type": "hidden_user" }, "poll": {} },
+                    // The first message of the topic the reply was sent in.
+                    "reply_to_message": { "message_id": 1, "date": 0, "chat": { "id": 42 } }
+                }),
+                "I can't read the poll you replied to, so nothing was sent to the model. \
+                 Ask again without replying to it.",
+            ),
+            (
+                serde_json::json!({ "text": "Nice!", "reply_to_story": { "id": 3 } }),
+                "I can't read the story you replied to, so nothing was sent to the model. \
+                 Ask again without replying to it.",
             ),
             (
                 serde_json::json!({ "text": "Which one?", "reply_to_message": poll }),

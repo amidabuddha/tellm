@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use base64::Engine;
@@ -9,7 +10,7 @@ use tellm_core::{ChatRequest, ChatResponse, ContentPart, GeneratedImage, Provide
 use tellm_gemini::Gemini;
 use tellm_openai::Responses;
 use tellm_openai::chatgpt::USAGE_SETTINGS_URL;
-use tellm_telegram::{IncomingMessage, PhotoSize, Target, Telegram, TelegramError};
+use tellm_telegram::{IncomingMessage, OtherContent, PhotoSize, Target, Telegram, TelegramError};
 use tokio::task::spawn_blocking;
 
 use crate::attachments;
@@ -420,7 +421,7 @@ pub(crate) async fn content_parts_from_message(
         .map(str::to_string);
     if let Some(quote) = quote_of(message, bot_user_id) {
         let mut quoted = Vec::new();
-        push_attachment_parts(telegram, quote.message, Attachments::Quoted, &mut quoted).await?;
+        push_attachment_parts(telegram, &quote.message, Attachments::Quoted, &mut quoted).await?;
         if text.is_none() && has_any_attachment(message) {
             text = Some(OWN_ATTACHMENTS_HEADING.to_string());
         }
@@ -455,7 +456,7 @@ struct Quote<'a> {
     /// each line after `> `.
     text: String,
     /// The replied-to message, whose photo or file follows the text.
-    message: &'a IncomingMessage,
+    message: Cow<'a, IncomingMessage>,
 }
 
 /// What a message carries of the message it replies to, in any chat and
@@ -466,10 +467,10 @@ struct Quote<'a> {
 /// A message of the bot's is quoted without its cost line, so the model
 /// never sees its own bill.
 fn quote_of(message: &IncomingMessage, bot_user_id: Option<i64>) -> Option<Quote<'_>> {
-    let replied = message.reply_to_message.as_deref()?;
+    let replied = message.replied_to()?;
     let from_bot =
         bot_user_id.is_some() && replied.from.as_ref().map(|author| author.id) == bot_user_id;
-    let quoted = quotable_text(replied)
+    let quoted = quotable_text(&replied)
         .map(|text| {
             if from_bot {
                 cost::without_cost_line(text)
@@ -479,7 +480,7 @@ fn quote_of(message: &IncomingMessage, bot_user_id: Option<i64>) -> Option<Quote
         })
         .map(str::trim)
         .filter(|text| !text.is_empty());
-    if quoted.is_none() && !has_attachment(replied) {
+    if quoted.is_none() && !has_attachment(&replied) {
         return None;
     }
     let mine =
@@ -728,12 +729,23 @@ pub(crate) fn unreadable_notice(message: &IncomingMessage) -> Option<String> {
             other.name()
         ));
     }
-    let quoted = message.reply_to_message.as_deref()?.other?;
-    Some(format!(
-        "I can't read the {} you replied to, so nothing was sent to the model. Ask again without \
-         replying to it.",
-        quoted.name()
-    ))
+    let replied = message.replied_to();
+    let story = message.reply_to_story.map(OtherContent::Story);
+    if let Some(other) = story.or(replied.as_ref().and_then(|replied| replied.other)) {
+        return Some(format!(
+            "I can't read the {} you replied to, so nothing was sent to the model. Ask again \
+             without replying to it.",
+            other.name()
+        ));
+    }
+    // A service message has nothing to show either, but is only ever replied
+    // to in its own chat.
+    let hidden = message.external_reply.is_some() && !message_has_input(replied.as_deref()?);
+    hidden.then(|| {
+        "Telegram doesn't show me the message you replied to, so nothing was sent to the model. \
+         Forward it here instead."
+            .to_string()
+    })
 }
 
 /// Whether the message, or any item of its album, carries a photo or file.
@@ -1881,6 +1893,34 @@ mod tests {
                 "audio/ogg:theirs",
                 "text:My reply:",
                 "audio/ogg:mine"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_carries_a_message_from_another_chat_with_its_file() {
+        use tellm_test_support::MockHttpServer;
+        let server = MockHttpServer::start(downloads(&[("documents/d.pdf", b"%PDF-")]));
+        let telegram = Telegram::with_base_urls("token", server.base_url(), server.base_url());
+        let mut reply = text_from(7, "Ana", "Sum it up");
+        let mut report = text_from(8, "Ivo", "");
+        report.text = None;
+        report.document = telegram_file("d", Some("application/pdf"));
+        reply.external_reply = Some(Box::new(report));
+        reply.quote = Some(tellm_telegram::TextQuote {
+            text: "The Q3 numbers.".to_string(),
+        });
+
+        let parts = content_parts_from_message(&telegram, &reply, Some(BOT))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            shown(&parts),
+            [
+                "text:Replying to Ivo:\n> The Q3 numbers.",
+                "application/pdf:%PDF-",
+                "text:Sum it up"
             ]
         );
     }

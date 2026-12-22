@@ -542,7 +542,8 @@ final word.
     goes for stickers, polls, locations and contacts, which no model gets.
 - **Replies:** replying to a message sends that message along, with its
   photo or file, so you can ask about something earlier. A quoted photo
-  costs its image tokens again.
+  costs its image tokens again. The message can be in another chat, though
+  Telegram then shows tellm only the quoted part of its text.
 - **Formatting:** answers keep their headings, lists, tables, code and
   formulas. A model can't add buttons or pictures of its own to an answer: a
   picture it links to arrives as a link.

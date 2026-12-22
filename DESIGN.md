@@ -1119,8 +1119,13 @@ calls a billing API and never fetches prices.
   replied-to message (checked 2026-12-21 against
   core.telegram.org/bots/api#message), so a reply to one item of an album
   carries that item alone. A replied-to service message adds nothing. A reply
-  to a message in another chat (`external_reply`) carries nothing of it. The
-  update log shows the quote's shape, as in
+  to a message in another chat or forum topic (`external_reply`) carries what
+  Telegram shows of that message: its author, its photo or file, and of its
+  text only the part in `quote`, which Telegram fills in itself when the user
+  selects none (checked 2026-12-22 against
+  core.telegram.org/bots/api#externalreplyinfo and #textquote). When it shows
+  none of these, the chat is told to forward the message instead, and nothing
+  is sent. The update log shows the quote's shape, as in
   `input=text(12)+reply(photo+caption(42))` or
   `input=text(4)+reply(rich(310))`.
 - A message, or a replied-to one, may hold something that is neither text nor

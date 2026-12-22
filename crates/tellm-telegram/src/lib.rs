@@ -10,11 +10,12 @@
 
 mod rich;
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use reqwest::multipart::{Form, Part};
 use serde::de::{DeserializeOwned, IgnoredAny};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 const API_BASE_URL: &str = "https://api.telegram.org";
@@ -355,6 +356,15 @@ pub struct IncomingMessage {
     /// carries no `reply_to_message` of its own. Checked 2026-11-28 against
     /// core.telegram.org/bots/api#message.
     pub reply_to_message: Option<Box<IncomingMessage>>,
+    /// The message this one replies to when that is in another chat or forum
+    /// topic, as far as Telegram shows it: its author and its photo or file.
+    /// See [`Self::replied_to`].
+    #[serde(default, deserialize_with = "external_reply")]
+    pub external_reply: Option<Box<IncomingMessage>>,
+    /// The part of the replied-to message that the reply quotes.
+    pub quote: Option<TextQuote>,
+    /// The message is a reply to a story.
+    pub reply_to_story: Option<IgnoredAny>,
     /// A service message: members added to the group (the bot may be one).
     /// Bots get service messages whatever their privacy mode. Checked
     /// 2026-11-28 against core.telegram.org/bots/api#message and
@@ -400,6 +410,7 @@ pub enum OtherContent {
     Contact(IgnoredAny),
     Dice(IgnoredAny),
     Game(IgnoredAny),
+    #[serde(alias = "giveaway_winners")]
     Giveaway(IgnoredAny),
     Invoice(IgnoredAny),
     Location(IgnoredAny),
@@ -444,6 +455,129 @@ impl IncomingMessage {
             .as_ref()
             .filter(|user| !user.is_bot)
             .map(|user| user.id)
+    }
+
+    /// The message this one replies to, in this chat or another. In another
+    /// one, all that is known of its text is what the reply quotes. In a
+    /// topic or thread such a reply has a `reply_to_message` as well, the
+    /// topic's first message, which nobody chose (checked 2026-12-22 against
+    /// get_implicit_reply_to_message_id in
+    /// github.com/tdlib/telegram-bot-api Client.cpp).
+    pub fn replied_to(&self) -> Option<Cow<'_, IncomingMessage>> {
+        let Some(external) = &self.external_reply else {
+            return self.reply_to_message.as_deref().map(Cow::Borrowed);
+        };
+        let mut replied = external.as_ref().clone();
+        replied.text = self.quote.as_ref().map(|quote| quote.text.clone());
+        Some(Cow::Owned(replied))
+    }
+}
+
+/// Telegram's `ExternalReplyInfo`. Unlike in a message, a GIF and a live
+/// photo come without the older `document` and `photo` beside them (checked
+/// 2026-12-22 against core.telegram.org/bots/api#externalreplyinfo and
+/// JsonExternalReplyInfo in github.com/tdlib/telegram-bot-api Client.cpp).
+#[derive(Deserialize)]
+struct ExternalReplyInfo {
+    origin: MessageOrigin,
+    photo: Option<Vec<PhotoSize>>,
+    live_photo: Option<LivePhoto>,
+    document: Option<Document>,
+    animation: Option<Document>,
+    voice: Option<Document>,
+    audio: Option<Document>,
+    video: Option<Document>,
+    video_note: Option<Document>,
+    #[serde(flatten)]
+    other: Option<OtherContent>,
+}
+
+#[derive(Deserialize)]
+struct LivePhoto {
+    photo: Option<Vec<PhotoSize>>,
+}
+
+/// Checked 2026-12-22 against core.telegram.org/bots/api#messageorigin. A
+/// type added later must not fail the update, which polling would fetch
+/// again forever.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum MessageOrigin {
+    User {
+        sender_user: User,
+    },
+    HiddenUser {
+        sender_user_name: Option<String>,
+    },
+    Chat {
+        sender_chat: Chat,
+    },
+    Channel {
+        chat: Chat,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+fn external_reply<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Box<IncomingMessage>>, D::Error> {
+    let reply = ExternalReplyInfo::deserialize(deserializer)?;
+    // A placeholder bot, as Telegram itself puts in `from` for a chat.
+    let named = |name: Option<String>| {
+        name.map(|first_name| User {
+            id: 0,
+            is_bot: true,
+            first_name,
+            username: None,
+            can_read_all_group_messages: None,
+        })
+    };
+    Ok(Some(Box::new(IncomingMessage {
+        from: match reply.origin {
+            MessageOrigin::User { sender_user } => Some(sender_user),
+            MessageOrigin::HiddenUser { sender_user_name } => named(sender_user_name),
+            MessageOrigin::Chat { sender_chat: chat } | MessageOrigin::Channel { chat } => {
+                named(chat.title)
+            }
+            MessageOrigin::Unknown => None,
+        },
+        photo: reply.photo.or(reply.live_photo.and_then(|live| live.photo)),
+        document: reply.document.or(reply.animation),
+        voice: reply.voice,
+        audio: reply.audio,
+        video: reply.video,
+        video_note: reply.video_note,
+        other: reply.other,
+        ..IncomingMessage::default()
+    })))
+}
+
+/// The quoted part of a message, as plain text. Of a rich message Telegram
+/// sends the quote's `rich_texts`, and its `text` may be empty (checked
+/// 2026-12-22 against core.telegram.org/bots/api#textquote).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(from = "TextQuoteParts")]
+pub struct TextQuote {
+    pub text: String,
+}
+
+#[derive(Deserialize)]
+struct TextQuoteParts {
+    text: String,
+    #[serde(default)]
+    rich_texts: Vec<Value>,
+}
+
+impl From<TextQuoteParts> for TextQuote {
+    fn from(quote: TextQuoteParts) -> Self {
+        Self {
+            text: if quote.text.is_empty() {
+                joined(quote.rich_texts.iter().map(rich_text), "\n")
+            } else {
+                quote.text
+            },
+        }
     }
 }
 
@@ -2093,6 +2227,82 @@ mod file_tests {
     }
 
     #[test]
+    fn a_message_replied_to_in_another_chat_is_read_like_one_in_the_same_chat() {
+        // The shapes of core.telegram.org/bots/api#externalreplyinfo,
+        // #messageorigin and #textquote.
+        let replied = |external_reply: Value| -> IncomingMessage {
+            let message: IncomingMessage = serde_json::from_value(json!({
+                "message_id": 1, "date": 0, "chat": { "id": 42 }, "text": "Sum it up",
+                "external_reply": external_reply
+            }))
+            .unwrap();
+            *message.external_reply.unwrap()
+        };
+        let user = json!({
+            "type": "user", "date": 0,
+            "sender_user": { "id": 8, "is_bot": false, "first_name": "Ivo" }
+        });
+        let report = replied(json!({
+            "origin": user, "document": { "file_id": "d", "file_name": "report.pdf" }
+        }));
+        assert_eq!(report.sender_user_id(), Some(8));
+        assert_eq!(report.document.unwrap().file_id, "d");
+
+        // A GIF and a live photo have no second, older field here.
+        let gif = replied(json!({ "origin": user, "animation": { "file_id": "g" } }));
+        assert_eq!(gif.document.unwrap().file_id, "g");
+        let live = replied(json!({ "origin": user, "live_photo": {
+            "file_id": "v", "photo": [{ "file_id": "p", "width": 1, "height": 1 }]
+        } }));
+        assert_eq!(live.photo.unwrap()[0].file_id, "p");
+        let poll = replied(json!({ "origin": user, "poll": { "question": "When?" } }));
+        assert_eq!(poll.other.map(OtherContent::name), Some("poll"));
+
+        for (origin, name) in [
+            (
+                json!({ "type": "hidden_user", "sender_user_name": "Mia" }),
+                "Mia",
+            ),
+            (
+                json!({ "type": "chat", "sender_chat": { "id": -5, "title": "Trip" } }),
+                "Trip",
+            ),
+            (
+                json!({ "type": "channel", "chat": { "id": -9, "title": "News" }, "message_id": 3 }),
+                "News",
+            ),
+        ] {
+            let message = replied(json!({ "origin": origin }));
+            assert_eq!(message.from.as_ref().unwrap().first_name, name);
+            assert_eq!(message.sender_user_id(), None, "{name} is no known user");
+        }
+        // A kind of author this version doesn't know must not stop polling.
+        let unknown = replied(json!({ "origin": { "type": "later" } }));
+        assert!(unknown.from.is_none());
+    }
+
+    #[test]
+    fn a_quote_is_its_text_or_the_plain_text_of_its_rich_parts() {
+        let quote = |quote: Value| -> String {
+            let message: IncomingMessage = serde_json::from_value(json!({
+                "message_id": 1, "date": 0, "chat": { "id": 42 }, "quote": quote
+            }))
+            .unwrap();
+            message.quote.unwrap().text
+        };
+        assert_eq!(
+            quote(json!({ "text": "Option B.", "position": 0 })),
+            "Option B."
+        );
+        assert_eq!(
+            quote(json!({ "text": "", "position": 0, "rich_texts": [
+                ["Pick ", { "type": "bold", "text": "B" }], "It is cheaper."
+            ] })),
+            "Pick B\nIt is cheaper."
+        );
+    }
+
+    #[test]
     fn content_that_is_neither_text_nor_a_file_is_named() {
         let other = |content: Value| {
             let mut message = json!({ "message_id": 1, "date": 0, "chat": { "id": 42 } });
@@ -2112,6 +2322,10 @@ mod file_tests {
                 Some("sticker"),
             ),
             (json!({ "poll": { "question": "When?" } }), Some("poll")),
+            (
+                json!({ "giveaway_winners": { "winner_count": 1 } }),
+                Some("giveaway"),
+            ),
             (json!({ "location": point }), Some("location")),
             (
                 json!({ "location": point, "venue": { "location": point, "title": "NDK" } }),
