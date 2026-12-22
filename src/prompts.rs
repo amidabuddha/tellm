@@ -56,7 +56,7 @@ impl Prompt {
 /// would be anyway.
 pub fn answered_command(message: &IncomingMessage, bot_user_id: Option<i64>) -> Option<String> {
     let bot_user_id = bot_user_id?;
-    let prompt = message.reply_to_message.as_deref()?;
+    let prompt = message.replied_to_here()?;
     if prompt.from.as_ref().map(|user| user.id) != Some(bot_user_id) {
         return None;
     }
@@ -130,6 +130,13 @@ mod tests {
             answered_command(&reply(quoted, "A fact"), Some(BOT)),
             None,
             "only the bot's own prompt asks"
+        );
+        let mut elsewhere = reply(asked.clone(), "A fact");
+        elsewhere.external_reply = Some(Box::new(message(42, "")));
+        assert_eq!(
+            answered_command(&elsewhere, Some(BOT)),
+            None,
+            "it replies to a message of another chat"
         );
         let answer = message(BOT, "Sure, here is a summary.");
         assert_eq!(answered_command(&reply(answer, "Thanks"), Some(BOT)), None);

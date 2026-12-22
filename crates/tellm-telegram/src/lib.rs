@@ -471,6 +471,15 @@ impl IncomingMessage {
         replied.text = self.quote.as_ref().map(|quote| quote.text.clone());
         Some(Cow::Owned(replied))
     }
+
+    /// The message of this chat that this one replies to. A reply to another
+    /// chat or topic has none, whatever its `reply_to_message` says (see
+    /// [`Self::replied_to`]).
+    pub fn replied_to_here(&self) -> Option<&IncomingMessage> {
+        self.reply_to_message
+            .as_deref()
+            .filter(|_| self.external_reply.is_none())
+    }
 }
 
 /// Telegram's `ExternalReplyInfo`. Unlike in a message, a GIF and a live

@@ -1502,7 +1502,10 @@ itself.
   any caption mentions the bot (`@username` as a whole word, ignoring ASCII
   case, as Telegram compares usernames; checked 2026-11-28 against
   core.telegram.org/bots/api#user) or it replies to one of the bot's
-  messages (`reply_to_message.from` is the bot's getMe id). The text is
+  messages (`reply_to_message.from` is the bot's getMe id). A reply to a
+  message of another chat or topic doesn't count: Telegram gives it the first
+  message of its own thread as `reply_to_message`, which may be the bot's. For
+  the same reason it never answers one of tellm's prompts. The text is
   matched rather than Telegram's mention entities, so the check survives
   joined album captions and split texts. Everything else is logged as
   `route=ignored` and costs nothing.

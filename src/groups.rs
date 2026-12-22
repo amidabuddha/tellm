@@ -55,8 +55,7 @@ pub fn is_addressed(message: &IncomingMessage, bot: Bot<'_>) -> bool {
 
 fn replies_to_bot(message: &IncomingMessage, bot: Bot<'_>) -> bool {
     let author = message
-        .reply_to_message
-        .as_ref()
+        .replied_to_here()
         .and_then(|reply| reply.from.as_ref());
     matches!((author, bot.user_id), (Some(author), Some(bot)) if author.id == bot)
 }
@@ -289,6 +288,11 @@ mod tests {
             &reply(8, "Ivo", "Option B.", "@tellm_bot thoughts?"),
             BOT
         ));
+        // Written in the thread under the bot's message, about a message of
+        // another chat.
+        let mut elsewhere = reply(99, "tellm", "Option B.", "look at this");
+        elsewhere.external_reply = Some(Box::new(message(8, "")));
+        assert!(!is_addressed(&elsewhere, BOT));
     }
 
     #[test]
