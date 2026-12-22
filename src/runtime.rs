@@ -10501,6 +10501,17 @@ mod tests {
 
     #[tokio::test]
     async fn poll_loop_honors_flood_control_preserves_offsets_and_keeps_terminal_responsive() {
+        let long_wait = || {
+            MockResponse::json(
+                429,
+                serde_json::json!({
+                    "ok": false,
+                    "error_code": 429,
+                    "description": "Too Many Requests: retry after 30",
+                    "parameters": { "retry_after": 30 }
+                }),
+            )
+        };
         let telegram = MockHttpServer::start(vec![
             // Poll 1: delivers update 100 -> offset becomes 101.
             MockResponse::json(
@@ -10547,15 +10558,10 @@ mod tests {
                 }),
             ),
             // Poll 5: long 30s flood wait to prove terminal controls & shutdown stay responsive.
-            MockResponse::json(
-                429,
-                serde_json::json!({
-                    "ok": false,
-                    "error_code": 429,
-                    "description": "Too Many Requests: retry after 30",
-                    "parameters": { "retry_after": 30 }
-                }),
-            ),
+            long_wait(),
+            // The reset below can arrive before the loop has read that answer.
+            // It then polls once more and gets the same wait.
+            long_wait(),
         ]);
         let provider = MockHttpServer::start(Vec::new());
         let (mut runtime, handles, terminal_tx, _shutdown_tx) =
@@ -10616,10 +10622,11 @@ mod tests {
             .map(|req| req.json_body()["offset"].as_i64().unwrap())
             .collect();
         assert_eq!(
-            offsets,
-            vec![0, 101, 101, 101, 102],
+            offsets[..5],
+            [0, 101, 101, 101, 102],
             "offsets must be preserved across transient and 429 failures"
         );
+        assert!(offsets[5..].iter().all(|offset| *offset == 102));
     }
 
     #[tokio::test]
