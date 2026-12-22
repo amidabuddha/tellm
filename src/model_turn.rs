@@ -178,16 +178,17 @@ fn reset_notice(reset: HistoryReset) -> Option<String> {
     }
 }
 
-/// Why a model turn failed. A turn that filled the model's context window is
-/// told apart, so the chat can suggest `/summary`. So is a used-up usage
+/// Why a model turn failed. One that was too large for the model is told
+/// apart, so the chat can suggest `/summary`. So is a used-up usage
 /// limit, which no retry fixes until the provider resets it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TurnError {
     pub(crate) message: String,
+    /// The input was too large for the model, or its reply filled what the
+    /// context window had left.
     pub(crate) context_window: bool,
-    /// The provider turned the input down as over the context window, by an
-    /// HTTP error status instead of a reply (see
-    /// [`TurnError::only_input_too_large`]).
+    /// The provider turned the input down as too large, by an HTTP error
+    /// status instead of a reply (see [`TurnError::only_input_too_large`]).
     pub(crate) input_refused: bool,
     pub(crate) usage_limit: bool,
     /// A transport or temporary service failure can keep an existing
@@ -290,7 +291,7 @@ pub(crate) fn provider_error_reply(error: &TurnError) -> String {
     let mut reply = format!("Provider error: {message}");
     if error.context_window {
         reply.push_str(
-            "\nTip: this chat no longer fits the model's context window; /summary carries a summary of it into a new chat",
+            "\nTip: this chat has become too large for the model; /summary carries a summary of it into a new chat",
         );
     } else if message.contains("tellm chatgpt login") {
         reply.push_str(
@@ -997,10 +998,13 @@ mod tests {
         let reply = provider_error_reply(&error);
 
         assert!(
-            reply.starts_with("Provider error: the request exceeds the model's context window"),
+            reply.starts_with("Provider error: the request is too large for the model"),
             "{reply}"
         );
-        assert!(reply.contains("Tip: this chat no longer fits"), "{reply}");
+        assert!(
+            reply.contains("Tip: this chat has become too large"),
+            "{reply}"
+        );
         assert!(reply.contains("/summary carries"), "{reply}");
         assert!(
             !TurnError::from(ProviderError::Api {

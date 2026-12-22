@@ -444,10 +444,11 @@ pub enum ProviderError {
     Http(#[from] reqwest::Error),
     #[error("api error {status}: {message}")]
     Api { status: u16, message: String },
-    /// The provider said the request does not fit the model's context
-    /// window. A wire-format crate returns this only for the error its
-    /// provider documents for that; anything else stays [`Self::Api`].
-    #[error("the request exceeds the model's context window (api error {status}: {message})")]
+    /// The provider said the request is too large: over the model's context
+    /// window, or over the bytes it takes in one request. A wire-format crate
+    /// returns this only for the error its provider documents for that;
+    /// anything else stays [`Self::Api`].
+    #[error("the request is too large for the model (api error {status}: {message})")]
     ContextWindowExceeded { status: u16, message: String },
     /// The account's usage allowance is used up, so the same request won't
     /// succeed until the provider resets it. Returned only where a provider

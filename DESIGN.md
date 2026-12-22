@@ -354,17 +354,23 @@ Notes:
   plain-text page from a proxy or gateway in front of the API) becomes an
   API error with that status and a one-line excerpt, the page title for
   HTML, instead of a JSON decoding error that hides the status.
-- A request over the model's context window is told apart from other API
-  errors only where the provider documents an error for it (checked
-  2026-11-19): Anthropic's HTTP 400 `invalid_request_error` "prompt is too
-  long" (platform.claude.com, context windows); OpenAI's `error.code`
+- A request that is too large for the model is told apart from other API
+  errors only where the provider documents an error for it. Over the context
+  window: Anthropic's HTTP 400 `invalid_request_error` "prompt is too long"
+  (platform.claude.com, context windows); OpenAI's `error.code`
   `context_length_exceeded` (developers.openai.com: the Responses reference
   says only that such a request fails with a 400, and OpenAI's Agents API
   error table defines this code as "Input exceeds the model's context
-  window"); and OpenRouter's `error.metadata.error_type`
-  `context_length_exceeded` on chat completions (openrouter.ai, errors).
-  xAI, Meta, Gemini, DeepSeek and the rest of the chat-completions dialect
-  document none, so theirs stay ordinary API errors. A recognized one
+  window"); OpenRouter's `error.metadata.error_type` `context_length_exceeded`
+  on chat completions (openrouter.ai, errors), all checked 2026-11-19; and
+  Meta's HTTP 400 "the model's context length is only …", which has no code
+  (dev.meta.ai, error handling, checked 2026-12-22). Over the bytes one
+  request may have (checked 2026-12-22): Anthropic's HTTP 413
+  `request_too_large` and OpenRouter's `payload_too_large`. No other 413 is
+  read this way: it could come from a proxy, and Meta documents one for a
+  stored reply (`store: true`, which tellm never sends) that comes after the
+  model has run. xAI, Gemini, DeepSeek and the rest of the chat-completions
+  dialect document none, so theirs stay ordinary API errors. A recognized one
   becomes `ProviderError::ContextWindowExceeded`: the chat's error reply
   suggests `/summary`, and a summary request goes out again with the older
   half of its turns (§ Summaries).

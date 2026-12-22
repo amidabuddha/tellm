@@ -560,6 +560,35 @@ async fn a_prompt_over_the_context_window_is_its_own_error() {
 }
 
 #[tokio::test]
+async fn a_request_over_the_byte_limit_is_too_large_like_one_over_the_window() {
+    let error_of = |kind: &str| {
+        MockResponse::json(
+            413,
+            json!({
+                "type": "error",
+                "error": { "type": kind, "message": "Request exceeds the maximum size" }
+            }),
+        )
+    };
+    let mock = MockAnthropic::start(vec![error_of("request_too_large"), error_of("api_error")]);
+
+    let error = client(&mock).chat(&request()).await.unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            ProviderError::ContextWindowExceeded { status: 413, .. }
+        ),
+        "{error:?}"
+    );
+
+    let error = client(&mock).chat(&request()).await.unwrap_err();
+    assert!(
+        matches!(&error, ProviderError::Api { status: 413, .. }),
+        "only the documented type: {error:?}"
+    );
+}
+
+#[tokio::test]
 async fn other_errors_mentioning_a_long_prompt_stay_ordinary_api_errors() {
     // Only the documented 400 invalid_request_error means the context window.
     let mock = MockAnthropic::start(vec![MockResponse::json(

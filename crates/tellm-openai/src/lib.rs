@@ -38,8 +38,10 @@
 //!   without text is an error, and `content_filter` is a refusal (checked
 //!   2026-11-27, see `incomplete_note`).
 //! - Context window: OpenAI's `error.code` `context_length_exceeded` becomes
-//!   `ProviderError::ContextWindowExceeded`; xAI and Meta document no code
-//!   for it (checked 2026-11-19, see [`CONTEXT_LENGTH_EXCEEDED`]).
+//!   `ProviderError::ContextWindowExceeded` (checked 2026-11-19, see
+//!   [`CONTEXT_LENGTH_EXCEEDED`]), and so does the HTTP 400 that Meta
+//!   documents by its message (checked 2026-12-22, see
+//!   [`META_CONTEXT_LENGTH`]); xAI documents nothing for it.
 //! - Usage: `usage.input_tokens` includes cache reads and writes;
 //!   `input_tokens_details.cached_tokens` counts billed reads and
 //!   `input_tokens_details.cache_write_tokens` billed writes, so ordinary input
@@ -321,7 +323,14 @@ impl Responses {
         let response_body = if self.chatgpt_plan {
             self.send_plan_request(body).await?
         } else {
-            self.send_request(&body, !is_xai && !is_meta).await?
+            let errors = if is_xai {
+                Errors::Undocumented
+            } else if is_meta {
+                Errors::Meta
+            } else {
+                Errors::OpenAi
+            };
+            self.send_request(&body, errors).await?
         };
         let output = response_body
             .get("output")
@@ -540,11 +549,10 @@ fn responses_usage(body: &Value, output: &[Value], openai: bool) -> Option<Usage
 }
 
 impl Responses {
-    /// `is_openai` says whether OpenAI's error codes apply to the reply.
     async fn send_request(
         &self,
         body: &RequestBody<&Value>,
-        is_openai: bool,
+        errors: Errors,
     ) -> Result<Value, ProviderError> {
         let response = self
             .http
@@ -557,7 +565,7 @@ impl Responses {
 
         match read_provider_response(response).await? {
             ProviderReply::Success(body) => Ok(body),
-            ProviderReply::Error { status, body } => Err(api_error(status, &body, is_openai)),
+            ProviderReply::Error { status, body } => Err(api_error(status, &body, errors)),
         }
     }
 
@@ -969,20 +977,37 @@ fn extract_images(output: &[Value]) -> Vec<GeneratedImage> {
 /// the Responses reference says such a request "will fail with a 400 error"
 /// without naming a code, and OpenAI's error tables define this one as
 /// "Input exceeds the model's context window" (Agents API errors and
-/// recovery). xAI and Meta document no code for it (docs.x.ai debugging
-/// errors and Responses reference; dev.meta.ai Responses API, which says
-/// only that an over-context request fails with HTTP 400), so their errors
-/// are not read this way.
+/// recovery).
 pub const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
+
+/// What Meta's message says when the input and the output it leaves room for
+/// don't fit the model's context window. Its HTTP 400 has no code for that
+/// (checked 2026-12-22 against dev.meta.ai, error handling).
+pub const META_CONTEXT_LENGTH: &str = "the model's context length is only";
+
+/// Whose documented errors a failed request is read with. xAI documents none
+/// for the context window (docs.x.ai debugging errors and Responses
+/// reference, checked 2026-11-19).
+#[derive(Clone, Copy)]
+enum Errors {
+    OpenAi,
+    Meta,
+    Undocumented,
+}
 
 /// Turns an error response into a [`ProviderError`], telling a request over
 /// the context window apart from other API errors where the provider
-/// documents a code for it.
-fn api_error(status: u16, body: &Value, is_openai: bool) -> ProviderError {
+/// documents how it says so.
+fn api_error(status: u16, body: &Value, errors: Errors) -> ProviderError {
     let message = api_error_message(body);
-    if is_openai
-        && body.pointer("/error/code").and_then(Value::as_str) == Some(CONTEXT_LENGTH_EXCEEDED)
-    {
+    let over_window = match errors {
+        Errors::OpenAi => {
+            body.pointer("/error/code").and_then(Value::as_str) == Some(CONTEXT_LENGTH_EXCEEDED)
+        }
+        Errors::Meta => status == 400 && message.contains(META_CONTEXT_LENGTH),
+        Errors::Undocumented => false,
+    };
+    if over_window {
         ProviderError::ContextWindowExceeded { status, message }
     } else {
         ProviderError::Api { status, message }

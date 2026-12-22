@@ -517,12 +517,20 @@ fn is_supported_image(media_type: &str) -> bool {
 pub const PROMPT_TOO_LONG: &str = "prompt is too long";
 
 /// Turns an error response into a [`ProviderError`], telling a request over
-/// the context window apart from other API errors.
+/// the context window, or over the bytes one request may have, apart from
+/// other API errors. The latter is an HTTP 413 `request_too_large` (checked
+/// 2026-12-22 against platform.claude.com, API errors and request size
+/// limits).
 fn api_error(status: u16, body: &Value) -> ProviderError {
     let message = api_error_message(body);
-    let invalid_request =
-        body.pointer("/error/type").and_then(Value::as_str) == Some("invalid_request_error");
-    if status == 400 && invalid_request && message.to_ascii_lowercase().contains(PROMPT_TOO_LONG) {
+    let too_large = match body.pointer("/error/type").and_then(Value::as_str) {
+        Some("invalid_request_error") => {
+            status == 400 && message.to_ascii_lowercase().contains(PROMPT_TOO_LONG)
+        }
+        Some("request_too_large") => status == 413,
+        _ => false,
+    };
+    if too_large {
         ProviderError::ContextWindowExceeded { status, message }
     } else {
         ProviderError::Api { status, message }

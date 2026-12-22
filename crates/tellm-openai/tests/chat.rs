@@ -614,6 +614,46 @@ async fn xai_and_meta_errors_are_not_read_with_openai_codes() {
 }
 
 #[tokio::test]
+async fn metas_message_says_that_the_context_window_is_full() {
+    let refused = |message: &str| {
+        MockResponse::json(
+            400,
+            json!({ "error": {
+                "message": message,
+                "type": "invalid_request_error",
+                "param": null,
+                "code": null
+            }}),
+        )
+    };
+    let over_window = "You passed 1200064 input tokens and requested 1 output tokens. However, \
+         the model's context length is only 1048576 tokens, resulting in a maximum input length \
+         of 1048575 tokens. Please reduce the length of the input prompt";
+    for (model, message, recognized) in [
+        ("muse-wonder-1.0", over_window, true),
+        ("muse-wonder-1.0", "Invalid value for 'input'.", false),
+        ("grok-4.7", over_window, false),
+        ("gpt-6.3-astra", over_window, false),
+    ] {
+        let mock = MockOpenAi::start(vec![refused(message)]);
+        let mut req = request();
+        req.model = model.to_string();
+        req.image_generation = false;
+
+        let error = client(&mock).chat(&req).await.unwrap_err();
+
+        assert_eq!(
+            matches!(
+                &error,
+                ProviderError::ContextWindowExceeded { status: 400, .. }
+            ),
+            recognized,
+            "{model}: {error:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn xai_image_generation_is_reported_unsupported_before_network() {
     let mut req = request();
     req.model = "grok-4.5".to_string();

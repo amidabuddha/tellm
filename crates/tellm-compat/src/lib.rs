@@ -421,15 +421,24 @@ fn extract_text(message: &Value) -> String {
 /// api-docs.deepseek.com), so only an openrouter.ai URL is read this way.
 pub const OPENROUTER_CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
 
-/// Turns an error response into a [`ProviderError`], telling a request over
-/// the context window apart from other API errors where the endpoint
-/// documents a code for it.
+/// OpenRouter's code for a request body over its size limit, an HTTP 413 with
+/// the same `error_type` field (checked 2026-12-22 against openrouter.ai,
+/// errors and debugging).
+pub const OPENROUTER_PAYLOAD_TOO_LARGE: &str = "payload_too_large";
+
+/// Turns an error response into a [`ProviderError`], telling a request that
+/// is too large apart from other API errors where the endpoint documents a
+/// code for it.
 fn api_error(status: u16, body: &Value, is_openrouter: bool) -> ProviderError {
     let message = api_error_message(body);
     let error_type = body
         .pointer("/error/metadata/error_type")
         .and_then(Value::as_str);
-    if is_openrouter && error_type == Some(OPENROUTER_CONTEXT_LENGTH_EXCEEDED) {
+    let too_large = matches!(
+        error_type,
+        Some(OPENROUTER_CONTEXT_LENGTH_EXCEEDED | OPENROUTER_PAYLOAD_TOO_LARGE)
+    );
+    if is_openrouter && too_large {
         ProviderError::ContextWindowExceeded { status, message }
     } else {
         ProviderError::Api { status, message }
@@ -480,23 +489,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_openrouter_context_errors_are_read_as_the_context_window() {
-        let body = json!({
-            "error": {
-                "code": 400,
-                "message": "This endpoint's maximum context length is 131072 tokens.",
-                "metadata": { "error_type": "context_length_exceeded" }
-            }
-        });
-
-        assert!(matches!(
-            api_error(400, &body, true),
-            ProviderError::ContextWindowExceeded { status: 400, .. }
-        ));
-        assert!(matches!(
-            api_error(400, &body, false),
-            ProviderError::Api { status: 400, .. }
-        ));
+    fn only_openrouters_errors_say_that_a_request_is_too_large() {
+        for (status, message, error_type) in [
+            (
+                400,
+                "This endpoint's maximum context length is 131072 tokens.",
+                "context_length_exceeded",
+            ),
+            (413, "Request body too large.", "payload_too_large"),
+        ] {
+            let body = json!({
+                "error": {
+                    "code": status,
+                    "message": message,
+                    "metadata": { "error_type": error_type }
+                }
+            });
+            assert!(matches!(
+                api_error(status, &body, true),
+                ProviderError::ContextWindowExceeded { .. }
+            ));
+            assert!(matches!(
+                api_error(status, &body, false),
+                ProviderError::Api { .. }
+            ));
+        }
         assert!(matches!(
             api_error(400, &json!({ "error": { "message": "bad" } }), true),
             ProviderError::Api { status: 400, .. }
