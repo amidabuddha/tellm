@@ -562,7 +562,8 @@ final word.
   note (kept out of stored history), while an empty cutoff fails without saving.
   On `/summary`, an incomplete reply from Gemini (or any other provider) is
   rejected so a fragment or cutoff notice never replaces your chat; your
-  conversation stays intact and `/summary` can be tried again. Safety-blocked
+  conversation stays intact, and running `/summary` again sends a new request
+  that may incur another charge or use more plan quota. Safety-blocked
   Gemini responses are reported as refusals without saving, and replies that
   require background execution or a continuation token (such as decodes past
   64K output tokens) fail with an unsupported follow-up error.

@@ -184,6 +184,17 @@ pub fn failed_reply(error: &str) -> String {
     )
 }
 
+/// What the chat gets when a summary reply was cut off before finishing.
+/// The conversation stays intact, and retrying `/summary` sends a new
+/// provider request that may incur another charge or use more plan quota.
+pub fn incomplete_reply() -> String {
+    format!(
+        "Couldn't summarize this chat: {INCOMPLETE_SUMMARY_ERROR}, so your conversation \
+         history is intact. Another /summary runs a new request that may incur another \
+         charge or use more plan quota."
+    )
+}
+
 /// What the chat gets when its history was cut to the byte cap.
 pub fn pruned_notice(dropped: usize) -> String {
     format!(
@@ -252,6 +263,16 @@ mod tests {
             failed_reply("api error 500: boom"),
             "Couldn't summarize this chat, so it continues unchanged. /summary tries again.\n\
              Provider error: api error 500: boom"
+        );
+        assert_eq!(
+            incomplete_reply(),
+            "Couldn't summarize this chat: the summary was cut off before it finished, so your \
+             conversation history is intact. Another /summary runs a new request that may incur \
+             another charge or use more plan quota."
+        );
+        assert!(
+            !failed_reply("api error 500: boom").contains("cut off"),
+            "unrelated summary errors must keep their own wording"
         );
         assert_eq!(
             pruned_notice(1),

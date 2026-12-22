@@ -3480,7 +3480,7 @@ async fn summarize_into_new_chat(
             log::warn!(
                 target: "tellm::model",
                 "summary failed chat_id={chat_id} error={:?}",
-                error.message
+                error.turn.message
             );
             let reset_rx = {
                 let mut rooms = handles.rooms.lock().await;
@@ -3492,7 +3492,11 @@ async fn summarize_into_new_chat(
             if let Some(reset_rx) = reset_rx
                 && worker_can_reply(chat_id, handles, cancelled).await
             {
-                let reply = summary::failed_reply(&error.message);
+                let reply = if error.incomplete {
+                    summary::incomplete_reply()
+                } else {
+                    summary::failed_reply(&error.turn.message)
+                };
                 match handles
                     .telegram
                     .with_retry_cancel(reset_rx)
@@ -3553,6 +3557,12 @@ async fn summarize_into_new_chat(
     Ok(true)
 }
 
+#[derive(Debug)]
+struct SummaryError {
+    turn: model_turn::TurnError,
+    incomplete: bool,
+}
+
 /// Sends a summary request. When the provider says it is over the model's
 /// context window, the request is sent again with the older half of the
 /// turns left out, until it fits or a single turn was too much. Returns the
@@ -3561,24 +3571,30 @@ async fn send_summary_request<F, Sent>(
     mut request: ChatRequest,
     turns: &rooms::TurnHistory,
     mut send: F,
-) -> (Result<ChatResponse, model_turn::TurnError>, usize)
+) -> (Result<ChatResponse, SummaryError>, usize)
 where
     F: FnMut(ChatRequest) -> Sent,
     Sent: std::future::Future<Output = Result<ChatResponse, model_turn::TurnError>>,
 {
     let mut sent = turns.len();
     loop {
-        let result = send(request.clone()).await.and_then(|response| {
-            if response.incomplete {
-                Err(summary::INCOMPLETE_SUMMARY_ERROR.to_string().into())
-            } else if response.text.trim().is_empty() {
-                Err(summary::EMPTY_SUMMARY_ERROR.to_string().into())
-            } else {
-                Ok(response)
-            }
-        });
+        let result = match send(request.clone()).await {
+            Ok(response) if response.incomplete => Err(SummaryError {
+                turn: summary::INCOMPLETE_SUMMARY_ERROR.to_string().into(),
+                incomplete: true,
+            }),
+            Ok(response) if response.text.trim().is_empty() => Err(SummaryError {
+                turn: summary::EMPTY_SUMMARY_ERROR.to_string().into(),
+                incomplete: false,
+            }),
+            Ok(response) => Ok(response),
+            Err(turn) => Err(SummaryError {
+                turn,
+                incomplete: false,
+            }),
+        };
         match result {
-            Err(error) if error.context_window => match summary::fewer_turns(sent) {
+            Err(error) if error.turn.context_window => match summary::fewer_turns(sent) {
                 Some(keep) => {
                     log::info!(
                         target: "tellm::model",
@@ -7932,7 +7948,9 @@ mod tests {
                 async { Err(too_long()) }
             })
             .await;
-        assert!(result.unwrap_err().context_window);
+        let too_long_err = result.unwrap_err();
+        assert!(too_long_err.turn.context_window);
+        assert!(!too_long_err.incomplete);
         assert_eq!(left_out, 4);
         assert_eq!(sent, vec![10, 6, 4, 2]);
 
@@ -7943,7 +7961,9 @@ mod tests {
                 async { Err(model_turn::TurnError::from("boom".to_string())) }
             })
             .await;
-        assert_eq!(result.unwrap_err().message, "boom");
+        let other_err = result.unwrap_err();
+        assert_eq!(other_err.turn.message, "boom");
+        assert!(!other_err.incomplete);
         assert_eq!((attempts, left_out), (1, 0));
 
         let (result, _) =
@@ -7951,7 +7971,28 @@ mod tests {
                 Ok(summary_reply(" \n"))
             })
             .await;
-        assert_eq!(result.unwrap_err().message, summary::EMPTY_SUMMARY_ERROR);
+        let empty_err = result.unwrap_err();
+        assert_eq!(empty_err.turn.message, summary::EMPTY_SUMMARY_ERROR);
+        assert!(!empty_err.incomplete);
+
+        let mut incomplete_attempts = 0;
+        let (result, left_out) =
+            send_summary_request(summary_request_for(&turns), &turns, |_request| {
+                incomplete_attempts += 1;
+                async {
+                    let mut reply = summary_reply("partial");
+                    reply.incomplete = true;
+                    Ok(reply)
+                }
+            })
+            .await;
+        let incomplete_err = result.unwrap_err();
+        assert!(incomplete_err.incomplete);
+        assert_eq!(
+            incomplete_err.turn.message,
+            summary::INCOMPLETE_SUMMARY_ERROR
+        );
+        assert_eq!((incomplete_attempts, left_out), (1, 0));
     }
 
     /// A press of one of the buttons under the offer to summarize.
@@ -10901,7 +10942,7 @@ mod tests {
 
     #[tokio::test]
     async fn incomplete_summary_keeps_conversation_intact_across_providers() {
-        let expected_cutoff_reply = summary::failed_reply(summary::INCOMPLETE_SUMMARY_ERROR);
+        let expected_cutoff_reply = summary::incomplete_reply();
         let initial_reply_cost = cost::ReplyCost::new(
             Some(tellm_core::Usage {
                 input_tokens: 100,
@@ -11030,6 +11071,15 @@ mod tests {
             sent_texts(&telegram).last().unwrap(),
             &expected_cutoff_reply,
             "user must be told the summary was cut off and the conversation continues unchanged"
+        );
+        let cutoff_notice = sent_texts(&telegram).last().unwrap().clone();
+        assert!(
+            cutoff_notice.contains("history is intact")
+                && cutoff_notice.contains("/summary")
+                && cutoff_notice.contains("new request")
+                && cutoff_notice.contains("charge")
+                && cutoff_notice.contains("plan quota"),
+            "incomplete summary notice must explain intact history and manual retry cost/quota: {cutoff_notice}"
         );
 
         // Incomplete text summary: must hit mock once more, notify cutoff, and keep history + cost.
@@ -11183,6 +11233,40 @@ mod tests {
                 "{label}: failed incomplete summary must leave chat cost unchanged"
             );
         }
+
+        // 3. Unrelated provider failure (HTTP 500) keeps failed_reply wording
+        //    instead of the incomplete-summary notice, and leaves history/cost intact.
+        let tg_err = telegram_mock();
+        let srv_err = MockHttpServer::start(vec![MockResponse::json(
+            500,
+            serde_json::json!({ "error": { "message": "upstream overloaded" } }),
+        )]);
+        let mut h_err = mock_handles(&tg_err, &srv_err);
+        h_err.dispatch = dummy_key_provider_dispatcher();
+        let turn_err = compat_turn("Original question", "Original answer");
+        let cost_err_before = {
+            let mut rooms = h_err.rooms.lock().await;
+            let room = rooms.get_or_default(42);
+            room.append_turn(WireFormat::Compat, turn_err.clone());
+            room.cost.record(&initial_reply_cost);
+            room.cost
+        };
+        handle_allowed_message(42, text_message("/summary"), &h_err, &cancelled)
+            .await
+            .unwrap();
+        assert_eq!(srv_err.requests().len(), 1);
+        let err_notice = sent_texts(&tg_err).last().unwrap().clone();
+        assert!(
+            err_notice.starts_with("Couldn't summarize this chat, so it continues unchanged.")
+                && err_notice.contains("upstream overloaded")
+                && !err_notice.contains("cut off"),
+            "unrelated summary failure must keep failed_reply wording: {err_notice}"
+        );
+        let rooms = h_err.rooms.lock().await;
+        let room = rooms.get(42).unwrap();
+        assert_eq!(room.history, turn_err);
+        assert_eq!(room.summary, None);
+        assert_eq!(room.cost, cost_err_before);
     }
 
     #[tokio::test(flavor = "current_thread")]
