@@ -507,24 +507,38 @@ Notes:
   again.
 - **File upload requires no extraction.** Files and images pass through
   natively, each only to a provider that documents its type (checked
-  2026-12-22: platform.claude.com Files API, developers.openai.com file
-  inputs, docs.grok.com files, dev.meta.ai file handling, ai.google.dev
-  Interactions API reference):
+  2026-12-22: platform.claude.com Files API; developers.openai.com file
+  inputs, audio understanding, and Sign in with ChatGPT limitations;
+  docs.grok.com files; dev.meta.ai file handling; ai.google.dev Interactions
+  API reference):
 
-  | File | Anthropic | OpenAI, API and plan | xAI | Meta | Gemini | Chat completions |
-  |---|---|---|---|---|---|---|
-  | PDF | yes | yes | yes | yes | yes | no |
-  | Word, Excel, PowerPoint | no | yes | no | no | yes | no |
-  | OpenDocument | no | only `.odt` | no | no | yes | no |
-  | RTF, Pages, Keynote | no | yes | no | no | no | no |
+  | File | Anthropic | OpenAI API | ChatGPT plan | xAI | Meta | Gemini | Chat completions |
+  |---|---|---|---|---|---|---|---|
+  | PDF | yes | yes | yes | yes | yes | yes | no |
+  | Word, Excel, PowerPoint | no | yes | yes | no | no | yes | no |
+  | OpenDocument | no | only `.odt` | only `.odt` | no | no | yes | no |
+  | RTF, Pages, Keynote | no | yes | yes | no | no | no | no |
+  | Voice note (OGG) | no | GPT-6.3 Astra | no | no | no | yes | no |
+  | Audio file | no | GPT-6.3 Astra | no | no | MP3, WAV | yes | no |
+  | Video | no | no | no | no | MP4 | yes | no |
 
-  They go as Anthropic and Gemini `document` blocks and as Responses
-  `input_file` items. OpenAI and Meta take the bytes as a data URL, xAI as
-  plain base64 with the type in `mime_type` (docs.x.ai/openapi.json). Any
-  other file is refused by the provider crate before the request is sent
-  (`check_file_types`), since a provider that ignored the file would bill an
-  answer to its caption alone. The reply names the file and a way around it:
-  a PDF or text, a screenshot for a chat-completions model, or `/model`.
+  Documents go as Anthropic and Gemini `document` blocks and as Responses
+  `input_file` items, recordings as Gemini `audio` and `video` blocks and as
+  Responses `input_audio` and `input_video` items. OpenAI and Meta take the
+  bytes as a data URL, xAI as plain base64 with the type in `mime_type`
+  (docs.x.ai/openapi.json). Any other file is refused by its provider crate
+  before the request is sent (`unsupported_file` in the core), since a
+  provider that ignored the file would bill an answer to the words around it
+  alone. The reply names the file and a way around it: a PDF or text, a
+  screenshot for a chat-completions model, or `/model`.
+  - The core has no variant per kind: a `Document` is any file, told apart by
+    its media type.
+  - Which OpenAI models take audio is left to OpenAI, which refuses it for the
+    others, so a new model needs no change here. OpenAI reads video only
+    through a tool of its own (`video_read`) that works on uploaded files,
+    which tellm doesn't offer (no agent tooling).
+  - Telegram's own kinds (voice note, audio, video, round video message, and a
+    GIF, which arrives as a document) stand in for a missing type or name.
 - **A text file goes to every model as text**, under a heading with its name
   (`File notes.md:`): plain text, Markdown, CSV, code, subtitles, SVG and any
   other file that holds valid UTF-8, or UTF-16 with a byte order mark, and no
@@ -1077,37 +1091,39 @@ calls a billing API and never fetches prices.
   research rewrite described in § Research). Terminal `reset` clears all in-memory
   histories while keeping room settings. Monotonic room generations prevent an
   older in-flight result or rollback from repopulating reset or revoked state.
-- The `model_turn` boundary converts Telegram text, photos, and documents into
-  core content parts. Downloads accept files up to 20 MiB. Declared oversize
-  files are rejected before download; unknown-length bodies are read
-  incrementally and stopped at the same limit.
+- The `model_turn` boundary converts Telegram text, photos, files, voice
+  notes, audio and video into core content parts. Downloads accept files up to
+  20 MiB; Telegram gives bots none over 20 MB (checked 2026-12-22 against
+  core.telegram.org/bots/api#getfile). Declared oversize files are rejected
+  before download; unknown-length bodies are read incrementally and stopped at
+  the same limit. One item of an album that can't be sent stops the whole
+  album, so nothing is left out unsaid.
 - A reply carries the message it replies to, in every kind of chat and mode:
   that message's text or caption, each line after `> `, under a heading that
   says whose it is ("Replying to your earlier message:" for the bot's,
-  "Replying to my earlier message:" for the sender's own, otherwise
-  "Replying to NAME:"), then its photo or file, downloaded again under the
-  same limits, then the reply. A rich message, as the bot's replies are, has
-  no text: Telegram returns its content only as `rich_message` blocks
-  (checked 2026-12-21 against core.telegram.org/bots/api#richmessage and the
-  Bot API server's Client.cpp). The quote shows their plain text, a blank
-  line between blocks: list items after their labels, table cells with ` | `
-  between them, a media block by its caption, and no buttons. A quoted
-  message of the bot's loses its cost line or ChatGPT plan footer, so the
-  model never sees its own bill. With no photo or file between them, quote
-  and reply are one text. A reply with no text of its own but a photo or
-  file puts "My reply:" before its own, so the two don't run together. The
-  quote is part of the turn: chat mode keeps it in the history like the rest
-  of the message, and a quoted photo costs its image tokens again. A quoted
-  file that is too large fails the turn ("quoted photo is too large …").
-  Telegram sends only the one replied-to message (checked 2026-12-21 against
+  "Replying to my earlier message:" for the sender's own, otherwise "Replying
+  to NAME:"), then its photo or file, downloaded again under the same limits,
+  then the reply. A rich message, as the bot's replies are, has no text:
+  Telegram returns its content only as `rich_message` blocks (checked
+  2026-12-21 against core.telegram.org/bots/api#richmessage and the Bot API
+  server's Client.cpp). The quote shows their plain text, a blank line between
+  blocks: list items after their labels, table cells with ` | ` between them,
+  a media block by its caption, and no buttons. A quoted message of the bot's
+  loses its cost line or ChatGPT plan footer, so the model never sees its own
+  bill. With no photo or file between them, quote and reply are one text. A
+  reply with no text of its own but a photo or file puts "My reply:" before
+  its own, so the two don't run together. The quote is part of the turn: chat
+  mode keeps it in the history like the rest of the message, and a quoted
+  photo costs its image tokens again. A quoted file that is too large fails
+  the turn ("quoted photo is too large …"). Telegram sends only the one
+  replied-to message (checked 2026-12-21 against
   core.telegram.org/bots/api#message), so a reply to one item of an album
-  carries that item alone. A replied-to message with neither text nor a
-  photo or file, such as a sticker or a service message, adds nothing; a
+  carries that item alone. A replied-to message with neither text nor a photo
+  or file of any kind, such as a sticker or a service message, adds nothing; a
   reply with nothing of its own, such as a sticker, is ignored. A reply to a
-  message in another chat (`external_reply`) carries nothing of it. The
-  update log shows the quote's shape, as in
-  `input=text(12)+reply(photo+caption(42))` or
-  `input=text(4)+reply(rich(310))`.
+  message in another chat (`external_reply`) carries nothing of it. The update
+  log shows the quote's shape, as in `input=text(12)+reply(photo+caption(42))`
+  or `input=text(4)+reply(rich(310))`.
 - Albums are one turn. Telegram delivers photos or files sent together as one
   message per item sharing a `media_group_id` (2-10 items, checked 2026-11-27
   against core.telegram.org/bots/api#sendmediagroup). The room's worker

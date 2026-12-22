@@ -526,13 +526,17 @@ final word.
   since a summary is one more request over the whole chat. Keeping going
   past 4 MiB drops the oldest turns before your next message. `/summary`
   summarizes at any time.
-- **Attachments:** up to 20 MiB each.
+- **Attachments:** up to 20 MB each, the most Telegram lets bots download.
   - Text files of any kind (notes, Markdown, CSV, code, subtitles) work with
     every model. They can be in an older encoding such as Windows-1251; if a
     very short one comes out garbled, save it as UTF-8.
   - PDFs work with every model except the chat-completions ones (Ollama,
     DeepSeek and the like). Word, Excel and PowerPoint files work with OpenAI
     and Gemini models; for another model, save them as PDF.
+  - Voice notes, audio and videos work with Gemini models. GPT-6.3 Astra
+    takes voice notes and audio with an API key, though not on a ChatGPT plan;
+    Muse models take MP3, WAV and MP4 files. A recording stays in the chat
+    and is billed again with every later message; `/new` starts without it.
   - tellm never answers without a file you sent: when the model can't read
     it, nothing is sent or billed, and the reply says what works.
 - **Replies:** replying to a message sends that message along, with its

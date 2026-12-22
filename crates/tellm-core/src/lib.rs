@@ -580,13 +580,18 @@ pub fn check_file_types(
         } = part
             && !supported(media_type)
         {
-            let name = name.as_deref().unwrap_or("no name");
-            return Err(ProviderError::Unsupported(format!(
-                "{endpoint} does not support {media_type} files ({name})"
-            )));
+            return Err(unsupported_file(endpoint, media_type, name.as_deref()));
         }
     }
     Ok(())
+}
+
+/// The error of [`check_file_types`] for one file.
+pub fn unsupported_file(endpoint: &str, media_type: &str, name: Option<&str>) -> ProviderError {
+    let name = name.unwrap_or("no name");
+    ProviderError::Unsupported(format!(
+        "{endpoint} does not support {media_type} files ({name})"
+    ))
 }
 
 /// Appended to the text of a reply that stopped at the provider's output

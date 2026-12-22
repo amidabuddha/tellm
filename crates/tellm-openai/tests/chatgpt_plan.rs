@@ -325,3 +325,32 @@ async fn image_generation_and_research_are_refused_without_a_request() {
     ));
     assert!(server.requests().is_empty());
 }
+
+#[tokio::test]
+async fn a_plan_reads_files_but_refuses_audio_and_video_before_sending() {
+    let file = |media_type: &str, name: &str| ContentPart::Document {
+        media_type: media_type.to_string(),
+        base64: "QUJD".to_string(),
+        name: Some(name.to_string()),
+    };
+    for (media_type, name) in [("audio/ogg", "voice note"), ("video/mp4", "clip.mp4")] {
+        let server = MockHttpServer::start(Vec::new());
+        let mut ask = request();
+        ask.input.push(file(media_type, name));
+
+        let error = plan(&server).chat(&ask).await.unwrap_err();
+
+        assert!(
+            matches!(&error, ProviderError::Unsupported(message) if *message
+                == format!("a ChatGPT plan does not support {media_type} files ({name})")),
+            "{error:?}"
+        );
+        assert!(server.requests().is_empty(), "{name}");
+    }
+
+    let done = finished("completed", json!([message("Read.")]));
+    let server = MockHttpServer::start(vec![stream_response(&[done])]);
+    let mut ask = request();
+    ask.input = vec![file("application/pdf", "a.pdf")];
+    assert_eq!(plan(&server).chat(&ask).await.unwrap().text, "Read.");
+}

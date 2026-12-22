@@ -297,11 +297,19 @@ pub(crate) fn provider_error_reply(error: &TurnError) -> String {
 /// § File upload.
 fn refused_file_tip(message: &str) -> Option<&'static str> {
     let (endpoint, refused) = message.split_once(" does not support ")?;
-    refused.split_once(" files (")?;
-    Some(if endpoint.ends_with("chat completions compat") {
-        "\nTip: this model reads only text files and pictures; send a screenshot as a photo, or switch with /model to a Claude, OpenAI or Gemini model"
-    } else {
-        "\nTip: send it as a PDF or as text. OpenAI and Gemini models also read Word, Excel and PowerPoint files; /model switches"
+    let (media_type, _) = refused.split_once(" files (")?;
+    let on_gemini = endpoint.ends_with("Gemini Interactions");
+    Some(match media_type.split('/').next() {
+        Some("audio") if on_gemini => "\nTip: save it as MP3 and send that",
+        Some("audio") => "\nTip: Gemini models take voice notes and audio files; /model switches",
+        Some("video") if on_gemini => "\nTip: save it as MP4 and send that",
+        Some("video") => "\nTip: Gemini models take videos; /model switches",
+        _ if endpoint.ends_with("chat completions compat") => {
+            "\nTip: this model reads only text files and pictures; send a screenshot as a photo, or switch with /model to a Claude, OpenAI or Gemini model"
+        }
+        _ => {
+            "\nTip: send it as a PDF or as text. OpenAI and Gemini models also read Word, Excel and PowerPoint files; /model switches"
+        }
     })
 }
 
@@ -492,7 +500,7 @@ fn quote_of(message: &IncomingMessage, bot_user_id: Option<i64>) -> Option<Quote
     })
 }
 
-/// Whose photo or file is downloaded, for its error messages.
+/// Whose attachment is downloaded, for its error messages.
 #[derive(Debug, Clone, Copy)]
 enum Attachments {
     Own,
@@ -525,11 +533,10 @@ async fn push_attachment_parts(
         });
     }
 
-    if let Some(document) = &message.document {
-        let kind = whose.kind("document");
-        let bytes =
-            download_attachment(telegram, &document.file_id, document.file_size, &kind).await?;
-        parts.push(attachments::content_part(document, bytes)?);
+    for (kind, file) in attachments::files(message) {
+        let label = whose.kind(kind.label());
+        let bytes = download_attachment(telegram, &file.file_id, file.file_size, &label).await?;
+        parts.push(attachments::content_part(kind, file, bytes)?);
     }
 
     Ok(())
@@ -568,9 +575,8 @@ fn validate_attachment_size(kind: &str, size: usize) -> Result<(), String> {
 
 fn attachment_too_large_error(kind: &str, size: usize) -> String {
     format!(
-        "{kind} is too large ({:.1} MiB); maximum attachment size is {} MiB",
+        "{kind} is too large ({:.1} MiB); Telegram lets bots download at most 20 MB",
         size as f64 / (1024.0 * 1024.0),
-        MAX_ATTACHMENT_BYTES / (1024 * 1024)
     )
 }
 
@@ -726,7 +732,7 @@ pub(crate) fn has_photo(message: &IncomingMessage) -> bool {
 }
 
 fn has_attachment(message: &IncomingMessage) -> bool {
-    has_photo(message) || message.document.is_some()
+    has_photo(message) || attachments::files(message).next().is_some()
 }
 
 fn largest_photo(photos: Option<&[PhotoSize]>) -> Option<&PhotoSize> {
@@ -885,6 +891,19 @@ mod tests {
         assert!(claude.contains("send it as a PDF"), "{claude}");
         assert!(!claude.contains("/websearch"), "{claude}");
         assert!(!claude.contains("/imagegen"), "{claude}");
+        for (endpoint, media_type, tip) in [
+            ("a ChatGPT plan", "audio/ogg", "Gemini models take voice"),
+            (
+                "Anthropic Messages",
+                "video/mp4",
+                "Gemini models take videos",
+            ),
+            ("Gemini Interactions", "audio/amr", "save it as MP3"),
+            ("Gemini Interactions", "video/x-matroska", "save it as MP4"),
+        ] {
+            let reply = refused(endpoint, media_type, "recording");
+            assert!(reply.contains(tip), "{reply}");
+        }
     }
 
     #[test]
@@ -1079,7 +1098,7 @@ mod tests {
         assert!(validate_attachment_size("photo", MAX_ATTACHMENT_BYTES).is_ok());
         let error = validate_attachment_size("document", MAX_ATTACHMENT_BYTES + 1).unwrap_err();
         assert!(error.contains("document is too large"), "{error}");
-        assert!(error.contains("20 MiB"), "{error}");
+        assert!(error.contains("at most 20 MB"), "{error}");
     }
 
     #[test]
@@ -1765,9 +1784,86 @@ mod tests {
                     "image:{}",
                     String::from_utf8(BASE64.decode(base64).unwrap()).unwrap()
                 ),
-                other => panic!("unexpected part {other:?}"),
+                ContentPart::Document {
+                    media_type, base64, ..
+                } => format!(
+                    "{media_type}:{}",
+                    String::from_utf8(BASE64.decode(base64).unwrap()).unwrap()
+                ),
             })
             .collect()
+    }
+
+    fn telegram_file(file_id: &str, mime_type: Option<&str>) -> Option<tellm_telegram::Document> {
+        Some(tellm_telegram::Document {
+            file_id: file_id.to_string(),
+            file_name: None,
+            mime_type: mime_type.map(str::to_string),
+            file_size: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_mixed_album_sends_every_item_in_order() {
+        use tellm_test_support::MockHttpServer;
+        let server = MockHttpServer::start(downloads(&[
+            ("photos/a.jpg", b"first"),
+            ("videos/b.mp4", b"second"),
+            ("photos/c.jpg", b"third"),
+        ]));
+        let telegram = Telegram::with_base_urls("token", server.base_url(), server.base_url());
+        let mut album = photo_message("a");
+        album.caption = Some("our trip".to_string());
+        let mut video = photo_message("b");
+        video.photo = None;
+        video.video = telegram_file("b", Some("video/mp4"));
+        album.album = vec![video, photo_message("c")];
+
+        let parts = content_parts_from_message(&telegram, &album, None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            shown(&parts),
+            [
+                "text:our trip",
+                "image:first",
+                "video/mp4:second",
+                "image:third"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_carries_a_quoted_voice_note_and_its_own() {
+        use tellm_test_support::MockHttpServer;
+        let server = MockHttpServer::start(downloads(&[
+            ("voice/q.oga", b"theirs"),
+            ("voice/o.oga", b"mine"),
+        ]));
+        let telegram = Telegram::with_base_urls("token", server.base_url(), server.base_url());
+        // A voice note has no text at all, so only the file says it is there.
+        let mut theirs = text_from(8, "Ivo", "");
+        theirs.text = None;
+        theirs.voice = telegram_file("q", Some("audio/ogg"));
+        let mut mine = text_from(7, "Ana", "");
+        mine.text = None;
+        mine.voice = telegram_file("o", None);
+        assert!(message_has_input(&mine));
+
+        let parts = content_parts_from_message(&telegram, &replying(mine, theirs), Some(BOT))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            shown(&parts),
+            [
+                "text:Replying to Ivo:",
+                "audio/ogg:theirs",
+                "text:My reply:",
+                "audio/ogg:mine"
+            ]
+        );
     }
 
     #[tokio::test]

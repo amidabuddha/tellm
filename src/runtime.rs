@@ -18,6 +18,7 @@ use crate::access::{
     AccessConfig, AccessControl, AccessTime, ChatAccess, MAX_FAILED_PAIRINGS_PER_PROCESS,
     PAIRING_CODE_TTL, PairingAttempt,
 };
+use crate::attachments;
 use crate::buttons;
 use crate::commands::{self, CommandAction, CommandContext, CommandReject, KnownCommand, Route};
 use crate::cost;
@@ -4845,26 +4846,24 @@ fn input_shape(message: &IncomingMessage) -> String {
 }
 
 fn own_input_shape(message: &IncomingMessage) -> String {
-    let items = || std::iter::once(message).chain(&message.album);
-    let mut parts = Vec::new();
-    for (count, one, many) in [
-        (
-            items().filter(|item| model_turn::has_photo(item)).count(),
-            "photo",
-            "photos",
-        ),
-        (
-            items().filter(|item| item.document.is_some()).count(),
-            "document",
-            "documents",
-        ),
-    ] {
-        match count {
-            0 => {}
-            1 => parts.push(one.to_string()),
-            count => parts.push(format!("{many}({count})")),
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for item in std::iter::once(message).chain(&message.album) {
+        let photo = model_turn::has_photo(item).then_some("photo");
+        let files = attachments::files(item).map(|(kind, _)| kind.label());
+        for label in photo.into_iter().chain(files) {
+            match counts.iter_mut().find(|(counted, _)| *counted == label) {
+                Some((_, count)) => *count += 1,
+                None => counts.push((label, 1)),
+            }
         }
     }
+    let mut parts: Vec<String> = counts
+        .into_iter()
+        .map(|(label, count)| match count {
+            1 => label.replace(' ', "_"),
+            count => format!("{}s({count})", label.replace(' ', "_")),
+        })
+        .collect();
     if let Some(text) = model_turn::quotable_text(message)
         .map(str::trim)
         .filter(|text| !text.is_empty())
@@ -6358,6 +6357,107 @@ mod tests {
         assert!(rooms.get(42).unwrap().history.is_empty(), "nothing is kept");
     }
 
+    /// A message that carries one recording and nothing else.
+    fn recording(kind: &str) -> IncomingMessage {
+        let mut message = text_message("");
+        message.text = None;
+        let file = Some(tellm_telegram::Document {
+            file_id: "r".to_string(),
+            file_name: None,
+            mime_type: None,
+            file_size: None,
+        });
+        match kind {
+            "voice note" => message.voice = file,
+            "video message" => message.video_note = file,
+            _ => message.video = file,
+        }
+        message
+    }
+
+    #[tokio::test]
+    async fn a_recording_the_model_cannot_take_never_sends_the_words_around_it() {
+        let mut captioned = recording("video");
+        captioned.caption = Some("Who is this?".to_string());
+        let mut answer = text_message("What does he say?");
+        answer.reply_to_message = Some(Box::new(recording("voice note")));
+        let mut album = file_message("notes.txt", None, "Sum these up");
+        album.album = vec![recording("video message")];
+        for (message, files, named) in [
+            (captioned, vec![b"rec".as_slice()], "(video)"),
+            (answer, vec![b"rec".as_slice()], "(voice note)"),
+            (
+                album,
+                vec![b"text".as_slice(), b"rec".as_slice()],
+                "(video message)",
+            ),
+        ] {
+            let telegram = telegram_serving(&files);
+            let provider = MockHttpServer::start(vec![completion("Billed.", 10, 5)]);
+            let handles = mock_handles(&telegram, &provider);
+            let mut ready = VecDeque::new();
+
+            process_message(
+                42,
+                message,
+                None,
+                &handles,
+                &AtomicBool::new(false),
+                &mut ready,
+            )
+            .await;
+
+            assert!(provider.requests().is_empty(), "{named}: nothing is billed");
+            let said = sent_texts(&telegram).join("\n");
+            assert!(said.contains(named), "{said}");
+            assert!(said.contains("Gemini models take"), "{said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_voice_note_is_a_turn_of_its_own_on_gemini() {
+        let telegram = telegram_serving(&[b"speech"]);
+        let provider = MockHttpServer::start(vec![MockResponse::json(
+            200,
+            serde_json::json!({
+                "status": "completed",
+                "steps": [{
+                    "type": "model_output",
+                    "content": [{ "type": "text", "text": "Hello to you too." }]
+                }]
+            }),
+        )]);
+        let mut handles = mock_handles(&telegram, &provider);
+        handles.dispatch = dummy_key_provider_dispatcher();
+        {
+            let mut config = handles.config.lock().await;
+            let mut model = test_model(WireFormat::Gemini);
+            model.base_url = Some(provider.base_url().to_string());
+            config.models.insert("local".to_string(), model);
+        }
+
+        handle_allowed_message(
+            42,
+            recording("voice note"),
+            &handles,
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+
+        let voice = serde_json::json!({
+            "type": "user_input",
+            "content": [{ "type": "audio", "data": "c3BlZWNo", "mime_type": "audio/ogg" }]
+        });
+        assert_eq!(
+            provider.requests()[0].json_body()["input"],
+            serde_json::json!([voice])
+        );
+        assert!(sent_texts(&telegram)[0].starts_with("Hello to you too."));
+        let rooms = handles.rooms.lock().await;
+        assert_eq!(rooms.get(42).unwrap().history[0], voice, "kept for later");
+    }
+
     #[tokio::test]
     async fn a_text_file_that_cannot_be_read_never_sends_its_caption_alone() {
         let telegram = telegram_serving(&[b"\xec\xeb\x00\x01\xff"]);
@@ -7771,6 +7871,18 @@ mod tests {
             file_size: None,
         });
         assert_eq!(input_shape(&document), "document");
+        let file = document.document.clone();
+
+        let mut voice = text_message("");
+        voice.text = None;
+        voice.voice = file.clone();
+        assert_eq!(input_shape(&voice), "voice_note");
+        let mut album = photo.clone();
+        let mut video = voice.clone();
+        video.voice = None;
+        video.video = file;
+        album.album = vec![video.clone(), photo.clone(), video];
+        assert_eq!(input_shape(&album), "photos(2)+videos(2)+caption(12)");
 
         let mut reply = text_message("Check please");
         reply.reply_to_message = Some(Box::new(photo));

@@ -8,7 +8,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
 use encoding_rs::{Encoding, UTF_8};
 use tellm_core::ContentPart;
-use tellm_telegram::Document;
+use tellm_telegram::{Document, IncomingMessage};
 
 const PDF: &str = "application/pdf";
 const RTF: &str = "application/rtf";
@@ -58,6 +58,37 @@ const TYPES: &[(&str, &[&str], &[&str])] = &[
         &[],
     ),
     ("application/vnd.apple.keynote", &["key"], &[]),
+    (
+        "audio/mpeg",
+        &["mp3"],
+        &["audio/mp3", "audio/x-mp3", "audio/x-mpeg"],
+    ),
+    ("audio/mp4", &["m4a"], &["audio/m4a", "audio/x-m4a"]),
+    (
+        "audio/ogg",
+        &["ogg", "oga", "opus"],
+        &[
+            "application/ogg",
+            "audio/opus",
+            "audio/x-opus+ogg",
+            "audio/x-vorbis+ogg",
+        ],
+    ),
+    (
+        "audio/wav",
+        &["wav"],
+        &["audio/x-wav", "audio/wave", "audio/vnd.wave"],
+    ),
+    ("audio/flac", &["flac"], &["audio/x-flac"]),
+    ("audio/aac", &["aac"], &["audio/x-aac", "audio/aacp"]),
+    ("audio/aiff", &["aiff", "aif"], &["audio/x-aiff"]),
+    ("video/mp4", &["mp4", "m4v"], &["video/x-m4v"]),
+    ("video/quicktime", &["mov"], &["video/mov"]),
+    ("video/x-msvideo", &["avi"], &["video/avi", "video/msvideo"]),
+    ("video/mpeg", &["mpeg", "mpg"], &["video/mpg"]),
+    ("video/x-ms-wmv", &["wmv"], &["video/wmv"]),
+    ("video/x-flv", &["flv"], &[]),
+    ("video/x-matroska", &["mkv"], &[]),
 ];
 
 /// Extensions of files that hold text. A file is read as text whatever its
@@ -150,13 +181,68 @@ const TEXT_TYPES: &[&str] = &[
     "application/yaml",
 ];
 
+/// What Telegram calls a file it sent as a voice note, a round video message
+/// and so on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Document,
+    Voice,
+    Audio,
+    Video,
+    VideoMessage,
+}
+
+impl Kind {
+    /// The kind in the chat's words, which stands in for a missing name.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Kind::Document => "document",
+            Kind::Voice => "voice note",
+            Kind::Audio => "audio",
+            Kind::Video => "video",
+            Kind::VideoMessage => "video message",
+        }
+    }
+
+    /// The type of a file Telegram names none for: the one its own apps
+    /// record, or that a bot has to use to send that kind of message.
+    /// Checked 2026-12-22 against core.telegram.org/bots/api#sendvoice,
+    /// #sendaudio, #sendvideo and #sendvideonote.
+    fn usual_type(self) -> Option<&'static str> {
+        match self {
+            Kind::Document => None,
+            Kind::Voice => Some("audio/ogg"),
+            Kind::Audio => Some("audio/mpeg"),
+            Kind::Video | Kind::VideoMessage => Some("video/mp4"),
+        }
+    }
+}
+
+/// The files a message carries besides its photo.
+pub(crate) fn files(message: &IncomingMessage) -> impl Iterator<Item = (Kind, &Document)> {
+    [
+        (Kind::Document, &message.document),
+        (Kind::Voice, &message.voice),
+        (Kind::Audio, &message.audio),
+        (Kind::Video, &message.video),
+        (Kind::VideoMessage, &message.video_note),
+    ]
+    .into_iter()
+    .filter_map(|(kind, file)| Some((kind, file.as_ref()?)))
+}
+
 /// The file as the model gets it. A text file is its text under a heading
 /// with its name; one that says it is text but can't be read as any is an
 /// error, never left out. Whether the model takes any other kind of file is
 /// up to its provider crate, which refuses it before anything is sent.
-pub(crate) fn content_part(file: &Document, bytes: Vec<u8>) -> Result<ContentPart, String> {
+pub(crate) fn content_part(
+    kind: Kind,
+    file: &Document,
+    bytes: Vec<u8>,
+) -> Result<ContentPart, String> {
     let name = file.file_name.as_deref().map(one_line);
-    let mut media_type = media_type(name.as_deref(), file.mime_type.as_deref());
+    let declared = file.mime_type.as_deref().or(kind.usual_type());
+    let mut media_type = media_type(name.as_deref(), declared);
     // Word processors also save RTF under a `.doc` name.
     if bytes.starts_with(b"{\\rtf") {
         media_type = RTF.to_string();
@@ -189,7 +275,7 @@ pub(crate) fn content_part(file: &Document, bytes: Vec<u8>) -> Result<ContentPar
         ContentPart::Document {
             media_type,
             base64,
-            name,
+            name: name.or_else(|| Some(kind.label().to_string())),
         }
     })
 }
@@ -303,7 +389,7 @@ mod tests {
     }
 
     fn text_of(name: &str, bytes: &[u8]) -> String {
-        match content_part(&file(Some(name), None), bytes.to_vec()) {
+        match content_part(Kind::Document, &file(Some(name), None), bytes.to_vec()) {
             Ok(ContentPart::Text { text }) => text,
             other => panic!("{name}: expected text, got {other:?}"),
         }
@@ -371,7 +457,8 @@ mod tests {
             (Some("a"), Some("application/octet-stream")),
             (Some("a.zip"), Some("application/zip")),
         ] {
-            let part = content_part(&file(name, mime_type), letters.to_vec()).unwrap();
+            let part =
+                content_part(Kind::Document, &file(name, mime_type), letters.to_vec()).unwrap();
             assert!(
                 matches!(part, ContentPart::Document { .. }),
                 "{name:?}: {part:?}"
@@ -379,13 +466,15 @@ mod tests {
         }
         // And never for bytes that no text has, whatever the file says.
         let binary = [letters.as_slice(), b"\0\x01"].concat();
-        let error = content_part(&file(Some("a.txt"), None), binary).unwrap_err();
+        let error = content_part(Kind::Document, &file(Some("a.txt"), None), binary).unwrap_err();
         assert!(error.starts_with("a.txt can't be read as text"), "{error}");
     }
 
     #[test]
     fn a_file_of_unknown_kind_is_text_only_when_it_surely_is() {
-        let part = |name, bytes: &[u8]| content_part(&file(name, None), bytes.to_vec()).unwrap();
+        let part = |name, bytes: &[u8]| {
+            content_part(Kind::Document, &file(name, None), bytes.to_vec()).unwrap()
+        };
         for (name, expected) in [
             (Some("Dockerfile"), "File Dockerfile:\n\nFROM scratch"),
             (None, "File:\n\nFROM scratch"),
@@ -414,7 +503,7 @@ mod tests {
             (Some("a.rtf"), Some("text/rtf"), "{\\rtf1 hi}", RTF),
             (Some("old.doc"), None, "{\\rtf1 hi}", RTF),
         ] {
-            match content_part(&file(name, mime_type), bytes.into()).unwrap() {
+            match content_part(Kind::Document, &file(name, mime_type), bytes.into()).unwrap() {
                 ContentPart::Document {
                     media_type, base64, ..
                 } => {
@@ -424,7 +513,12 @@ mod tests {
                 other => panic!("{name:?}: {other:?}"),
             }
         }
-        let photo = content_part(&file(Some("a"), Some("image/png")), b"text".to_vec()).unwrap();
+        let photo = content_part(
+            Kind::Document,
+            &file(Some("a"), Some("image/png")),
+            b"text".to_vec(),
+        )
+        .unwrap();
         assert!(
             matches!(photo, ContentPart::Image { media_type, .. } if media_type == "image/png")
         );
@@ -442,7 +536,8 @@ mod tests {
             ),
             ("sums.xls", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", excel),
         ] {
-            let part = content_part(&file(Some(name), None), bytes.to_vec()).unwrap();
+            let part =
+                content_part(Kind::Document, &file(Some(name), None), bytes.to_vec()).unwrap();
             assert!(
                 matches!(&part, ContentPart::Document { media_type, .. } if media_type == expected),
                 "{name}: {part:?}"
@@ -454,7 +549,12 @@ mod tests {
             text_of("export.xls", b"<table></table>"),
             "File export.xls:\n\n<table></table>"
         );
-        let csv = content_part(&file(Some("a.csv"), Some(excel)), b"a;b".to_vec()).unwrap();
+        let csv = content_part(
+            Kind::Document,
+            &file(Some("a.csv"), Some(excel)),
+            b"a;b".to_vec(),
+        )
+        .unwrap();
         assert!(matches!(csv, ContentPart::Text { text } if text == "File a.csv:\n\na;b"));
     }
 
@@ -474,6 +574,37 @@ mod tests {
                 expected,
                 "{name:?} {declared:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_recording_keeps_the_type_its_message_gives_it() {
+        let (docs, voice, audio) = (Kind::Document, Kind::Voice, Kind::Audio);
+        let (video, round) = (Kind::Video, Kind::VideoMessage);
+        for (kind, name, declared, expected, called) in [
+            (voice, None, Some("audio/ogg"), "audio/ogg", "voice note"),
+            (voice, None, None, "audio/ogg", "voice note"),
+            (audio, None, None, "audio/mpeg", "audio"),
+            (audio, Some("a.M4A"), None, "audio/mp4", "a.M4A"),
+            (docs, Some("a.wav"), None, "audio/wav", "a.wav"),
+            (docs, Some("a"), Some("audio/x-wav"), "audio/wav", "a"),
+            (video, Some("a.mov"), None, "video/quicktime", "a.mov"),
+            (video, None, None, "video/mp4", "video"),
+            (round, None, None, "video/mp4", "video message"),
+            // A GIF.
+            (docs, None, Some("video/mp4"), "video/mp4", "document"),
+        ] {
+            // Bytes that would pass for text stay a recording.
+            let part = content_part(kind, &file(name, declared), b"abc".to_vec()).unwrap();
+            match part {
+                ContentPart::Document {
+                    media_type, name, ..
+                } => {
+                    assert_eq!(media_type, expected, "{kind:?} {name:?}");
+                    assert_eq!(name.as_deref(), Some(called));
+                }
+                other => panic!("{kind:?}: {other:?}"),
+            }
         }
     }
 

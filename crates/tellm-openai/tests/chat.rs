@@ -852,8 +852,58 @@ async fn openai_gets_office_files_and_meta_a_pdf_as_data_urls() {
 }
 
 #[tokio::test]
+async fn openai_gets_audio_and_meta_audio_and_video_in_their_documented_parts() {
+    let audio = |media_type: &str| {
+        json!({
+            "type": "input_audio",
+            "audio_url": format!("data:{media_type};base64,QUJD")
+        })
+    };
+    let video = json!({
+        "type": "input_video",
+        "video_url": "data:video/mp4;base64,QUJD"
+    });
+    for (model, media_type, expected) in [
+        ("gpt-6.3-astra", "audio/ogg", audio("audio/ogg")),
+        ("gpt-6.3-astra", "audio/mpeg", audio("audio/mpeg")),
+        ("gpt-6.3-astra", "audio/mp4", audio("audio/mp4")),
+        ("gpt-6.3-astra", "audio/wav", audio("audio/wav")),
+        ("gpt-6.3-astra", "audio/webm", audio("audio/webm")),
+        ("muse-wonder-1.0", "audio/mpeg", audio("audio/mpeg")),
+        ("muse-wonder-1.0", "audio/wav", audio("audio/wav")),
+        ("muse-wonder-1.0", "video/mp4", video),
+    ] {
+        let mock = MockOpenAi::start(vec![MockResponse::json(200, json!({ "output": [] }))]);
+
+        let request = file_question(model, media_type, "recording");
+        client(&mock).chat(&request).await.unwrap();
+
+        let body = mock.requests()[0].json_body();
+        let last = body["input"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["content"], json!([expected]), "{model}");
+    }
+}
+
+#[tokio::test]
 async fn a_file_a_responses_provider_does_not_document_is_refused_before_sending() {
     for (model, media_type, name, endpoint) in [
+        ("gpt-6.3-astra", "video/mp4", "clip.mp4", "OpenAI Responses"),
+        ("gpt-6.3-astra", "audio/flac", "a.flac", "OpenAI Responses"),
+        ("grok-4.7", "audio/ogg", "voice note", "xAI Responses"),
+        ("grok-4.7", "video/mp4", "clip.mp4", "xAI Responses"),
+        // Meta takes MP3 and WAV, not a Telegram voice note.
+        (
+            "muse-wonder-1.0",
+            "audio/ogg",
+            "voice note",
+            "Meta Model API Responses",
+        ),
+        (
+            "muse-wonder-1.0",
+            "video/quicktime",
+            "clip.mov",
+            "Meta Model API Responses",
+        ),
         (
             "gpt-6.2-astra",
             "application/vnd.oasis.opendocument.spreadsheet",

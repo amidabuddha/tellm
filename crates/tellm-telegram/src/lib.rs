@@ -333,7 +333,15 @@ pub struct IncomingMessage {
     /// content arrives only here, never as `text`.
     pub rich_message: Option<RichMessage>,
     pub photo: Option<Vec<PhotoSize>>,
+    /// Any other file, a GIF included: Telegram repeats an `animation` here.
+    /// Checked 2026-12-22, like the four below, against
+    /// core.telegram.org/bots/api#message.
     pub document: Option<Document>,
+    pub voice: Option<Document>,
+    pub audio: Option<Document>,
+    pub video: Option<Document>,
+    /// A round video message.
+    pub video_note: Option<Document>,
     /// Shared by the items of one album. Telegram delivers an album (2-10
     /// photos or files sent together) as one message per item, and a
     /// caption arrives on the item it was written for, usually the first.
@@ -434,6 +442,10 @@ pub struct PhotoSize {
     pub file_size: Option<i64>,
 }
 
+/// A file in a message. Telegram's document, voice, audio, video and video
+/// note objects share these fields, except that a voice note has no name and
+/// a video note neither a name nor a type (checked 2026-12-22 against
+/// core.telegram.org/bots/api#document, #voice, #audio, #video, #videonote).
 #[derive(Debug, Clone, Deserialize)]
 pub struct Document {
     pub file_id: String,
@@ -1091,8 +1103,8 @@ impl Telegram {
         .await
     }
 
-    /// Fetch a user-sent file (photo or document) for native passthrough to
-    /// the provider.
+    /// Fetch a user-sent file of any kind for native passthrough to the
+    /// provider.
     pub async fn get_file_bytes(
         &self,
         file_id: &str,
@@ -1980,6 +1992,59 @@ mod sender_tests {
             "from": { "id": 8, "is_bot": true, "first_name": "Other bot" },
         }));
         assert_eq!(bot.sender_user_id(), None);
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+
+    #[test]
+    fn every_kind_of_file_is_read_with_what_telegram_says_about_it() {
+        // The shapes of core.telegram.org/bots/api#voice, #audio, #video,
+        // #videonote and #animation.
+        let message = |content: Value| -> IncomingMessage {
+            let mut message = json!({ "message_id": 1, "date": 0, "chat": { "id": 42 } });
+            message
+                .as_object_mut()
+                .unwrap()
+                .extend(content.as_object().unwrap().clone());
+            serde_json::from_value(message).unwrap()
+        };
+        let voice = message(json!({ "voice": {
+            "file_id": "v", "file_unique_id": "u", "duration": 3,
+            "mime_type": "audio/ogg", "file_size": 9000
+        } }));
+        let voice = voice.voice.unwrap();
+        assert_eq!(voice.file_id, "v");
+        assert_eq!(voice.mime_type.as_deref(), Some("audio/ogg"));
+        assert_eq!(voice.file_size, Some(9000));
+
+        let audio = message(json!({ "audio": {
+            "file_id": "a", "file_unique_id": "u", "duration": 200,
+            "performer": "Ana", "title": "Song", "file_name": "song.mp3"
+        } }));
+        assert_eq!(audio.audio.unwrap().file_name.as_deref(), Some("song.mp3"));
+
+        let video = message(json!({ "caption": "look", "video": {
+            "file_id": "w", "file_unique_id": "u", "width": 1, "height": 1,
+            "duration": 5, "file_name": "clip.mp4", "mime_type": "video/mp4"
+        } }));
+        assert_eq!(video.video.unwrap().file_name.as_deref(), Some("clip.mp4"));
+
+        let round = message(json!({ "video_note": {
+            "file_id": "r", "file_unique_id": "u", "length": 240, "duration": 5
+        } }));
+        assert_eq!(round.video_note.unwrap().file_id, "r");
+
+        // A GIF arrives twice, the second time as a document.
+        let gif = json!({
+            "file_id": "g", "file_unique_id": "u", "width": 1, "height": 1,
+            "duration": 1, "mime_type": "video/mp4"
+        });
+        let gif = message(json!({ "animation": gif, "document": gif }));
+        assert_eq!(gif.document.unwrap().file_id, "g");
+        assert!(gif.video.is_none());
     }
 }
 

@@ -352,8 +352,48 @@ async fn office_files_go_as_documents_of_their_own_type() {
 }
 
 #[tokio::test]
+async fn audio_and_video_go_as_their_own_blocks_under_geminis_names() {
+    for (media_type, block, gemini_type) in [
+        ("audio/ogg", "audio", "audio/ogg"),
+        ("audio/mpeg", "audio", "audio/mpeg"),
+        ("audio/mp4", "audio", "audio/m4a"),
+        ("audio/wav", "audio", "audio/wav"),
+        ("audio/flac", "audio", "audio/flac"),
+        ("audio/aac", "audio", "audio/aac"),
+        ("audio/aiff", "audio", "audio/aiff"),
+        ("audio/webm", "audio", "audio/webm"),
+        ("video/mp4", "video", "video/mp4"),
+        ("video/quicktime", "video", "video/mov"),
+        ("video/x-msvideo", "video", "video/avi"),
+        ("video/x-ms-wmv", "video", "video/wmv"),
+        ("video/mpeg", "video", "video/mpeg"),
+        ("video/webm", "video", "video/webm"),
+        ("video/x-flv", "video", "video/x-flv"),
+        ("video/3gpp", "video", "video/3gpp"),
+    ] {
+        let mock = MockGemini::start(vec![MockResponse::json(
+            200,
+            json!({ "status": "completed", "steps": [] }),
+        )]);
+        let mut req = request();
+        req.input = vec![file(media_type, "recording")];
+
+        client(&mock).chat(&req).await.unwrap();
+
+        let body = mock.requests()[0].json_body();
+        let last = body["input"].as_array().unwrap().last().unwrap();
+        assert_eq!(
+            last["content"],
+            json!([{ "type": block, "data": "QUJD", "mime_type": gemini_type }])
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_file_gemini_cannot_read_is_refused_before_sending() {
     for (media_type, name) in [
+        ("video/x-matroska", "film.mkv"),
+        ("audio/amr", "call.amr"),
         ("application/rtf", "letter.rtf"),
         ("application/vnd.apple.pages", "plan.pages"),
         ("application/zip", "photos.zip"),

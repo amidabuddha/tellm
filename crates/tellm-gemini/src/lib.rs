@@ -33,8 +33,8 @@
 //!   sampling parameters and always end in a `user_input` step.
 //! - Web search: `tools: [{type: "google_search", search_types:
 //!   ["web_search"]}]`.
-//! - Images/documents: native `image` and `document` content blocks with
-//!   inline base64 `data`.
+//! - Images/files: native `image`, `document`, `audio` and `video` content
+//!   blocks with inline base64 `data` (see `file_block`).
 //! - Image generation: only Gemini image model ids are eligible, recognized
 //!   by name (`*-image*` or `*nano-banana*`, see [`is_image_generation_model`]);
 //!   request `response_format: {"type": "image"}`.
@@ -84,8 +84,8 @@ use tellm_core::research;
 pub use tellm_core::research::CitedSource;
 use tellm_core::{
     ChatRequest, ChatResponse, ContentPart, GeneratedImage, Provider, ProviderError, ProviderReply,
-    ThinkingLevel, Usage, check_file_types, merge_request_fields, read_provider_response,
-    trim_trailing_slash, usage_count,
+    ThinkingLevel, Usage, merge_request_fields, read_provider_response, trim_trailing_slash,
+    unsupported_file, usage_count,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
@@ -208,7 +208,6 @@ impl Provider for Gemini {
                 "Gemini Interactions does not support tellm's research function".to_string(),
             ));
         }
-        check_file_types(&request.input, "Gemini Interactions", is_supported_document)?;
         let user_step = user_input_step(&request.input)?;
         let mut body = request_body(
             request,
@@ -462,12 +461,19 @@ fn content_part(part: &ContentPart) -> Result<Value, ProviderError> {
             }))
         }
         ContentPart::Document {
-            media_type, base64, ..
-        } => Ok(json!({
-            "type": "document",
-            "data": base64,
-            "mime_type": media_type,
-        })),
+            media_type,
+            base64,
+            name,
+        } => {
+            let (block, mime_type) = file_block(media_type).ok_or_else(|| {
+                unsupported_file("Gemini Interactions", media_type, name.as_deref())
+            })?;
+            Ok(json!({
+                "type": block,
+                "data": base64,
+                "mime_type": mime_type,
+            }))
+        }
     }
 }
 
@@ -710,23 +716,33 @@ fn is_supported_image(media_type: &str) -> bool {
     )
 }
 
-/// The types a `document` content block takes: PDF and the Word, Excel,
-/// PowerPoint and OpenDocument formats (checked 2026-12-22 against
-/// ai.google.dev, Interactions API reference). It takes CSV as well, but
-/// tellm sends every text file as text.
-fn is_supported_document(media_type: &str) -> bool {
-    matches!(
-        media_type,
+/// The content block a file goes in, and Gemini's name for its type, or
+/// `None` for a file it doesn't read. Checked 2026-12-22 against
+/// ai.google.dev, Interactions API reference (audio, video and document
+/// content). A `document` block takes CSV as well, but tellm sends every text
+/// file as text.
+fn file_block(media_type: &str) -> Option<(&'static str, &str)> {
+    Some(match media_type {
+        "audio/mp4" => ("audio", "audio/m4a"),
+        "audio/aac" | "audio/aiff" | "audio/flac" | "audio/mpeg" | "audio/ogg" | "audio/wav"
+        | "audio/webm" => ("audio", media_type),
+        "video/quicktime" => ("video", "video/mov"),
+        "video/x-msvideo" => ("video", "video/avi"),
+        "video/x-ms-wmv" => ("video", "video/wmv"),
+        "video/3gpp" | "video/mp4" | "video/mpeg" | "video/webm" | "video/x-flv" => {
+            ("video", media_type)
+        }
         "application/pdf"
-            | "application/msword"
-            | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-            | "application/vnd.openxmlformats-officedocument.wordprocessingml.template"
-            | "application/vnd.oasis.opendocument.text"
-            | "application/vnd.ms-excel"
-            | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            | "application/vnd.oasis.opendocument.spreadsheet"
-            | "application/vnd.ms-powerpoint"
-            | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-            | "application/vnd.oasis.opendocument.presentation"
-    )
+        | "application/msword"
+        | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        | "application/vnd.openxmlformats-officedocument.wordprocessingml.template"
+        | "application/vnd.oasis.opendocument.text"
+        | "application/vnd.ms-excel"
+        | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        | "application/vnd.oasis.opendocument.spreadsheet"
+        | "application/vnd.ms-powerpoint"
+        | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        | "application/vnd.oasis.opendocument.presentation" => ("document", media_type),
+        _ => return None,
+    })
 }

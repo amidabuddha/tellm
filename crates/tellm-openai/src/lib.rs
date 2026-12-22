@@ -29,8 +29,11 @@
 //! - Files/images: `input_file` / `input_image` content parts. OpenAI takes
 //!   PNG, JPEG, WEBP and GIF images (checked 2026-11-27, see
 //!   `is_supported_openai_image`); xAI and Meta check their own. OpenAI reads
-//!   PDF and Office files, xAI and Meta only PDF (checked 2026-12-22, see
-//!   `is_supported_openai_file` and `is_pdf`).
+//!   PDF and Office files, xAI only PDF. Audio is `input_audio` with an
+//!   `audio_url` (OpenAI and Meta) and video `input_video` with a `video_url`
+//!   (Meta), both as data URLs (checked 2026-12-22, see
+//!   `is_supported_openai_document`, `is_supported_openai_audio` and
+//!   `is_supported_meta_file`).
 //! - `status: "incomplete"`: a partial answer gets a closing note, one
 //!   without text is an error, and `content_filter` is a refusal (checked
 //!   2026-11-27, see `incomplete_note`).
@@ -255,9 +258,15 @@ impl Provider for Responses {
         let (endpoint, reads_file): (_, fn(&str) -> bool) = if is_xai {
             ("xAI Responses", is_pdf)
         } else if is_meta {
-            ("Meta Model API Responses", is_pdf)
+            ("Meta Model API Responses", is_supported_meta_file)
+        } else if self.chatgpt_plan {
+            // Checked 2026-12-22 against developers.openai.com (Sign in with
+            // ChatGPT, preview limitations): no audio or video input.
+            ("a ChatGPT plan", is_supported_openai_document)
         } else {
-            ("OpenAI Responses", is_supported_openai_file)
+            ("OpenAI Responses", |media_type| {
+                is_supported_openai_document(media_type) || is_supported_openai_audio(media_type)
+            })
         };
         check_file_types(&request.input, endpoint, reads_file)?;
 
@@ -399,7 +408,7 @@ fn is_supported_openai_image(media_type: &str) -> bool {
 /// file types): PDF, Word, OpenDocument text, RTF, Pages, Excel, PowerPoint
 /// and Keynote, with no OpenDocument spreadsheet or presentation. Text files
 /// arrive as text.
-fn is_supported_openai_file(media_type: &str) -> bool {
+fn is_supported_openai_document(media_type: &str) -> bool {
     is_pdf(media_type)
         || matches!(
             media_type,
@@ -416,8 +425,25 @@ fn is_supported_openai_file(media_type: &str) -> bool {
         )
 }
 
-/// The only file besides text that xAI and Meta document (checked 2026-12-22
-/// against docs.grok.com, files; dev.meta.ai, file handling).
+/// Checked 2026-12-22 against developers.openai.com (audio understanding).
+/// Only GPT-6.3 Astra takes audio there; OpenAI answers for its other models,
+/// so a new one needs no change here. Video goes only to its `video_read`
+/// tool, which tellm doesn't offer.
+fn is_supported_openai_audio(media_type: &str) -> bool {
+    matches!(
+        media_type,
+        "audio/mpeg" | "audio/mp4" | "audio/ogg" | "audio/wav" | "audio/webm"
+    )
+}
+
+/// Checked 2026-12-22 against dev.meta.ai (file handling, supported file
+/// types). Its audio is MP3 or WAV, so a Telegram voice note doesn't fit.
+fn is_supported_meta_file(media_type: &str) -> bool {
+    is_pdf(media_type) || matches!(media_type, "audio/mpeg" | "audio/wav" | "video/mp4")
+}
+
+/// The only file besides text that xAI documents (checked 2026-12-22 against
+/// docs.grok.com, files).
 fn is_pdf(media_type: &str) -> bool {
     media_type == "application/pdf"
 }
@@ -810,6 +836,18 @@ fn content_parts_to_responses(parts: &[ContentPart], is_xai: bool) -> Vec<Value>
             ContentPart::Image { media_type, base64 } => json!({
                 "type": "input_image",
                 "image_url": data_url(media_type, base64),
+            }),
+            ContentPart::Document {
+                media_type, base64, ..
+            } if media_type.starts_with("audio/") => json!({
+                "type": "input_audio",
+                "audio_url": data_url(media_type, base64),
+            }),
+            ContentPart::Document {
+                media_type, base64, ..
+            } if media_type.starts_with("video/") => json!({
+                "type": "input_video",
+                "video_url": data_url(media_type, base64),
             }),
             ContentPart::Document {
                 media_type,
