@@ -22,7 +22,7 @@ use crate::ollama;
 use crate::research::ResearchModel;
 use crate::rooms::{ChatMode, FailedTurnRollback, HistoryReset, LARGE_HISTORY_BYTES, RoomState};
 use crate::summary;
-use crate::window::{Loss, Window};
+use crate::window::{Loss, Window, text_tokens};
 
 const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 
@@ -57,10 +57,11 @@ pub(crate) enum ChatShare {
 
 impl PreparedChatRequest {
     /// The chat's share of the model's `window`. Where that isn't known, twice
-    /// the size at which tellm offers a summary takes its place. How many
-    /// tokens a file takes isn't known either, and providers also limit the
-    /// size and number of files, so with a new one even a chat of an eighth of
-    /// the window, or one with files of its own, may be too much.
+    /// the size at which tellm offers a summary takes its place. Half of it is
+    /// large. So is an eighth when the message's text may take the rest, or
+    /// when it has a file, since how many tokens a file takes isn't known.
+    /// Providers also limit the size and number of files, so with a new one
+    /// those in the chat may be too much as well.
     pub(crate) fn chat_share(&self, window: Option<Window>) -> ChatShare {
         let message = &self.request.input;
         let alone = window.is_some_and(|window| window.is_too_small_for(message));
@@ -70,14 +71,19 @@ impl PreparedChatRequest {
         let chat = self.history_tokens.unwrap_or(self.history_bytes as u64 / 3);
         let unknown = 2 * self.model_config.summary_token_threshold();
         let window = window.map_or(unknown, Window::tokens);
-        let has_file = message
-            .iter()
-            .any(|part| !matches!(part, ContentPart::Text { .. }));
-        let large = match has_file {
-            true => chat >= window / 8 || self.history_bytes >= LARGE_HISTORY_BYTES,
-            false => chat >= window / 2,
+        let mut has_file = false;
+        let mut text = 0;
+        for part in message {
+            match part {
+                ContentPart::Text { text: more } => text += text_tokens(more),
+                ContentPart::Image { .. } | ContentPart::Document { .. } => has_file = true,
+            }
+        }
+        let large = match has_file || chat + text > window {
+            true => window / 8,
+            false => window / 2,
         };
-        match large {
+        match chat >= large || has_file && self.history_bytes >= LARGE_HISTORY_BYTES {
             true => ChatShare::Large,
             false => ChatShare::Small,
         }
@@ -997,13 +1003,17 @@ mod tests {
     use crate::rooms::RoomSettings;
 
     #[test]
-    fn a_chat_is_suspected_when_it_takes_much_of_the_window_or_a_file_comes_on_top() {
+    fn a_chat_is_suspected_when_it_takes_much_of_the_window_or_a_lot_comes_on_top() {
         let text = || ContentPart::Text {
             text: "Hi".to_string(),
         };
         let picture = || ContentPart::Image {
             media_type: "image/png".to_string(),
             base64: String::new(),
+        };
+        // About this many tokens, in few words.
+        let long = |tokens: usize| ContentPart::Text {
+            text: "abc".repeat(tokens),
         };
         let window = Some(Window::shared(1_000_000));
         let share = |tokens, bytes, input: Vec<ContentPart>, window| {
@@ -1025,6 +1035,27 @@ mod tests {
             // Twice the 150,000 tokens at which a summary is offered.
             (Some(149_999), 0, vec![text()], None, ChatShare::Small),
             (Some(150_000), 0, vec![text()], None, ChatShare::Large),
+            (
+                Some(125_000),
+                0,
+                vec![long(874_000)],
+                window,
+                ChatShare::Small,
+            ),
+            (
+                Some(125_000),
+                0,
+                vec![long(875_000)],
+                window,
+                ChatShare::Large,
+            ),
+            (
+                Some(124_999),
+                0,
+                vec![long(990_000)],
+                window,
+                ChatShare::Small,
+            ),
             (
                 Some(124_999),
                 0,
@@ -1050,11 +1081,11 @@ mod tests {
             let case = format!("{tokens:?} {bytes} {}", input.len());
             assert_eq!(share(tokens, bytes, input, window), expected, "{case}");
         }
-        let long = ContentPart::Text {
+        let words = ContentPart::Text {
             text: "word ".repeat(9_000),
         };
         let small = Some(Window::shared(8_000));
-        assert_eq!(share(Some(7_000), 0, vec![long], small), ChatShare::None);
+        assert_eq!(share(Some(7_000), 0, vec![words], small), ChatShare::None);
     }
 
     #[test]

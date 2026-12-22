@@ -970,10 +970,11 @@ since a failed turn is rolled back.
 - A provider may also turn a message down for the size or number of the files
   in the chat, or without saying that the chat is too large. So the error of
   any HTTP 400, 413 or 422 comes with the same question when the conversation
-  takes at least half of the window, or, for a message with a file, an eighth
-  of it or 4 MiB of history. Twice `summary_tokens` stands in for a window that
-  isn't known. A timeout, a dropped connection and any other status get the
-  usual error reply.
+  takes at least half of the window. An eighth is enough when the message's
+  text may take the rest, at three bytes to a token, or when it has a file;
+  with a file, so are 4 MiB of history. Twice `summary_tokens` stands in for a
+  window that isn't known. A timeout, a dropped connection and any other status
+  get the usual error reply.
 - A message is too large on its own when no conversation goes along or it has
   more words than the window has tokens. Making room can't help it, so it gets
   the error with a tip.
