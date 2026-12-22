@@ -516,9 +516,10 @@ final word.
 
 ## Ollama and limits
 
-- **Ollama:**
-  - On `localhost:11434`, tellm starts `ollama serve` when needed. On exit it
-    unloads the models it used and stops the server it started.
+- **Ollama on `localhost:11434`** (tellm does none of this for one on another
+  address):
+  - tellm starts `ollama serve` when needed. On exit it unloads the models it
+    used and stops the server it started.
   - Images go only to models that `ollama show` lists with `vision`.
   - Ollama drops the oldest messages without saying so when a chat outgrows
     the context window it loaded the model with. tellm compares the two before
