@@ -290,11 +290,13 @@ impl From<ProviderError> for TurnError {
             context_window: matches!(cause, ProviderError::ContextWindowExceeded { .. }),
             refused: matches!(
                 cause,
-                ProviderError::ContextWindowExceeded { status: 400.., .. }
-                    | ProviderError::Api {
-                        status: 400 | 413 | 422,
-                        ..
-                    }
+                ProviderError::ContextWindowExceeded {
+                    status: 400..=499,
+                    ..
+                } | ProviderError::Api {
+                    status: 400 | 413 | 422,
+                    ..
+                }
             ),
             usage_limit: matches!(cause, ProviderError::UsageLimit { .. }),
             temporary: match cause {

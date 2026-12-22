@@ -435,8 +435,8 @@ fn api_error(status: u16, body: &Value, is_openrouter: bool) -> ProviderError {
         .pointer("/error/metadata/error_type")
         .and_then(Value::as_str);
     let too_large = matches!(
-        error_type,
-        Some(OPENROUTER_CONTEXT_LENGTH_EXCEEDED | OPENROUTER_PAYLOAD_TOO_LARGE)
+        (status, error_type),
+        (400, Some(OPENROUTER_CONTEXT_LENGTH_EXCEEDED)) | (413, Some(OPENROUTER_PAYLOAD_TOO_LARGE))
     );
     if is_openrouter && too_large {
         ProviderError::ContextWindowExceeded { status, message }
@@ -512,6 +512,10 @@ mod tests {
             assert!(matches!(
                 api_error(status, &body, false),
                 ProviderError::Api { .. }
+            ));
+            assert!(matches!(
+                api_error(502, &body, true),
+                ProviderError::Api { status: 502, .. }
             ));
         }
         assert!(matches!(

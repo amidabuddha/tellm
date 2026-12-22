@@ -369,17 +369,19 @@ Notes:
   read this way: it could come from a proxy, and Meta documents one for a
   stored reply (`store: true`, which tellm never sends) that comes after the
   model has run. xAI, Gemini, DeepSeek and the rest of the chat-completions
-  dialect document none, so theirs stay ordinary API errors. A recognized one
-  becomes `ProviderError::ContextWindowExceeded`: the chat asks what to do (§
-  Full chats), and a summary request goes out again with the older half of its
+  dialect document none, so theirs stay ordinary API errors. So does an error
+  with one of these codes under another HTTP status: a server error may come
+  after the model has run. A recognized one becomes
+  `ProviderError::ContextWindowExceeded`: the chat asks what to do (§ Full
+  chats), and a summary request goes out again with the older half of its
   turns (§ Summaries).
-- An error is told apart by whether the model had run. A request turned down by
-  an HTTP error status cost nothing. A reply that arrived but is no use (a
-  refusal, one cut off before any text, one that broke off), or a later request
-  of the same reply that failed, was probably billed: it becomes
+- An error is told apart by whether the model had run. A request turned down
+  by an HTTP 4xx status cost nothing. A reply that arrived but is no use (a
+  refusal, one cut off before any text, one that broke off), or a later
+  request of the same reply that failed, was probably billed: it becomes
   `ProviderError::AfterAnswers`, which holds the error and what each answered
-  request reported. tellm never sends such a request again on its own, not even
-  a smaller one.
+  request reported. tellm never sends such a request again on its own, not
+  even a smaller one.
 - A reply with neither text nor an image is a failed turn in every wire
   format: nothing is stored and the chat gets an error. Stored, it would be
   replayed as a question without a visible answer, and a reasoning-only turn

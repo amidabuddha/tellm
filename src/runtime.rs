@@ -9757,6 +9757,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_server_error_is_no_free_refusal_whatever_code_it_carries() {
+        // By size, the first chat's q1 could be left out and the second one
+        // sent again in halves.
+        for sizes in [&[8_000, 8_100][..], &[100, 200, 300, 400]] {
+            let telegram = telegram_mock();
+            let error = serde_json::json!({
+                "error": { "code": "context_length_exceeded", "message": "too long" }
+            });
+            let provider = MockHttpServer::start(vec![MockResponse::json(500, error)]);
+            let mut handles = mock_handles(&telegram, &provider);
+            handles.dispatch = dummy_key_provider_dispatcher();
+            let mut model = test_model(WireFormat::Responses);
+            model.base_url = Some(provider.base_url().to_string());
+            {
+                let mut config = handles.config.lock().await;
+                config.models.insert("local".to_string(), model);
+            }
+            fill_chat_with_questions(&handles, sizes).await;
+            let before = {
+                let mut rooms = handles.rooms.lock().await;
+                let room = rooms.get_or_default(42);
+                room.wire_format = Some(WireFormat::Responses);
+                room.history.clone()
+            };
+
+            let done = summarize(&handles, &AtomicBool::new(false)).await;
+
+            assert_eq!(done, SummaryEnd::Failed);
+            assert_eq!(provider.requests().len(), 1, "{sizes:?}");
+            let rooms = handles.rooms.lock().await;
+            let room = rooms.get(42).unwrap();
+            assert_eq!((&room.history, &room.summary), (&before, &None));
+        }
+    }
+
+    #[tokio::test]
     async fn a_left_out_exchange_is_named_even_where_no_reply_is_allowed() {
         let telegram = MockHttpServer::start_with(|request| {
             let is_reply = String::from_utf8_lossy(&request.body).contains("reply_parameters");

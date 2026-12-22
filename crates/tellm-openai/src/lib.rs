@@ -977,7 +977,8 @@ fn extract_images(output: &[Value]) -> Vec<GeneratedImage> {
 /// the Responses reference says such a request "will fail with a 400 error"
 /// without naming a code, and OpenAI's error tables define this one as
 /// "Input exceeds the model's context window" (Agents API errors and
-/// recovery).
+/// recovery). With another status it is not that answer: a server error may
+/// come after the model has run.
 pub const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
 
 /// What Meta's message says when the input and the output it leaves room for
@@ -1002,7 +1003,8 @@ fn api_error(status: u16, body: &Value, errors: Errors) -> ProviderError {
     let message = api_error_message(body);
     let over_window = match errors {
         Errors::OpenAi => {
-            body.pointer("/error/code").and_then(Value::as_str) == Some(CONTEXT_LENGTH_EXCEEDED)
+            let code = body.pointer("/error/code").and_then(Value::as_str);
+            status == 400 && code == Some(CONTEXT_LENGTH_EXCEEDED)
         }
         Errors::Meta => status == 400 && message.contains(META_CONTEXT_LENGTH),
         Errors::Undocumented => false,
@@ -1175,7 +1177,10 @@ fn plan_error(status: u16, error: &Value) -> ProviderError {
     };
     match code {
         Some(PLAN_USAGE_LIMIT_CODE) => ProviderError::UsageLimit { status, message },
-        Some(CONTEXT_LENGTH_EXCEEDED) => ProviderError::ContextWindowExceeded { status, message },
+        // 200 stands for an error that came in the stream.
+        Some(CONTEXT_LENGTH_EXCEEDED) if matches!(status, 200 | 400) => {
+            ProviderError::ContextWindowExceeded { status, message }
+        }
         _ => ProviderError::Api { status, message },
     }
 }
@@ -1244,13 +1249,16 @@ mod tests {
             limit,
             ProviderError::UsageLimit { status: 200, .. }
         ));
-        let context = plan_error(
-            400,
-            &json!({ "code": CONTEXT_LENGTH_EXCEEDED, "message": "m" }),
-        );
+        let too_long = json!({ "code": CONTEXT_LENGTH_EXCEEDED, "message": "m" });
+        for status in [200, 400] {
+            assert!(matches!(
+                plan_error(status, &too_long),
+                ProviderError::ContextWindowExceeded { .. }
+            ));
+        }
         assert!(matches!(
-            context,
-            ProviderError::ContextWindowExceeded { .. }
+            plan_error(500, &too_long),
+            ProviderError::Api { status: 500, .. }
         ));
         let other = plan_error(500, &json!({ "message": "boom" }));
         assert_eq!(other.to_string(), "api error 500: boom");
