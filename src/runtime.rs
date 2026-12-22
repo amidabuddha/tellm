@@ -3461,11 +3461,14 @@ async fn summarize_into_new_chat(
         match room.settings.mode {
             ChatMode::Message => Err(summary::NOTHING_TO_SUMMARIZE_IN_MESSAGE_MODE),
             ChatMode::Chat if room.history.is_empty() => Err(summary::NOTHING_TO_SUMMARIZE),
-            ChatMode::Chat => Ok((room.kept_by_summary(), room.generation())),
+            ChatMode::Chat => {
+                room.plan_summary();
+                Ok(room.generation())
+            }
         }
     };
-    let (keep, mut generation) = match start {
-        Ok(start) => start,
+    let mut generation = match start {
+        Ok(generation) => generation,
         Err(reply) => {
             send_command_reply(handles, chat_id, reply).await?;
             return Ok(false);
@@ -3478,7 +3481,6 @@ async fn summarize_into_new_chat(
     let mut most_turns = usize::MAX;
     let unfinished = loop {
         let part = PartLimits {
-            keep,
             most_turns,
             requests: summary::MAX_REQUESTS.saturating_sub(spent.answered.len()),
         };
@@ -3637,8 +3639,6 @@ struct SummaryError {
 
 /// How far one part of a summary may go.
 struct PartLimits {
-    /// The newest turns, which stay as they are.
-    keep: usize,
     /// The most turns to take in.
     most_turns: usize,
     /// The requests the summary has left.
@@ -3680,7 +3680,7 @@ async fn summarize_part(
         if prepared.generation != generation {
             return Ok(SummaryPart::Superseded);
         }
-        let turns = room.next_summary_part(limits.keep).min(limits.most_turns);
+        let turns = room.next_summary_part().min(limits.most_turns);
         prepared.request.history = room.oldest_turns(turns);
         turns
     };
@@ -3740,7 +3740,7 @@ async fn summarize_part(
     room.condense(turns, notes);
     Ok(SummaryPart::Stored {
         generation: room.generation(),
-        finished: room.turn_count() <= limits.keep,
+        finished: room.turns_to_summarize() == 0,
     })
 }
 
@@ -9003,6 +9003,42 @@ mod tests {
                 vec!["q1", "q2"],
                 vec!["q3", "q4"]
             ]
+        );
+        let rooms = handles.rooms.lock().await;
+        let room = rooms.get(42).unwrap();
+        assert_eq!(room.summary.as_deref(), Some("- All."));
+        assert_eq!(questions(&room.history), ["q5"]);
+    }
+
+    #[tokio::test]
+    async fn a_summary_that_goes_on_leaves_the_same_exchanges_word_for_word() {
+        let telegram = telegram_mock();
+        let answers = vec![
+            Err(too_long()),
+            model_answer("- First.", 20_000, 100),
+            Err(model_turn::TurnError::from("boom".to_string())),
+            model_answer("- All.", 30_000, 100),
+        ];
+        let (handles, sent) = scripted_handles(&telegram, answers);
+        fill_chat(&handles, &[10_000, 20_000, 30_000, 40_000, 50_000]).await;
+        let cancelled = AtomicBool::new(false);
+
+        assert_eq!(
+            summarize_into_new_chat(42, &handles, &cancelled).await,
+            Ok(false)
+        );
+        assert_eq!(
+            summarize_into_new_chat(42, &handles, &cancelled).await,
+            Ok(true)
+        );
+
+        let sent = sent.lock().unwrap().clone();
+        let histories = sent
+            .iter()
+            .map(|(_, request)| questions(&request.history).join(" "));
+        assert_eq!(
+            histories.collect::<Vec<_>>(),
+            ["q1 q2 q3 q4", "q1 q2", "q3 q4", "q3 q4"]
         );
         let rooms = handles.rooms.lock().await;
         let room = rooms.get(42).unwrap();

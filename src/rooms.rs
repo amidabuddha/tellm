@@ -138,7 +138,7 @@ pub enum SummaryOffer {
     Closed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct HistoryTurn {
     item_count: usize,
     approx_bytes: usize,
@@ -146,6 +146,9 @@ struct HistoryTurn {
     /// measured it or, for a turn that a summary kept, what is left of that.
     /// `None` when the reply couldn't measure it.
     size_after: Option<u64>,
+    /// Whether a summary that has begun has yet to cover this turn. The turns
+    /// after those stay word for word.
+    to_summarize: bool,
 }
 
 /// A conversation's size after each of its turns, oldest first (see
@@ -247,6 +250,9 @@ impl RoomState {
     pub fn append_turn(&mut self, wire_format: WireFormat, turn_items: Vec<Value>) {
         self.current_menus.clear();
         self.awaits_first_turn = false;
+        for turn in &mut self.history_turns {
+            turn.to_summarize = false;
+        }
         if self.wire_format != Some(wire_format) {
             self.wire_format = Some(wire_format);
             self.invalidate_history();
@@ -387,9 +393,29 @@ impl RoomState {
         self.history[..items].to_vec()
     }
 
-    /// How many of the newest turns a summary leaves word for word: as many
-    /// as fit in a quarter of the conversation.
+    /// Settles which turns a summary covers and which stay. One that stopped
+    /// early keeps that choice until the conversation goes on, so that running
+    /// it again leaves the same turns word for word.
+    pub fn plan_summary(&mut self) {
+        let older = self.turn_count() - self.kept_by_summary();
+        for turn in self.history_turns.iter_mut().take(older) {
+            turn.to_summarize = true;
+        }
+    }
+
+    /// How many of the oldest turns the summary has yet to cover.
+    pub fn turns_to_summarize(&self) -> usize {
+        let turns = self.history_turns.iter();
+        turns.filter(|turn| turn.to_summarize).count()
+    }
+
+    /// How many of the newest turns a summary leaves word for word: those it
+    /// has settled on, or as many as fit in a quarter of the conversation.
     pub fn kept_by_summary(&self) -> usize {
+        let planned = self.turns_to_summarize();
+        if planned > 0 {
+            return self.turn_count() - planned;
+        }
         let sizes = self.sizes().after;
         let total = sizes.last().copied().unwrap_or(0);
         sizes
@@ -400,14 +426,13 @@ impl RoomState {
             .count()
     }
 
-    /// How many of the oldest turns the next summary request takes in when
-    /// the newest `keep` stay: all of the others, or as many as leave room
-    /// for the notes in a conversation at its model's limit.
-    pub fn next_summary_part(&self, keep: usize) -> usize {
+    /// How many of the oldest turns the next summary request takes in: all
+    /// that are planned, or as many as leave room for the notes in a
+    /// conversation at its model's limit.
+    pub fn next_summary_part(&self) -> usize {
         let sizes = self.sizes().after;
         let limit = sizes.last().copied().filter(|_| self.at_limit);
-        let older = sizes.len().saturating_sub(keep);
-        summary::turns_that_fit(&sizes[..older], limit)
+        summary::turns_that_fit(&sizes[..self.turns_to_summarize()], limit)
     }
 
     /// Puts `notes` in the place of the oldest `turns` turns and of any
@@ -576,16 +601,18 @@ impl RoomState {
     /// summarized into a new one instead of losing its beginning, which would
     /// change the prefix every provider caches.
     fn push_turn(&mut self, turn_items: Vec<Value>) {
-        self.store_turn(shared(turn_items), None);
+        self.store_turn(shared(turn_items), HistoryTurn::default());
     }
 
-    fn store_turn(&mut self, turn_items: Vec<Arc<Value>>, size_after: Option<u64>) {
+    /// Stores a turn's items, with what `turn` says about them besides their
+    /// count and bytes.
+    fn store_turn(&mut self, turn_items: Vec<Arc<Value>>, turn: HistoryTurn) {
         let turn = HistoryTurn {
             item_count: turn_items.len(),
             approx_bytes: turn_items.iter().fold(0_usize, |total, value| {
                 total.saturating_add(approx_json_bytes(value))
             }),
-            size_after,
+            ..turn
         };
         self.history.extend(turn_items);
         self.history_turns.push_back(turn);
@@ -604,7 +631,7 @@ impl RoomState {
         for turn in std::mem::take(&mut self.history_turns) {
             let turn_items = replayable(items.by_ref().take(turn.item_count).collect());
             if !turn_items.is_empty() {
-                self.store_turn(turn_items, turn.size_after);
+                self.store_turn(turn_items, turn);
             }
         }
     }
@@ -1154,17 +1181,48 @@ mod tests {
     }
 
     #[test]
+    fn a_summary_that_stopped_early_keeps_the_same_turns_until_the_chat_goes_on() {
+        for wire_format in [WireFormat::Compat, WireFormat::Anthropic] {
+            let turns = (1..=5).map(|turn| (10, Some(turn * 10_000)));
+            let mut room = room_with_turns(wire_format, turns);
+            room.plan_summary();
+            assert_eq!(room.kept_by_summary(), 1);
+
+            room.condense(2, "Notes.".to_string());
+
+            // On its own, the newest of the three would be over a quarter.
+            room.plan_summary();
+            assert_eq!((room.turns_to_summarize(), room.kept_by_summary()), (2, 1));
+            room.set_web_search(true);
+            assert_eq!(room.turns_to_summarize(), 2, "the turns are the same");
+
+            room.append_turn(wire_format, anthropic_turn(6));
+            let usage = Usage {
+                input_tokens: 60_000,
+                ..Usage::default()
+            };
+            room.record_context(wire_format, Some(&usage));
+            assert_eq!(room.turns_to_summarize(), 0);
+            room.plan_summary();
+            assert_eq!(room.kept_by_summary(), 0, "a new plan for a new size");
+            room.condense(4, "All.".to_string());
+            assert_eq!(room.turns_to_summarize(), 0);
+        }
+    }
+
+    #[test]
     fn at_its_limit_a_conversation_is_summarized_in_parts() {
         let turns = [300_000, 600_000, 1_000_000].map(|size| (10, Some(size)));
         let mut room = room_with_turns(WireFormat::Compat, turns);
         assert_eq!(room.kept_by_summary(), 0);
-        assert_eq!(room.next_summary_part(0), 3);
+        room.plan_summary();
+        assert_eq!(room.next_summary_part(), 3);
         room.at_limit = true;
-        assert_eq!(room.next_summary_part(0), 2, "room for the notes");
+        assert_eq!(room.next_summary_part(), 2, "room for the notes");
         room.condense(2, "Notes.".to_string());
         assert!(!room.at_limit);
-        assert_eq!(room.next_summary_part(0), 1);
-        assert_eq!(room.next_summary_part(1), 0);
+        assert_eq!(room.turns_to_summarize(), 1);
+        assert_eq!(room.next_summary_part(), 1);
     }
 
     #[test]

@@ -791,7 +791,8 @@ calls a billing API and never fetches prices.
   replies measured it (see Budget below). A turn whose reply couldn't measure
   it gets its share of the next measurement by its bytes, and bytes decide
   alone when a server reports no usage. When the newest turn is over a quarter,
-  the notes cover everything.
+  the notes cover everything. A summary that stopped early keeps its choice
+  until the conversation goes on, so running it again leaves the same turns.
 - The summary request is an ordinary turn of the conversation: the same model,
   system prompt, tools, web-search and image settings, and effort as any turn
   in the room, built by the same request path, with the history from its start
