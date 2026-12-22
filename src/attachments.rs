@@ -242,7 +242,11 @@ pub(crate) fn content_part(
     file: &Document,
     bytes: Vec<u8>,
 ) -> Result<ContentPart, String> {
-    let name = file.file_name.as_deref().map(one_line);
+    let name = file
+        .file_name
+        .as_deref()
+        .map(one_line)
+        .filter(|name| !name.is_empty());
     let declared = file.mime_type.as_deref().or(kind.usual_type());
     let mut media_type = media_type(name.as_deref(), declared);
     // Where the first bytes tell, they count: word processors also save RTF
@@ -394,22 +398,24 @@ fn is_media(media_type: &str) -> bool {
 
 /// The text in `bytes`, and what the model should know about how it was
 /// read, or `None` when they hold no text. UTF-8, and UTF-16 with a byte
-/// order mark, are recognized in any file. Everything after that is a
-/// guess, so only a file that declares itself text gets it, and only when
-/// no byte in it is one that text never has.
+/// order mark, are recognized in any file (see [`unicode_text`]). Everything
+/// after that is a guess, so only a file that declares itself text gets it,
+/// and only when no byte in it is one that text never has.
 fn read_text(bytes: &[u8], declares_text: bool) -> Option<(String, Option<String>)> {
     let bytes = match Encoding::for_bom(bytes) {
         Some((encoding, mark)) if encoding == UTF_8 => &bytes[mark..],
         Some((utf_16, mark)) => {
             let (text, broken) = utf_16.decode_without_bom_handling(&bytes[mark..]);
-            let is_text = !broken && (declares_text || !text.chars().any(is_binary));
-            return is_text.then(|| (text.into_owned(), None));
+            return if broken {
+                None
+            } else {
+                unicode_text(&text, declares_text)
+            };
         }
         None => bytes,
     };
     if let Ok(text) = std::str::from_utf8(bytes) {
-        let is_text = declares_text || !text.chars().any(is_binary);
-        return is_text.then(|| (text.to_string(), None));
+        return unicode_text(text, declares_text);
     }
     if !declares_text || bytes.iter().any(|byte| is_binary(char::from(*byte))) {
         return None;
@@ -419,9 +425,8 @@ fn read_text(bytes: &[u8], declares_text: bool) -> Option<(String, Option<String
     let repaired = String::from_utf8_lossy(bytes);
     let broken = repaired.matches('\u{fffd}').count();
     let intact = repaired.chars().filter(|char| !char.is_ascii()).count() - broken;
-    if broken * 4 <= intact {
-        let note = "with unreadable bytes shown as \u{fffd}".to_string();
-        return Some((repaired.into_owned(), Some(note)));
+    if mostly_intact(broken, intact) {
+        return Some((repaired.into_owned(), Some(DAMAGED.to_string())));
     }
     let mut detector = EncodingDetector::new(Iso2022JpDetection::Deny);
     detector.feed(bytes, true);
@@ -431,6 +436,37 @@ fn read_text(bytes: &[u8], declares_text: bool) -> Option<(String, Option<String
         let note = format!("read as {}", encoding.name());
         (text.into_owned(), Some(note))
     })
+}
+
+/// What the heading says of a text with [`char::REPLACEMENT_CHARACTER`]s.
+const DAMAGED: &str = "with unreadable bytes shown as \u{fffd}";
+
+fn mostly_intact(broken: usize, intact: usize) -> bool {
+    broken * 4 <= intact
+}
+
+/// Text in UTF-8 or UTF-16. In a file that says it is text, a few control
+/// characters that text never has are damage: a crash leaves zeros in a log,
+/// and a terminal's output holds bells and backspaces. Each run of them shows
+/// as one `\u{fffd}`. A file full of them, such as UTF-32, holds no text.
+fn unicode_text(text: &str, declares_text: bool) -> Option<(String, Option<String>)> {
+    if !text.contains(is_binary) {
+        return Some((text.to_string(), None));
+    }
+    let mut shown = String::with_capacity(text.len());
+    let (mut gaps, mut in_gap) = (0, false);
+    for char in text.chars() {
+        let binary = is_binary(char);
+        if !binary {
+            shown.push(char);
+        } else if !in_gap {
+            shown.push(char::REPLACEMENT_CHARACTER);
+            gaps += 1;
+        }
+        in_gap = binary;
+    }
+    let intact = shown.chars().count() - gaps;
+    (declares_text && mostly_intact(gaps, intact)).then(|| (shown, Some(DAMAGED.to_string())))
 }
 
 /// A control character that no text file has: the "binary data bytes" of
@@ -512,6 +548,58 @@ mod tests {
             text_of("app.log", cut),
             "File app.log, with unreadable bytes shown as \u{fffd}:\n\n\
              Всички хора се раждат свободн\u{fffd}"
+        );
+    }
+
+    #[test]
+    fn a_text_file_keeps_its_text_around_stray_control_characters() {
+        for (name, bytes, text) in [
+            // Zeros left by a crash.
+            ("app.log", b"start\0\0\0end".as_slice(), "start\u{fffd}end"),
+            // A terminal's backspaces and bell.
+            (
+                "term.log",
+                b"build \x08\x08done\x07\n",
+                "build \u{fffd}done\u{fffd}\n",
+            ),
+            ("a.txt", b"\xff\xfeh\0i\0!\0 \0\0\0o\0k\0", "hi! \u{fffd}ok"),
+        ] {
+            assert_eq!(
+                text_of(name, bytes),
+                format!("File {name}, with unreadable bytes shown as \u{fffd}:\n\n{text}")
+            );
+        }
+        // Too many for text: UTF-32, and other data under a text file's name.
+        for bytes in [
+            b"\xff\xfe\0\0h\0\0\0i\0\0\0".as_slice(),
+            b"\x01\x02\0abc\x03\x04d",
+        ] {
+            let error = content_part(Kind::Document, &file(Some("a.txt"), None), bytes.to_vec())
+                .unwrap_err();
+            assert!(error.starts_with("a.txt can't be read as text"), "{error}");
+        }
+        // Any other file with one is no text at all.
+        let part = content_part(
+            Kind::Document,
+            &file(Some("blob"), None),
+            b"start\0end".to_vec(),
+        )
+        .unwrap();
+        assert!(matches!(part, ContentPart::Document { .. }), "{part:?}");
+    }
+
+    #[test]
+    fn a_name_of_only_spaces_is_no_name() {
+        let blank = file(Some("  "), Some("text/plain"));
+        let part = content_part(Kind::Document, &blank, b"\xcf\xf0\xe8\xe2\xe5\xf2".to_vec());
+        assert!(
+            matches!(&part, Ok(ContentPart::Text { text }) if text.starts_with("File read as ")),
+            "{part:?}"
+        );
+        let error = content_part(Kind::Document, &blank, b"\0\x01\x02".to_vec()).unwrap_err();
+        assert!(
+            error.starts_with("The file can't be read as text"),
+            "{error}"
         );
     }
 

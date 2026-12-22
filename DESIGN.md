@@ -557,8 +557,9 @@ Notes:
     `encoding_rs` decodes it. The heading then tells the model
     (`File list.txt, read as windows-1251:`), since a file of a word or two
     can be misread.
-  - A UTF-8 file with a few damaged bytes, such as a cut-off log, stays UTF-8
-    and shows them as `�`, which the heading says too.
+  - A file that says it is text keeps its text around a few damaged bytes or
+    control characters, such as the end of a cut-off log or the zeros a crash
+    leaves in one. They show as `�`, which the heading says too.
   - A file that says it is text but can't be read fails the turn before any
     request, naming the file.
   - RTF stays a file: as text it would bill its markup and its pictures,
