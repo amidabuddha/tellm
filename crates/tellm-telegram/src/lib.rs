@@ -531,16 +531,19 @@ enum MessageOrigin {
 fn external_reply<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Box<IncomingMessage>>, D::Error> {
-    let reply = ExternalReplyInfo::deserialize(deserializer)?;
+    let Some(reply) = Option::<ExternalReplyInfo>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
     // A placeholder bot, as Telegram itself puts in `from` for a chat.
     let named = |name: Option<String>| {
-        name.map(|first_name| User {
-            id: 0,
-            is_bot: true,
-            first_name,
-            username: None,
-            can_read_all_group_messages: None,
-        })
+        name.filter(|name| !name.trim().is_empty())
+            .map(|first_name| User {
+                id: 0,
+                is_bot: true,
+                first_name,
+                username: None,
+                can_read_all_group_messages: None,
+            })
     };
     Ok(Some(Box::new(IncomingMessage {
         from: match reply.origin {
@@ -2288,6 +2291,16 @@ mod file_tests {
         // A kind of author this version doesn't know must not stop polling.
         let unknown = replied(json!({ "origin": { "type": "later" } }));
         assert!(unknown.from.is_none());
+        // Neither may a field that is there but empty.
+        let nothing: IncomingMessage = serde_json::from_value(json!({
+            "message_id": 1, "date": 0, "chat": { "id": 42 }, "external_reply": null
+        }))
+        .unwrap();
+        assert!(nothing.external_reply.is_none());
+        let nameless = replied(json!({
+            "origin": { "type": "hidden_user", "sender_user_name": " " }
+        }));
+        assert!(nameless.from.is_none(), "a blank name names nobody");
     }
 
     #[test]
