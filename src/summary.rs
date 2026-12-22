@@ -12,6 +12,7 @@
 
 use crate::cost::format_tokens;
 use crate::rooms::MAX_HISTORY_BYTES;
+use crate::window::Window;
 
 /// Default context size in tokens at which tellm offers to summarize a
 /// non-plan chat into a new one when a model leaves `summary_tokens` unset.
@@ -171,17 +172,12 @@ pub fn prompt_block(summary: &str) -> String {
 pub const MAX_REQUESTS: usize = 2;
 
 /// How many of the oldest turns one summary request takes in, given the
-/// conversation's size after each of them. The notes, and any thinking
-/// before them, share the model's context window with the input. So at a
-/// known `limit` the request leaves a sixteenth of it free, or 4,000 tokens
-/// (a quarter of a small one) if that is more. A first turn that is too
-/// large for that goes alone.
-pub fn turns_that_fit(sizes: &[u64], limit: Option<u64>) -> usize {
-    let Some(limit) = limit else {
-        return sizes.len();
-    };
-    let room = (limit / 16).max(4_000.min(limit / 4));
-    let fitting = sizes.iter().take_while(|size| **size <= limit - room);
+/// conversation's size after each of them: as many as leave room for the
+/// notes and the thinking before them, since both share the model's window
+/// with the input. A first turn that is too large for that goes alone.
+pub fn turns_that_fit(sizes: &[u64], window: Window) -> usize {
+    let most = window.input_with_room();
+    let fitting = sizes.iter().take_while(|size| **size <= most);
     fitting.count().max(1).min(sizes.len())
 }
 
@@ -403,16 +399,16 @@ mod tests {
     }
 
     #[test]
-    fn a_request_at_the_limit_leaves_room_for_the_notes() {
+    fn a_request_leaves_room_for_the_notes_in_the_window() {
+        let fit = |sizes: &[u64], tokens| turns_that_fit(sizes, Window::shared(tokens));
         let sizes = [200_000, 400_000, 600_000, 940_000, 970_000];
-        assert_eq!(turns_that_fit(&sizes, None), 5, "no limit is known");
-        assert_eq!(turns_that_fit(&sizes, Some(1_000_000)), 3);
-        assert_eq!(turns_that_fit(&sizes, Some(1_100_000)), 5);
+        assert_eq!(fit(&sizes, 1_000_000), 3);
+        assert_eq!(fit(&sizes, 1_100_000), 5);
         // 4,000 tokens in a window of 32k, a quarter in one of 4k.
-        assert_eq!(turns_that_fit(&[20_000, 28_000, 28_001], Some(32_000)), 2);
-        assert_eq!(turns_that_fit(&[1_000, 3_000, 3_001], Some(4_000)), 2);
+        assert_eq!(fit(&[20_000, 28_000, 28_001], 32_000), 2);
+        assert_eq!(fit(&[1_000, 3_000, 3_001], 4_000), 2);
         // What can't be split goes alone, even without that room.
-        assert_eq!(turns_that_fit(&[990_000, 995_000], Some(1_000_000)), 1);
-        assert_eq!(turns_that_fit(&[], Some(1_000_000)), 0);
+        assert_eq!(fit(&[990_000, 995_000], 1_000_000), 1);
+        assert_eq!(fit(&[], 1_000_000), 0);
     }
 }

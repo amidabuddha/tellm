@@ -33,6 +33,7 @@ use crate::research;
 use crate::rooms::{self, ChatMode, RoomState, RoomStates, SummaryOffer};
 use crate::summary;
 use crate::usage_pause;
+use crate::window;
 
 const LONG_POLL_TIMEOUT_S: u32 = 20;
 const POLL_BACKOFF_INITIAL: Duration = Duration::from_secs(2);
@@ -3645,12 +3646,13 @@ struct PartLimits {
     requests: usize,
 }
 
-/// Asks for the notes of one part: a request with as many of the conversation's oldest turns
-/// as fit. It is built exactly like a turn in the room (model, system
-/// prompt, history, tools and effort), so only its user message differs from
-/// what the provider has cached. The notes are stored at once, so that a
-/// failure of the next request neither loses them nor bills them again, and
-/// `spent` counts whatever the model answered.
+/// Asks for the notes of one part: a request with as many of the
+/// conversation's oldest turns as leave room for them. It is built exactly
+/// like a turn in the room (model, system prompt, history, tools and
+/// effort), so only its user message differs from what the provider has
+/// cached. The notes are stored at once, so that a failure of the next
+/// request neither loses them nor bills them again, and `spent` counts
+/// whatever the model answered.
 async fn summarize_part(
     chat_id: i64,
     generation: u64,
@@ -3663,6 +3665,7 @@ async fn summarize_part(
         text: summary::SUMMARY_REQUEST.to_string(),
     }];
     let mut prepared = build_chat_request(chat_id, input, handles).await?;
+    let window = window::documented(&prepared.model_config);
     let turns = {
         let mut rooms = handles.rooms.lock().await;
         let Some(room) = rooms
@@ -3680,7 +3683,7 @@ async fn summarize_part(
         if prepared.generation != generation {
             return Ok(SummaryPart::Superseded);
         }
-        let turns = room.next_summary_part().min(limits.most_turns);
+        let turns = room.next_summary_part(window).min(limits.most_turns);
         prepared.request.history = room.oldest_turns(turns);
         turns
     };
@@ -8931,6 +8934,33 @@ mod tests {
         assert_eq!(room.summary.as_deref(), Some("- All."));
         assert!(room.history.is_empty());
         assert_eq!(room.cost, cost::ChatCost::default());
+    }
+
+    #[tokio::test]
+    async fn a_model_whose_window_is_known_is_never_sent_a_summary_without_room_for_it() {
+        let telegram = telegram_mock();
+        let answers = vec![
+            model_answer("- First.", 600_000, 1_000),
+            model_answer("- All.", 401_000, 2_000),
+        ];
+        let (handles, sent) = scripted_handles(&telegram, answers);
+        {
+            let mut config = handles.config.lock().await;
+            let model = config.models.get_mut("local").unwrap();
+            model.model_name = "gemini-4-neon".to_string();
+        }
+        // No message was refused yet, but all of it leaves 48,576 tokens.
+        fill_chat(&handles, &[300_000, 600_000, 1_000_000]).await;
+
+        let carried = summarize_into_new_chat(42, &handles, &AtomicBool::new(false)).await;
+
+        assert_eq!(carried, Ok(true));
+        let sent = sent.lock().unwrap().clone();
+        let histories = sent.iter().map(|(_, request)| questions(&request.history));
+        assert_eq!(
+            histories.collect::<Vec<_>>(),
+            [vec!["q1", "q2"], vec!["q3"]]
+        );
     }
 
     #[tokio::test]

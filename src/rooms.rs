@@ -11,6 +11,7 @@ use tellm_config::{ConfigError, ModelAuth, WireFormat};
 
 use crate::cost::{ChatCost, ChatSize};
 use crate::summary;
+use crate::window::Window;
 
 const ROOMS_FILE: &str = "rooms.toml";
 /// A memory safety net for the opaque history, not its usual bound. History
@@ -156,9 +157,16 @@ struct HistoryTurn {
 #[derive(Debug, PartialEq, Eq)]
 struct Sizes {
     after: Vec<u64>,
-    /// `false` when no reply has measured the conversation: the sizes are
-    /// then bytes, which only compare with each other.
-    in_tokens: bool,
+    /// How many of these turns the latest measurement covers. The sizes after
+    /// them are guesses from bytes. With none, all sizes are bytes, which only
+    /// compare with each other.
+    measured: usize,
+}
+
+impl Sizes {
+    fn in_tokens(&self) -> bool {
+        self.measured > 0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -434,13 +442,21 @@ impl RoomState {
             .count()
     }
 
-    /// How many of the oldest turns the next summary request takes in: all
-    /// that are planned, or as many as leave room for the notes in a
-    /// conversation at its model's limit.
-    pub fn next_summary_part(&self) -> usize {
-        let sizes = self.sizes().after;
-        let limit = sizes.last().copied().filter(|_| self.at_limit);
-        summary::turns_that_fit(&sizes[..self.turns_to_summarize()], limit)
+    /// How many of the oldest turns the next summary request takes in: as
+    /// many of the planned ones as leave room for the notes in the model's
+    /// `window`. A window that isn't known limits nothing until the
+    /// conversation is at its model's limit. Then its last size takes the
+    /// window's place, since the provider took that much.
+    pub fn next_summary_part(&self, window: Option<Window>) -> usize {
+        let sizes = self.sizes();
+        let planned = &sizes.after[..self.turns_to_summarize()];
+        let last = sizes.after.last().filter(|_| self.at_limit);
+        let window = window
+            .filter(|_| sizes.in_tokens())
+            .or(last.map(|size| Window::shared(*size)));
+        window.map_or(planned.len(), |window| {
+            summary::turns_that_fit(planned, window)
+        })
     }
 
     /// Puts `notes` in the place of the oldest `turns` turns and of any
@@ -460,7 +476,7 @@ impl RoomState {
     /// starts at its budget isn't offered another summary.
     pub fn start_from_summary(&mut self, auth: ModelAuth, summary_tokens: u64) {
         let sizes = self.sizes();
-        let size = sizes.after.last().copied().filter(|_| sizes.in_tokens);
+        let size = sizes.after.last().copied().filter(|_| sizes.in_tokens());
         let starts_over_budget = self.budget_reached(size, auth, summary_tokens).is_some();
         self.cost = ChatCost::default();
         self.memory = None;
@@ -486,7 +502,7 @@ impl RoomState {
         let bytes = bytes.collect::<Vec<_>>();
         let measured = self.history_turns.iter().map(|turn| turn.size_after);
         let mut measured = measured.collect::<Vec<_>>();
-        let in_tokens = measured.iter().any(Option::is_some);
+        let last_measured = measured.iter().rposition(Option::is_some);
         let mut later = u64::MAX;
         for size in measured.iter_mut().rev().flatten() {
             later = later.min(*size);
@@ -507,7 +523,9 @@ impl RoomState {
                     let grown = next_size - last_size;
                     last_size + share(grown, reached - last_bytes, next_bytes - last_bytes)
                 }
-                None if in_tokens => last_size + share(last_size, reached - last_bytes, last_bytes),
+                None if last_measured.is_some() => {
+                    last_size + share(last_size, reached - last_bytes, last_bytes)
+                }
                 None => reached,
             };
             if measured[index].is_some() {
@@ -515,7 +533,10 @@ impl RoomState {
             }
             after.push(size);
         }
-        Sizes { after, in_tokens }
+        Sizes {
+            after,
+            measured: last_measured.map_or(0, |last| last + 1),
+        }
     }
 
     /// About how many tokens the system prompt takes: at least three bytes
@@ -529,7 +550,8 @@ impl RoomState {
     }
 
     /// Drops the oldest `count` turns. The kept ones then follow a different
-    /// history, and their sizes start from the system prompt.
+    /// history, and their sizes start from the system prompt. A size that was
+    /// only a guess stays unknown.
     fn drop_oldest(&mut self, count: usize) {
         let sizes = self.sizes();
         let prompt = self.prompt_tokens();
@@ -537,10 +559,9 @@ impl RoomState {
         let items = self.history_turns.drain(..count);
         let items: usize = items.map(|turn| turn.item_count).sum();
         self.history.drain(..items);
-        if sizes.in_tokens {
-            for (turn, size) in self.history_turns.iter_mut().zip(&sizes.after[count..]) {
-                turn.size_after = Some(prompt + (size - dropped));
-            }
+        let measured = sizes.after[..sizes.measured].iter().skip(count);
+        for (turn, size) in self.history_turns.iter_mut().zip(measured) {
+            turn.size_after = Some(prompt + (size - dropped));
         }
         self.history_prefix_changed();
     }
@@ -1104,37 +1125,31 @@ mod tests {
                 turn.approx_bytes = *bytes;
             }
             let sizes = room.sizes();
-            (sizes.after, sizes.in_tokens)
+            (sizes.after, sizes.measured)
         };
 
         assert_eq!(
             sizes(&[(10, Some(100)), (900, Some(300))]),
-            (vec![100, 300], true)
+            (vec![100, 300], 2)
         );
         // Two replies that measured nothing, between two that did.
         assert_eq!(
             sizes(&[(10, Some(100)), (20, None), (40, None), (20, Some(500))]),
-            (vec![100, 200, 400, 500], true)
+            (vec![100, 200, 400, 500], 4)
         );
-        assert_eq!(
-            sizes(&[(30, None), (10, Some(400))]),
-            (vec![300, 400], true)
-        );
-        assert_eq!(
-            sizes(&[(50, Some(200)), (25, None)]),
-            (vec![200, 300], true)
-        );
+        assert_eq!(sizes(&[(30, None), (10, Some(400))]), (vec![300, 400], 2));
+        assert_eq!(sizes(&[(50, Some(200)), (25, None)]), (vec![200, 300], 1));
         // The second reply's thinking no longer counted for the third.
         assert_eq!(
             sizes(&[(10, Some(100)), (10, Some(900)), (10, Some(250))]),
-            (vec![100, 250, 250], true)
+            (vec![100, 250, 250], 3)
         );
         // No usage at all, or zeros instead of it.
         assert_eq!(
             sizes(&[(10, None), (30, Some(0)), (5, None)]),
-            (vec![10, 40, 45], false)
+            (vec![10, 40, 45], 0)
         );
-        assert_eq!(sizes(&[]), (vec![], false));
+        assert_eq!(sizes(&[]), (vec![], 0));
     }
 
     #[test]
@@ -1189,6 +1204,24 @@ mod tests {
     }
 
     #[test]
+    fn a_size_that_is_only_a_guess_is_left_to_the_provider() {
+        // A large file in a reply that measured nothing, such as one with its
+        // own web search. By its bytes it would be far over the window.
+        let window = Some(Window::shared(1_000_000));
+        let turns = [(1_000, Some(10_000)), (5_000_000, None)];
+        let mut room = room_with_turns(WireFormat::Compat, turns);
+        room.plan_summary();
+        assert_eq!(room.turns_to_summarize(), 2);
+        assert!(room.sizes().after[1] > 10_000_000);
+        assert_eq!(room.next_summary_part(window), 1);
+
+        room.condense(1, "Notes.".to_string());
+
+        assert_eq!(room.sizes().measured, 0, "still not known");
+        assert_eq!(room.next_summary_part(window), 1);
+    }
+
+    #[test]
     fn a_summary_that_stopped_early_keeps_the_same_turns_until_the_chat_goes_on() {
         for wire_format in [WireFormat::Compat, WireFormat::Anthropic] {
             let turns = (1..=5).map(|turn| (10, Some(turn * 10_000)));
@@ -1224,13 +1257,13 @@ mod tests {
         let mut room = room_with_turns(WireFormat::Compat, turns);
         assert_eq!(room.kept_by_summary(), 0);
         room.plan_summary();
-        assert_eq!(room.next_summary_part(), 3);
+        assert_eq!(room.next_summary_part(None), 3);
         room.at_limit = true;
-        assert_eq!(room.next_summary_part(), 2, "room for the notes");
+        assert_eq!(room.next_summary_part(None), 2, "room for the notes");
         room.condense(2, "Notes.".to_string());
         assert!(!room.at_limit);
         assert_eq!(room.turns_to_summarize(), 1);
-        assert_eq!(room.next_summary_part(), 1);
+        assert_eq!(room.next_summary_part(None), 1);
     }
 
     #[test]

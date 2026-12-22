@@ -19,6 +19,7 @@ mod rooms;
 mod runtime;
 mod summary;
 mod usage_pause;
+mod window;
 mod wizard;
 
 #[tokio::main]

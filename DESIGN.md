@@ -53,7 +53,7 @@ equivalent, no router layer. Dispatch is a plain enum match in the binary.
 | root binary | Runtime loop, command router, sessions, pairing, wizard, local Ollama lifecycle |
 
 Inside the root binary, runtime-owned concerns are split into
-`src/{runtime,model_turn,attachments,persistence,wizard,rooms,access,commands,ollama,cost,memory,summary,research,chatgpt,usage_pause}.rs`.
+`src/{runtime,model_turn,attachments,persistence,wizard,rooms,access,commands,ollama,cost,memory,summary,window,research,chatgpt,usage_pause}.rs`.
 The private `model_turn` module owns Telegram input/attachment normalization
 (what a reply quotes included),
 provider-neutral request construction, provider dispatch and secret lookup,
@@ -69,8 +69,9 @@ private `cost` module turns a reply's usage into its cost line and keeps each
 room's running total. The private `memory` module owns the owner's memory file
 and the memory block it adds to the system prompt (see § Memory). The private
 `summary` module owns the summary request and the summary block a new
-conversation carries (see § Summaries). The private `research` module runs a
-turn whose model delegates web search to a research model (see § Research).
+conversation carries, and the private `window` module knows how much a model
+takes in at once (see § Summaries). The private `research` module runs a turn
+whose model delegates web search to a research model (see § Research).
 The private `chatgpt` module runs the terminal side of Sign in with ChatGPT:
 the browser flow, the login record and serialized token refreshes, and
 hands a plan model's request its access token (see § ChatGPT sign-in). The
@@ -813,14 +814,19 @@ calls a billing API and never fetches prices.
   matters from it. The role and memory stay in the summary request itself:
   without them its system prompt would differ, and the provider could not
   serve the history from its cache.
-- One request is enough unless the conversation is at the model's limit and
+- One request is enough unless the conversation is near the model's limit and
   its newest turn is over a quarter of it. The notes, and any thinking before
-  them, share the context window with the input. So once the provider has
-  refused a message as over the window (§ Unified parameter set), each request
-  leaves a sixteenth of the conversation's size free, or 4,000 tokens (a
-  quarter of a small one) if that is more. A second request then goes on where
-  the first one stopped, with the first notes in its system prompt; a turn too
-  large for that room goes alone. No turn is sent in both.
+  them, share the context window with the input, so each request leaves a
+  sixteenth of the window free, or 4,000 tokens (a quarter of a small one) if
+  that is more. A second request then goes on where the first one stopped,
+  with the first notes in its system prompt; a turn too large for that room
+  goes alone. No turn is sent in both.
+- `window.rs` lists the windows that providers document for their models. For
+  other models, and on the ChatGPT plan, whose windows OpenAI doesn't
+  document, a request leaves nothing free until the provider has refused a
+  message as over the window (§ Unified parameter set). From then on the
+  conversation's last size stands in for the window, since the provider took
+  that much.
 - A summary takes at most two requests that the model answers, all told: the
   answer after a refused research call and the rest of a paused reply
   (`pause_turn`) count too. If the provider turns an input down as over the
