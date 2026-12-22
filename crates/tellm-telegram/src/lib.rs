@@ -244,6 +244,37 @@ pub struct CallbackMessage {
     pub message_thread_id: Option<i64>,
     #[serde(default)]
     pub is_topic_message: bool,
+    /// The buttons under it; none once they are removed, or when the message
+    /// was deleted.
+    pub reply_markup: Option<InlineKeyboard>,
+}
+
+impl CallbackMessage {
+    /// Whether one of its buttons carries `data`. A press can also bring data
+    /// that no button of the message has (checked 2026-12-22 against
+    /// core.telegram.org/bots/api#callbackquery).
+    pub fn shows_button(&self, data: &str) -> bool {
+        self.reply_markup.as_ref().is_some_and(|keyboard| {
+            keyboard
+                .inline_keyboard
+                .iter()
+                .flatten()
+                .any(|button| button.callback_data.as_deref() == Some(data))
+        })
+    }
+}
+
+/// The buttons under a message. Checked 2026-12-22 against
+/// core.telegram.org/bots/api#inlinekeyboardmarkup.
+#[derive(Debug, Clone, Deserialize)]
+pub struct InlineKeyboard {
+    #[serde(default)]
+    inline_keyboard: Vec<Vec<ShownButton>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ShownButton {
+    callback_data: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

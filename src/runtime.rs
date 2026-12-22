@@ -2279,18 +2279,20 @@ fn button_reject_text(reason: CommandReject) -> String {
 }
 
 /// Queues a button press for its chat's worker, so it runs in order with
-/// the chat's messages. A press in a chat that isn't approved, or under a
-/// message Telegram no longer names, is answered right away.
+/// the chat's messages. A press in a chat that isn't approved, or of a button
+/// its message doesn't show (any more), is answered right away.
 async fn handle_button_press(
     press: tellm_telegram::CallbackQuery,
     handles: &RuntimeHandles,
     dispatchers: &mut BTreeMap<i64, ChatDispatcher>,
 ) {
-    let allowed = match &press.message {
-        Some(pressed) => chat_is_allowed(pressed.chat.id, handles).await,
-        None => false,
+    let valid = match (&press.message, &press.data) {
+        (Some(pressed), Some(data)) => {
+            pressed.shows_button(data) && chat_is_allowed(pressed.chat.id, handles).await
+        }
+        _ => false,
     };
-    let Some(pressed) = press.message.filter(|_| allowed) else {
+    let Some(pressed) = press.message.filter(|_| valid) else {
         let telegram = handles.telegram.clone();
         tokio::spawn(async move {
             let _ = telegram
@@ -6990,6 +6992,89 @@ mod tests {
         assert_eq!(
             sent_texts(&telegram),
             [groups::status_reply(ChatKind::PrivateGroup, true)]
+        );
+    }
+
+    /// A press as Telegram sends it: `shown` are the buttons its message still
+    /// has, and `None` is a deleted message.
+    fn raw_press(data: &str, shown: Option<&[&str]>) -> tellm_telegram::CallbackQuery {
+        let mut pressed = serde_json::json!({
+            "message_id": 30,
+            "chat": { "id": GROUP, "type": "group" },
+            "date": 0
+        });
+        if let Some(shown) = shown {
+            let buttons: Vec<_> = shown
+                .iter()
+                .map(|data| serde_json::json!([{ "text": "Choice", "callback_data": data }]))
+                .collect();
+            pressed["date"] = serde_json::json!(1_000);
+            pressed["reply_markup"] = serde_json::json!({ "inline_keyboard": buttons });
+        }
+        serde_json::from_value(serde_json::json!({
+            "id": "query",
+            "from": { "id": 7, "is_bot": false, "first_name": "Ivo" },
+            "message": pressed,
+            "data": data
+        }))
+        .unwrap()
+    }
+
+    /// Waits until the mock has answered `count` button presses.
+    async fn answers(telegram: &MockHttpServer, count: usize) -> Vec<serde_json::Value> {
+        for _ in 0..400 {
+            let answers = request_bodies(telegram, "answerCallbackQuery");
+            if answers.len() >= count {
+                return answers;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the press got no answer");
+    }
+
+    #[tokio::test]
+    async fn a_press_counts_only_while_its_message_shows_the_button() {
+        for (case, shown) in [
+            ("data no button of the message has", Some(&["/cost on"][..])),
+            ("buttons already removed", Some(&[][..])),
+            ("a deleted message", None),
+        ] {
+            let telegram = telegram_mock();
+            let provider = MockHttpServer::start(Vec::new());
+            let handles = group_handles(&telegram, &provider, true).await;
+            let mut dispatchers = BTreeMap::new();
+
+            handle_button_press(
+                raw_press("/group shared", shown),
+                &handles,
+                &mut dispatchers,
+            )
+            .await;
+
+            assert_eq!(
+                answers(&telegram, 1).await[0]["text"],
+                "This button no longer works.",
+                "{case}"
+            );
+            assert!(dispatchers.is_empty(), "{case}: nothing is queued");
+        }
+
+        let telegram = telegram_mock();
+        let provider = MockHttpServer::start(Vec::new());
+        let handles = group_handles(&telegram, &provider, true).await;
+        let mut dispatchers = BTreeMap::new();
+        handle_button_press(
+            raw_press("/group shared", Some(&["/group private", "/group shared"])),
+            &handles,
+            &mut dispatchers,
+        )
+        .await;
+        assert_eq!(answers(&telegram, 1).await[0].get("text"), None);
+        stop_chat_workers(dispatchers, &handles.workers).await;
+        assert_eq!(
+            handles.config.lock().await.telegram.access(GROUP),
+            Some(Access::Shared),
+            "a button the message shows runs its command"
         );
     }
 

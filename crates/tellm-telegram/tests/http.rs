@@ -110,12 +110,31 @@ async fn get_updates_posts_long_poll_payload_and_parses_messages() {
                 "chat_instance": "c",
                 "data": "/model claude"
             }
+        },
+        {
+            "update_id": 15,
+            "callback_query": {
+                "id": "q8",
+                "from": { "id": 7, "is_bot": false, "first_name": "Owner" },
+                "message": {
+                    "message_id": 4,
+                    "chat": { "id": -900, "type": "group" },
+                    "date": 1003,
+                    "text": "Model: claude",
+                    "reply_markup": { "inline_keyboard": [
+                        [{ "text": "Docs", "url": "https://example.com" }],
+                        [{ "text": "✓ claude", "callback_data": "/model claude" }]
+                    ] }
+                },
+                "chat_instance": "c",
+                "data": "/model claude"
+            }
         }
     ]))]);
 
     let updates = client(&mock).get_updates(99, 5).await.unwrap();
 
-    assert_eq!(updates.len(), 4);
+    assert_eq!(updates.len(), 5);
     assert_eq!(updates[0].update_id, 11);
     assert_eq!(updates[0].message.as_ref().unwrap().chat.id, 42);
     assert_eq!(updates[0].message.as_ref().unwrap().message_id, 5);
@@ -140,6 +159,14 @@ async fn get_updates_posts_long_poll_payload_and_parses_messages() {
     assert_eq!(press.data.as_deref(), Some("/model claude"));
     let pressed = press.message.as_ref().unwrap();
     assert_eq!((pressed.chat.id, pressed.message_id), (-900, 3));
+    assert!(
+        !pressed.shows_button("/model claude"),
+        "a deleted message shows no buttons"
+    );
+    let shown = updates[4].callback_query.as_ref().unwrap();
+    let shown = shown.message.as_ref().unwrap();
+    assert!(shown.shows_button("/model claude"));
+    assert!(!shown.shows_button("/model other"));
 
     let requests = mock.requests();
     assert_eq!(requests.len(), 1);

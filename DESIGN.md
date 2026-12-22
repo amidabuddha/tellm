@@ -1098,22 +1098,26 @@ calls a billing API and never fetches prices.
   joined text as, for example, `input=text(5100,2 parts)`.
 - Edited-message updates are deliberately ignored so correcting a Telegram
   message cannot silently trigger a second billed model call.
-- Buttons: each button's callback data is the command it stands for, such
-  as `/model claude` (at most 64 bytes; checked 2026-11-28 against
-  core.telegram.org/bots/api#inlinekeyboardbutton), and `getUpdates` asks
-  for `callback_query` updates. A press in an approved chat is queued for
-  the chat's worker as a message with that command from the presser, so it
-  runs in order and under the same rules as the typed command (a shared
-  group's owner-only commands, owner gates, pins). It is answered in the
-  press itself where it can: a refusal shows only to the presser, as a
-  dialog. A choice that changes something removes the message's buttons,
-  which would be stale, and replies as the command does. Pressing the
-  checked choice (a model, a mode or a reasoning level) keeps it: the
-  buttons go away and only the presser sees a brief "Keeping …". A press
-  in a chat that isn't approved, or under a message Telegram no longer
-  names, gets "This button no longer works." The model picker has a button
-  per model, two to a row, the current model checked; a key too long for
-  the callback data is left out.
+- Buttons: each button's callback data is the command it stands for, such as
+  `/model claude` (at most 64 bytes; checked 2026-11-28 against
+  core.telegram.org/bots/api#inlinekeyboardbutton), and `getUpdates` asks for
+  `callback_query` updates. A press counts only while its message shows a
+  button with that data (`message.reply_markup`): Telegram warns that a press
+  can bring data none of the message's buttons has (checked 2026-12-22 against
+  core.telegram.org/bots/api#callbackquery), and it sends the keyboard with
+  the press unless the message was deleted. A press in an approved chat is
+  queued for the chat's worker as a message with that command from the
+  presser, so it runs in order and under the same rules as the typed command
+  (a shared group's owner-only commands, owner gates, pins). It is answered in
+  the press itself where it can: a refusal shows only to the presser, as a
+  dialog. A choice that changes something removes the message's buttons, which
+  would be stale, and replies as the command does. Pressing the checked choice
+  (a model, a mode or a reasoning level) keeps it: the buttons go away and
+  only the presser sees a brief "Keeping …". A press in a chat that isn't
+  approved, or of a button the message doesn't show (any more), gets "This
+  button no longer works." The model picker has a button per model, two to a
+  row, the current model checked; a key too long for the callback data is left
+  out.
 - Choices for bare commands: Telegram's command menu, and the `/command`
   links in a message, send a command without arguments, and the Bot API
   offers no way to put a command into the input field for editing instead
