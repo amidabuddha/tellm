@@ -9,8 +9,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
+use aws_lc_rs::digest::{SHA256, digest};
 use tokio::task::spawn_blocking;
 
 pub const MEMORY_FILE: &str = "memory.md";
@@ -77,6 +78,16 @@ impl Memory {
             .collect()
     }
 
+    /// The facts one to a line, numbered as `/forget N` counts them.
+    pub fn numbered(&self) -> String {
+        self.facts()
+            .iter()
+            .enumerate()
+            .map(|(index, fact)| format!("{}. {fact}", index + 1))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// Characters of facts as Telegram counts them, the measure the size
     /// limit applies to.
     pub fn used_chars(&self) -> usize {
@@ -132,6 +143,30 @@ impl Memory {
                 count: self.facts().len(),
             },
         }
+    }
+
+    /// What a button calls `fact`: its text, hashed to fit the button, so the
+    /// id means the same fact however the list changes. It covers how often
+    /// the fact is in the file, so pressing twice never removes both copies
+    /// of a fact written there twice.
+    pub fn fact_id(&self, fact: &str) -> String {
+        let copies = self.facts().iter().filter(|saved| **saved == fact).count();
+        let hash = digest(&SHA256, format!("{copies} {fact}").as_bytes());
+        hash.as_ref()[..16]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    /// Removes the fact that [`Memory::fact_id`] calls `id`. `None` when no
+    /// fact has that id any more: it was removed or rewritten.
+    pub fn forget_id(&mut self, id: &str) -> Option<String> {
+        let index = self
+            .lines
+            .iter()
+            .position(|line| fact_text(line).is_some_and(|fact| self.fact_id(fact) == id))?;
+        let line = self.lines.remove(index);
+        fact_text(&line).map(str::to_string)
     }
 
     /// The system-prompt block, or `None` when there are no facts.
@@ -254,16 +289,19 @@ pub fn edit_at<T>(path: &Path, edit: impl FnOnce(&mut Memory) -> T) -> Result<T,
     Ok(result)
 }
 
-pub async fn load() -> Result<Memory, String> {
-    spawn_blocking(|| load_from(&path()?))
+pub async fn load(path: &Arc<Path>) -> Result<Memory, String> {
+    let path = Arc::clone(path);
+    spawn_blocking(move || load_from(&path))
         .await
         .map_err(|error| format!("memory read task failed: {error}"))?
 }
 
 pub async fn edit<T: Send + 'static>(
+    path: &Arc<Path>,
     edit: impl FnOnce(&mut Memory) -> T + Send + 'static,
 ) -> Result<T, String> {
-    spawn_blocking(move || edit_at(&path()?, edit))
+    let path = Arc::clone(path);
+    spawn_blocking(move || edit_at(&path, edit))
         .await
         .map_err(|error| format!("memory edit task failed: {error}"))?
 }
@@ -295,11 +333,9 @@ pub fn status_reply(memory: &Result<Memory, String>, enabled_here: bool, path: &
     if memory.over_limit() {
         reply.push_str(" That's over the limit, so new chats don't use it.");
     }
-    for (index, fact) in facts.iter().enumerate() {
-        reply.push_str(&format!("\n{}. {fact}", index + 1));
-    }
     reply.push_str(&format!(
-        "\n/forget N removes one. Changes take effect in your next chat (/new).\nFile: {path}"
+        "\n{}\n/forget N removes one. Changes take effect in your next chat (/new).\nFile: {path}",
+        memory.numbered()
     ));
     reply
 }
@@ -336,6 +372,14 @@ pub fn forget_reply(number: usize, outcome: &Forgotten) -> String {
         Forgotten::NoSuchFact { count } => {
             format!("There's no fact #{number}; memory has {count}. /memory lists them.")
         }
+    }
+}
+
+/// The reply to a pressed `/forget` button; `fact` is what it removed.
+pub fn forget_id_reply(fact: Option<&str>) -> String {
+    match fact {
+        Some(fact) => format!("Forgot: {fact}\n{APPLIES_LATER}"),
+        None => "That fact isn't saved any more. /memory lists what is.".to_string(),
     }
 }
 
@@ -468,6 +512,35 @@ mod tests {
     }
 
     #[test]
+    fn a_facts_id_outlives_changes_around_it_but_not_to_it() {
+        let mut memory = Memory::parse("- Two kids\n- Sofia\n- Has a dog\n");
+        let sofia = memory.fact_id("Sofia");
+        assert_eq!(sofia.len(), 32);
+        assert_ne!(sofia, memory.fact_id("Two kids"));
+
+        memory.forget(1);
+        memory.remember("Likes tea");
+        assert_eq!(memory.forget_id(&sofia).as_deref(), Some("Sofia"));
+        assert_eq!(memory.facts(), ["Has a dog", "Likes tea"]);
+        assert_eq!(memory.forget_id(&sofia), None, "a second press");
+
+        let dog = memory.fact_id("Has a dog");
+        let mut rewritten = Memory::parse("- Has a dog and a cat\n- Likes tea\n");
+        assert_eq!(rewritten.forget_id(&dog), None);
+        assert_eq!(rewritten.facts().len(), 2);
+    }
+
+    #[test]
+    fn a_fact_written_twice_loses_one_copy_however_often_its_button_is_pressed() {
+        let mut memory = Memory::parse("- Sofia\n- Has a dog\n* Sofia\n");
+        let id = memory.fact_id("Sofia");
+
+        assert_eq!(memory.forget_id(&id).as_deref(), Some("Sofia"));
+        assert_eq!(memory.forget_id(&id), None);
+        assert_eq!(memory.facts(), ["Has a dog", "Sofia"]);
+    }
+
+    #[test]
     fn prompt_block_lists_the_facts_under_a_header() {
         let memory = Memory::parse("# me\nI am 41.\n- Two kids\n");
 
@@ -520,6 +593,31 @@ mod tests {
             unreadable.notice.as_deref(),
             Some("This chat runs without memory: couldn't read memory.md")
         );
+    }
+
+    #[tokio::test]
+    async fn two_chats_forgetting_the_same_fact_at_once_remove_it_once() {
+        let dir = std::env::temp_dir().join(format!("tellm-memory-at-once-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path: Arc<Path> = dir.join(MEMORY_FILE).into();
+        let memory = Memory::parse("- Sofia\n- Two kids\n");
+        save_to(&path, &memory).unwrap();
+        let id = memory.fact_id("Sofia");
+
+        let presses: Vec<_> = (0..16)
+            .map(|_| {
+                let (path, id) = (Arc::clone(&path), id.clone());
+                tokio::spawn(async move { edit(&path, move |memory| memory.forget_id(&id)).await })
+            })
+            .collect();
+        let mut removed = 0;
+        for press in presses {
+            removed += usize::from(press.await.unwrap().unwrap().is_some());
+        }
+
+        assert_eq!(removed, 1);
+        assert_eq!(load(&path).await.unwrap().facts(), ["Two kids"]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -618,6 +716,14 @@ mod tests {
         assert_eq!(
             forget_reply(9, &Forgotten::NoSuchFact { count: 4 }),
             "There's no fact #9; memory has 4. /memory lists them."
+        );
+        assert_eq!(
+            forget_id_reply(Some("Sofia")),
+            "Forgot: Sofia\nIt takes effect in your next chat (/new starts one)."
+        );
+        assert_eq!(
+            forget_id_reply(None),
+            "That fact isn't saved any more. /memory lists what is."
         );
         assert_eq!(
             toggle_reply(false),

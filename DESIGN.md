@@ -1118,17 +1118,24 @@ calls a billing API and never fetches prices.
   button no longer works." The model picker has a button per model, two to a
   row, the current model checked; a key too long for the callback data is left
   out.
-- Choices for bare commands: Telegram's command menu, and the `/command`
-  links in a message, send a command without arguments, and the Bot API
-  offers no way to put a command into the input field for editing instead
-  (checked 2026-11-29 against core.telegram.org/bots/features#commands).
-  So a bare command that sets something from a fixed set answers with its
-  choices as buttons (`src/buttons.rs`): `/mode` shows chat and message,
-  except in a shared group, which is always in message mode; `/reasoning`
-  shows `default (LEVEL)`, naming the model's own level, and each level,
-  three to a row; `/cost` and `/memory` add one button that turns the cost
-  line, or the room's memory, the other way; `/forget` shows a button per
-  saved fact, numbered, with its first 48 characters. Bare `/websearch` and
+- Choices for bare commands: Telegram's command menu, and the `/command` links
+  in a message, send a command without arguments, and the Bot API offers no
+  way to put a command into the input field for editing instead (checked
+  2026-11-29 against core.telegram.org/bots/features#commands). So a bare
+  command that sets something from a fixed set answers with its choices as
+  buttons (`src/buttons.rs`): `/mode` shows chat and message, except in a
+  shared group, which is always in message mode; `/reasoning` shows
+  `default (LEVEL)`, naming the model's own level, and each level, three to a
+  row; `/cost` and `/memory` add one button that turns the cost line, or the
+  room's memory, the other way; `/forget` shows a button per saved fact,
+  numbered, with its first 48 characters. Its command names the fact by a hash
+  of its text (`/forget id:HASH`), not by its number, which shifts with every
+  fact removed: finding and removing the fact is one locked edit of memory.md,
+  so a second press, a press of another button of the same list and an edit
+  made since never remove a different fact. A fact written twice by hand loses
+  one copy per list. A number is accepted only typed; a button that carries
+  one comes from an earlier version and is refused. If Telegram refuses the
+  buttons, the facts go out as a numbered list. Bare `/websearch` and
   `/imagegen` already toggle, and bare `/ollama` unloads, its only action.
 - Reply prompts for free-text arguments (`src/prompts.rs`): bare `/role`
   shows the role, and bare `/remember`, `/allow` and `/deny` ask, with a

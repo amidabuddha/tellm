@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant as StdInstant, SystemTime, UNIX_EPOCH};
@@ -92,6 +93,8 @@ struct RuntimeHandles {
     privacy_mode: Option<bool>,
     shutdown_tx: mpsc::Sender<ShutdownReason>,
     persistence: Persistence,
+    /// The owner's saved facts, memory.md in the config directory.
+    memory_file: Arc<Path>,
     workers: WorkerRegistry,
     queue_full_notices: Arc<StdMutex<BTreeSet<i64>>>,
     /// The command menus tellm last set, so an unchanged one isn't sent
@@ -795,6 +798,7 @@ impl Runtime {
             privacy_mode: bot.can_read_all_group_messages.map(|reads_all| !reads_all),
             shutdown_tx: self.shutdown_tx.clone(),
             persistence,
+            memory_file: memory::path()?.into(),
             workers: Arc::clone(&workers),
             queue_full_notices: Arc::new(StdMutex::new(BTreeSet::new())),
             menus: Arc::default(),
@@ -2134,6 +2138,9 @@ async fn handle_button(
             } else if let Some(note) = kept_choice(chat_id, &action, handles).await {
                 remove_buttons(chat_id, message.message_id, handles).await;
                 (note, false)
+            } else if let Some(note) = outdated_choice(&action) {
+                remove_buttons(chat_id, message.message_id, handles).await;
+                (note, true)
             } else if makes_choice(&action) {
                 let _ = handles.telegram.answer_button(query_id, None, false).await;
                 remove_buttons(chat_id, message.message_id, handles).await;
@@ -2209,7 +2216,7 @@ fn makes_choice(action: &CommandAction) -> bool {
                 | CommandAction::SetReasoning { .. }
                 | CommandAction::SetCostLine { .. }
                 | CommandAction::SetMemory { .. }
-                | CommandAction::Forget { .. }
+                | CommandAction::ForgetFact { .. }
                 | CommandAction::SetRole { role: None }
         )
 }
@@ -2249,6 +2256,19 @@ async fn kept_choice(
         }
         CommandAction::SetRole { role: None } if settings.role.is_none() => {
             Some("No role is set.".to_string())
+        }
+        _ => None,
+    }
+}
+
+/// For a button that may no longer stand for what it did when tellm sent it,
+/// how to go on.
+fn outdated_choice(action: &CommandAction) -> Option<String> {
+    match action {
+        // From before the buttons named the fact itself: another fact may
+        // have the number by now.
+        CommandAction::Forget { .. } => {
+            Some("This list is out of date. Send /forget for a new one.".to_string())
         }
         _ => None,
     }
@@ -2750,11 +2770,8 @@ async fn handle_command(
         }
         CommandAction::ShowMemory => {
             let enabled = memory_enabled_in(chat_id, handles).await;
-            let loaded = memory::load().await;
-            let path = match memory::path() {
-                Ok(path) => path.display().to_string(),
-                Err(error) => error,
-            };
+            let loaded = memory::load(&handles.memory_file).await;
+            let path = handles.memory_file.display().to_string();
             let reply = memory::status_reply(&loaded, enabled, &path);
             if loaded.is_err() {
                 return send_command_reply(handles, chat_id, &reply).await;
@@ -2771,7 +2788,9 @@ async fn handle_command(
             send_command_reply(handles, chat_id, &memory::toggle_reply(enabled)).await
         }
         CommandAction::Remember { fact } => {
-            let reply = match memory::edit(move |memory| memory.remember(&fact)).await {
+            let remembered =
+                memory::edit(&handles.memory_file, move |memory| memory.remember(&fact)).await;
+            let reply = match remembered {
                 Ok(outcome) => {
                     let enabled = memory_enabled_in(chat_id, handles).await;
                     memory::remember_reply(&outcome, enabled)
@@ -2781,35 +2800,50 @@ async fn handle_command(
             send_command_reply(handles, chat_id, &reply).await
         }
         CommandAction::Forget { number } => {
-            let reply = match memory::edit(move |memory| memory.forget(number)).await {
+            let forgotten =
+                memory::edit(&handles.memory_file, move |memory| memory.forget(number)).await;
+            let reply = match forgotten {
                 Ok(outcome) => memory::forget_reply(number, &outcome),
                 Err(error) => format!("Memory not changed: {error}"),
             };
             send_command_reply(handles, chat_id, &reply).await
         }
+        CommandAction::ForgetFact { id } => {
+            // Found and removed in one edit, so nothing changes in between.
+            let forgotten =
+                memory::edit(&handles.memory_file, move |memory| memory.forget_id(&id)).await;
+            let reply = match forgotten {
+                Ok(fact) => memory::forget_id_reply(fact.as_deref()),
+                Err(error) => format!("Memory not changed: {error}"),
+            };
+            send_command_reply(handles, chat_id, &reply).await
+        }
         CommandAction::PickFactToForget => {
-            let facts = match memory::load().await {
-                Ok(loaded) => loaded
-                    .facts()
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect::<Vec<_>>(),
+            let memory = match memory::load(&handles.memory_file).await {
+                Ok(memory) => memory,
                 Err(error) => {
                     let reply = format!("Memory can't be read: {error}");
                     return send_command_reply(handles, chat_id, &reply).await;
                 }
             };
-            if facts.is_empty() {
+            if memory.facts().is_empty() {
                 return send_command_reply(handles, chat_id, "Memory is empty.").await;
             }
-            let facts = facts.iter().map(String::as_str).collect::<Vec<_>>();
-            send_choices(
-                handles,
-                chat_id,
-                "Which fact should I forget?",
-                &buttons::forget(&facts),
-            )
-            .await
+            let question = "Which fact should I forget?";
+            handles
+                .telegram
+                .send_buttons_with_fallback(
+                    chat_id,
+                    question,
+                    &buttons::forget(&memory),
+                    &format!(
+                        "{question} Send /forget with its number.\n\n{}",
+                        memory.numbered()
+                    ),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
         }
         CommandAction::AllowChat {
             chat_id: target_chat_id,
@@ -3623,7 +3657,7 @@ async fn build_chat_request(
     // Read before taking the room locks. Commands and turns for this chat
     // share its queue, so the room's memory setting can't change meanwhile.
     let fresh_memory = if memory_enabled_in(chat_id, handles).await {
-        memory::for_new_conversation(Some(memory::load().await))
+        memory::for_new_conversation(Some(memory::load(&handles.memory_file).await))
     } else {
         ConversationMemory::default()
     };
@@ -5080,6 +5114,7 @@ mod tests {
             privacy_mode: None,
             shutdown_tx,
             persistence: persistence.clone(),
+            memory_file: no_memory_file(),
             workers: Arc::new(StdMutex::new(BTreeMap::new())),
             queue_full_notices: Arc::new(StdMutex::new(BTreeSet::new())),
             menus: Arc::default(),
@@ -5165,6 +5200,7 @@ mod tests {
             privacy_mode: None,
             shutdown_tx,
             persistence: persistence.clone(),
+            memory_file: no_memory_file(),
             workers: Arc::new(StdMutex::new(BTreeMap::new())),
             queue_full_notices: Arc::new(StdMutex::new(BTreeSet::new())),
             menus: Arc::default(),
@@ -5290,6 +5326,7 @@ mod tests {
             privacy_mode: None,
             shutdown_tx,
             persistence: persistence.clone(),
+            memory_file: no_memory_file(),
             workers,
             queue_full_notices: Arc::new(StdMutex::new(BTreeSet::new())),
             menus: Arc::default(),
@@ -7078,6 +7115,153 @@ mod tests {
         );
     }
 
+    /// A private group whose owner saved `facts`, and the commands that the
+    /// buttons of a `/forget` sent there carry.
+    async fn with_saved_facts(
+        telegram: &MockHttpServer,
+        facts: &str,
+    ) -> (RuntimeHandles, Vec<String>) {
+        let handles = group_handles(telegram, &MockHttpServer::start(Vec::new()), true).await;
+        memory::save_to(&handles.memory_file, &memory::Memory::parse(facts)).unwrap();
+        handle_allowed_message(
+            GROUP,
+            group_message(7, "/forget"),
+            &handles,
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+        let menu = request_bodies(telegram, "sendMessage").remove(0);
+        let commands = menu["reply_markup"]["inline_keyboard"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row[0]["callback_data"].as_str().unwrap().to_string())
+            .collect();
+        (handles, commands)
+    }
+
+    async fn saved_facts(handles: &RuntimeHandles) -> Vec<String> {
+        let memory = memory::load(&handles.memory_file).await.unwrap();
+        memory.facts().into_iter().map(str::to_string).collect()
+    }
+
+    async fn press(handles: &RuntimeHandles, command: &str) {
+        handle_allowed_message(
+            GROUP,
+            button_press(7, command),
+            handles,
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+    }
+
+    fn remove_memory_file(handles: &RuntimeHandles) {
+        let _ = std::fs::remove_dir_all(handles.memory_file.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn forget_buttons_remove_the_facts_they_showed_and_each_only_once() {
+        let telegram = telegram_mock();
+        let (handles, commands) =
+            with_saved_facts(&telegram, "- Two kids\n- Sofia\n- Has a dog\n").await;
+
+        press(&handles, &commands[0]).await;
+        press(&handles, &commands[1]).await;
+        press(&handles, &commands[1]).await;
+
+        assert_eq!(saved_facts(&handles).await, ["Has a dog"]);
+        assert_eq!(
+            sent_texts(&telegram),
+            [
+                memory::forget_id_reply(Some("Two kids")),
+                memory::forget_id_reply(Some("Sofia")),
+                memory::forget_id_reply(None),
+            ]
+        );
+        remove_memory_file(&handles);
+    }
+
+    #[tokio::test]
+    async fn a_forget_button_never_removes_a_fact_that_changed_since() {
+        let telegram = telegram_mock();
+        let (handles, commands) =
+            with_saved_facts(&telegram, "- Two kids\n- Sofia\n- Has a dog\n").await;
+
+        // The owner edits the file by hand while the buttons are up.
+        let edited = memory::Memory::parse("- Has a dog\n- Three kids\n- Sofia\n");
+        memory::save_to(&handles.memory_file, &edited).unwrap();
+        press(&handles, &commands[0]).await;
+        assert_eq!(
+            saved_facts(&handles).await,
+            ["Has a dog", "Three kids", "Sofia"]
+        );
+        press(&handles, &commands[1]).await;
+        assert_eq!(saved_facts(&handles).await, ["Has a dog", "Three kids"]);
+        remove_memory_file(&handles);
+    }
+
+    #[tokio::test]
+    async fn a_number_removes_a_fact_when_typed_but_not_from_an_old_button() {
+        let telegram = telegram_mock();
+        let (handles, _) = with_saved_facts(&telegram, "- Two kids\n- Sofia\n").await;
+
+        press(&handles, "/forget 1").await;
+        assert_eq!(saved_facts(&handles).await, ["Two kids", "Sofia"]);
+        assert_eq!(
+            request_bodies(&telegram, "answerCallbackQuery"),
+            [serde_json::json!({
+                "callback_query_id": "query-7",
+                "text": "This list is out of date. Send /forget for a new one.",
+                "show_alert": true
+            })]
+        );
+        assert_eq!(request_bodies(&telegram, "editMessageReplyMarkup").len(), 1);
+
+        handle_allowed_message(
+            GROUP,
+            group_message(7, "/forget 1"),
+            &handles,
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved_facts(&handles).await, ["Sofia"]);
+        remove_memory_file(&handles);
+    }
+
+    #[tokio::test]
+    async fn without_buttons_forget_lists_the_facts_by_number() {
+        let telegram = MockHttpServer::start_with(|request| {
+            if request.path.ends_with("/sendMessage") {
+                MockResponse::json(
+                    400,
+                    serde_json::json!({
+                        "ok": false,
+                        "error_code": 400,
+                        "description": "Bad Request: reply markup is too long"
+                    }),
+                )
+            } else {
+                MockResponse::json(
+                    200,
+                    serde_json::json!({ "ok": true, "result": { "message_id": 1 } }),
+                )
+            }
+        });
+        let (handles, _) = with_saved_facts(&telegram, "- Two kids\n- Sofia\n").await;
+
+        assert_eq!(
+            sent_texts(&telegram),
+            [
+                "Which fact should I forget? Send /forget with its number.\n\n\
+              1. Two kids\n2. Sofia"
+            ]
+        );
+        remove_memory_file(&handles);
+    }
+
     #[tokio::test]
     async fn bare_commands_offer_their_choices_and_the_checked_one_keeps_it() {
         let telegram = MockHttpServer::start(
@@ -7668,6 +7852,17 @@ mod tests {
 
     /// Runtime handles for chat 42 with a keyless compat model, where both
     /// Telegram and the provider are local mock servers.
+    /// A path for saved facts that no other test uses; nothing is there yet.
+    fn no_memory_file() -> Arc<Path> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = format!("tellm-runtime-test-{}-{number}", std::process::id());
+        std::env::temp_dir()
+            .join(dir)
+            .join(memory::MEMORY_FILE)
+            .into()
+    }
+
     fn mock_handles(telegram: &MockHttpServer, provider: &MockHttpServer) -> RuntimeHandles {
         let mut model = test_model(WireFormat::Compat);
         model.model_name = "local-model".to_string();
@@ -7697,6 +7892,7 @@ mod tests {
             privacy_mode: None,
             shutdown_tx,
             persistence,
+            memory_file: no_memory_file(),
             workers: Arc::new(StdMutex::new(BTreeMap::new())),
             queue_full_notices: Arc::new(StdMutex::new(BTreeSet::new())),
             menus: Arc::default(),

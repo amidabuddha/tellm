@@ -1838,6 +1838,7 @@ dependencies = [
 name = "tellm"
 version = "0.11.0"
 dependencies = [
+ "aws-lc-rs",
  "base64",
  "getrandom 0.4.3",
  "libc",

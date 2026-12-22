@@ -6,7 +6,12 @@
 use tellm_core::ThinkingLevel;
 use tellm_telegram::Button;
 
+use crate::memory::Memory;
 use crate::rooms::ChatMode;
+
+/// What precedes a fact's id in a `/forget` button's command, where a typed
+/// one has the fact's number.
+pub const FACT_ID: &str = "id:";
 
 /// The longest fact shown on a `/forget` button, in characters.
 const FACT_LABEL_CHARS: usize = 48;
@@ -109,16 +114,18 @@ pub fn memory(enabled_here: bool) -> Vec<Vec<Button>> {
     vec![vec![button]]
 }
 
-/// A `/forget N` button per saved fact, one to a row, each showing its
-/// number and the start of the fact.
-pub fn forget(facts: &[&str]) -> Vec<Vec<Button>> {
-    facts
+/// A button per saved fact, one to a row, each showing its number and the
+/// start of the fact. It names the fact itself: the numbers shift with every
+/// fact that is removed.
+pub fn forget(memory: &Memory) -> Vec<Vec<Button>> {
+    memory
+        .facts()
         .iter()
         .enumerate()
         .map(|(index, fact)| {
-            let number = index + 1;
-            let label = format!("{number}. {}", cut(fact, FACT_LABEL_CHARS));
-            vec![choice(&label, &format!("/forget {number}"), false)]
+            let label = format!("{}. {}", index + 1, cut(fact, FACT_LABEL_CHARS));
+            let command = format!("/forget {FACT_ID}{}", memory.fact_id(fact));
+            vec![choice(&label, &command, false)]
         })
         .collect()
 }
@@ -177,13 +184,17 @@ mod tests {
     }
 
     #[test]
-    fn forget_numbers_each_fact_and_cuts_long_ones() {
+    fn forget_numbers_and_names_each_fact_and_cuts_long_ones() {
         let long = "a".repeat(60);
-        let rows = forget(&["Prefers metric units", &long]);
+        let memory = Memory::parse(&format!("- Prefers metric units\n- {long}\n"));
+        let rows = forget(&memory);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0][0].label, "1. Prefers metric units");
-        assert_eq!(rows[0][0].data, "/forget 1");
         assert_eq!(rows[1][0].label, format!("2. {}…", "a".repeat(47)));
-        assert_eq!(rows[1][0].data, "/forget 2");
+        for (row, fact) in rows.iter().zip(["Prefers metric units", &long]) {
+            let data = format!("/forget id:{}", memory.fact_id(fact));
+            assert_eq!(row[0].data, data);
+            assert!(data.len() <= tellm_telegram::MAX_BUTTON_DATA);
+        }
     }
 }

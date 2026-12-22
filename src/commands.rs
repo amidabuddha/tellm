@@ -4,7 +4,7 @@ use tellm_core::ThinkingLevel;
 
 use crate::groups::ChatKind;
 use crate::prompts::Prompt;
-use crate::{access, rooms, summary};
+use crate::{access, buttons, rooms, summary};
 
 #[derive(Debug, Clone)]
 pub struct CommandContext<'a> {
@@ -155,6 +155,11 @@ pub enum CommandAction {
     },
     Forget {
         number: usize,
+    },
+    /// A button of `/forget`'s list: removes the fact with this id
+    /// ([`crate::memory::Memory::fact_id`]).
+    ForgetFact {
+        id: String,
     },
     /// `/forget` alone: a button for each saved fact.
     PickFactToForget,
@@ -691,6 +696,9 @@ fn route_forget(args: &str, access: access::PrivilegedAccess) -> CommandAction {
     let Some(value) = first_arg(args) else {
         return CommandAction::PickFactToForget;
     };
+    if let Some(id) = value.strip_prefix(buttons::FACT_ID) {
+        return CommandAction::ForgetFact { id: id.to_string() };
+    }
     match value.trim_start_matches('#').parse::<usize>() {
         Ok(number) if number > 0 => CommandAction::Forget { number },
         _ => CommandAction::Reject {
@@ -1463,6 +1471,12 @@ mod tests {
         assert_eq!(
             route_command("/forget"),
             Route::Command(CommandAction::PickFactToForget)
+        );
+        assert_eq!(
+            route_command("/forget id:0a1b"),
+            Route::Command(CommandAction::ForgetFact {
+                id: "0a1b".to_string()
+            })
         );
         for (text, value) in [("/forget 0", "0"), ("/forget kids", "kids")] {
             assert_eq!(

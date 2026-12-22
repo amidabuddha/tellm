@@ -42,7 +42,8 @@ rpassword = "7.5.5"
 base64 = "0.23"
 log = "0.4.35"
 # The crypto library reqwest's rustls already builds, with rustls's features,
-# so ChatGPT sign-in's SHA-256 and RS256 checks add no second native build.
+# so ChatGPT sign-in's SHA-256 and RS256 checks, and the ids of saved facts,
+# add no second native build.
 aws-lc-rs = { version = "1.19", default-features = false, features = [
     "aws-lc-sys",
     "prebuilt-nasm",
@@ -82,6 +83,7 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 getrandom.workspace = true
+aws-lc-rs.workspace = true
 libc.workspace = true
 log.workspace = true
 reqwest.workspace = true
