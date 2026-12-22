@@ -1118,12 +1118,18 @@ calls a billing API and never fetches prices.
   the turn ("quoted photo is too large …"). Telegram sends only the one
   replied-to message (checked 2026-12-21 against
   core.telegram.org/bots/api#message), so a reply to one item of an album
-  carries that item alone. A replied-to message with neither text nor a photo
-  or file of any kind, such as a sticker or a service message, adds nothing; a
-  reply with nothing of its own, such as a sticker, is ignored. A reply to a
-  message in another chat (`external_reply`) carries nothing of it. The update
-  log shows the quote's shape, as in `input=text(12)+reply(photo+caption(42))`
-  or `input=text(4)+reply(rich(310))`.
+  carries that item alone. A replied-to service message adds nothing. A reply
+  to a message in another chat (`external_reply`) carries nothing of it. The
+  update log shows the quote's shape, as in
+  `input=text(12)+reply(photo+caption(42))` or
+  `input=text(4)+reply(rich(310))`.
+- A message, or a replied-to one, may hold something that is neither text nor
+  a file: a sticker, poll, location, contact, checklist, dice roll, game,
+  story, giveaway, invoice, paid post or widget (checked 2026-12-22 against
+  core.telegram.org/bots/api#message). No model gets it, so the chat is told
+  and nothing is sent: a caption under a paid post would be billed without
+  what it is about. A shared group is told only when the message is addressed
+  to the bot. Service messages stay ignored.
 - Albums are one turn. Telegram delivers photos or files sent together as one
   message per item sharing a `media_group_id` (2-10 items, checked 2026-11-27
   against core.telegram.org/bots/api#sendmediagroup). The room's worker

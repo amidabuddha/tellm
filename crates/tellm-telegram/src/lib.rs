@@ -13,7 +13,8 @@ mod rich;
 use std::time::Duration;
 
 use reqwest::multipart::{Form, Part};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const API_BASE_URL: &str = "https://api.telegram.org";
@@ -342,6 +343,8 @@ pub struct IncomingMessage {
     pub video: Option<Document>,
     /// A round video message.
     pub video_note: Option<Document>,
+    #[serde(flatten)]
+    pub other: Option<OtherContent>,
     /// Shared by the items of one album. Telegram delivers an album (2-10
     /// photos or files sent together) as one message per item, and a
     /// caption arrives on the item it was written for, usually the first.
@@ -385,6 +388,47 @@ pub struct IncomingMessage {
     /// message the button is under.
     #[serde(skip)]
     pub button_press: Option<String>,
+}
+
+/// What a message can hold besides text and files. tellm sends none of it to
+/// a model and only says so. Checked 2026-12-22 against
+/// core.telegram.org/bots/api#message, where a venue is a location as well.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OtherContent {
+    Checklist(IgnoredAny),
+    Contact(IgnoredAny),
+    Dice(IgnoredAny),
+    Game(IgnoredAny),
+    Giveaway(IgnoredAny),
+    Invoice(IgnoredAny),
+    Location(IgnoredAny),
+    PaidMedia(IgnoredAny),
+    Poll(IgnoredAny),
+    Sticker(IgnoredAny),
+    Story(IgnoredAny),
+    Venue(IgnoredAny),
+    Widget(IgnoredAny),
+}
+
+impl OtherContent {
+    /// What it is called in the chat.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Checklist(_) => "checklist",
+            Self::Contact(_) => "contact",
+            Self::Dice(_) => "dice roll",
+            Self::Game(_) => "game",
+            Self::Giveaway(_) => "giveaway",
+            Self::Invoice(_) => "invoice",
+            Self::Location(_) | Self::Venue(_) => "location",
+            Self::PaidMedia(_) => "paid post",
+            Self::Poll(_) => "poll",
+            Self::Sticker(_) => "sticker",
+            Self::Story(_) => "story",
+            Self::Widget(_) => "widget",
+        }
+    }
 }
 
 impl IncomingMessage {
@@ -2045,6 +2089,41 @@ mod file_tests {
         let gif = message(json!({ "animation": gif, "document": gif }));
         assert_eq!(gif.document.unwrap().file_id, "g");
         assert!(gif.video.is_none());
+        assert!(gif.other.is_none());
+    }
+
+    #[test]
+    fn content_that_is_neither_text_nor_a_file_is_named() {
+        let other = |content: Value| {
+            let mut message = json!({ "message_id": 1, "date": 0, "chat": { "id": 42 } });
+            message
+                .as_object_mut()
+                .unwrap()
+                .extend(content.as_object().unwrap().clone());
+            let message: IncomingMessage = serde_json::from_value(message).unwrap();
+            message.other.map(OtherContent::name)
+        };
+        let point = json!({ "latitude": 42.7, "longitude": 23.3 });
+        for (content, expected) in [
+            (json!({ "text": "hi" }), None),
+            (json!({ "new_chat_title": "Trip" }), None),
+            (
+                json!({ "sticker": { "file_id": "s", "emoji": "👍" } }),
+                Some("sticker"),
+            ),
+            (json!({ "poll": { "question": "When?" } }), Some("poll")),
+            (json!({ "location": point }), Some("location")),
+            (
+                json!({ "location": point, "venue": { "location": point, "title": "NDK" } }),
+                Some("location"),
+            ),
+            (
+                json!({ "caption": "Unlock it", "paid_media": { "star_count": 5, "paid_media": [] } }),
+                Some("paid post"),
+            ),
+        ] {
+            assert_eq!(other(content.clone()), expected, "{content}");
+        }
     }
 }
 

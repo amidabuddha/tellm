@@ -460,7 +460,7 @@ struct Quote<'a> {
 
 /// What a message carries of the message it replies to, in any chat and
 /// mode. `None` when it replies to nothing, or to a message with neither
-/// text nor a photo or file, such as a sticker or a service message.
+/// text nor a photo or file, such as a service message.
 /// Telegram sends only that one message, without the message it replied to
 /// in turn (checked 2026-12-21 against core.telegram.org/bots/api#message).
 /// A message of the bot's is quoted without its cost line, so the model
@@ -710,11 +710,30 @@ pub(crate) fn quotable_text(message: &IncomingMessage) -> Option<&str> {
     message_text(message).or(message.rich_message.as_ref().map(|rich| rich.text.as_str()))
 }
 
-/// Whether a message carries anything of its own for the model. A reply
-/// with nothing of its own, such as a sticker, sends nothing of what it
-/// replies to either.
+/// Whether a message carries anything of its own to answer. A service
+/// message does not.
 pub(crate) fn message_has_input(message: &IncomingMessage) -> bool {
-    message_text(message).is_some_and(|text| !text.trim().is_empty()) || has_any_attachment(message)
+    message_text(message).is_some_and(|text| !text.trim().is_empty())
+        || has_any_attachment(message)
+        || message.other.is_some()
+}
+
+/// What to tell the chat when a message or the one it replies to holds
+/// something no model can get, such as a poll. The words around it are not
+/// sent without it.
+pub(crate) fn unreadable_notice(message: &IncomingMessage) -> Option<String> {
+    if let Some(other) = message.other {
+        return Some(format!(
+            "I can't read this {}, so nothing was sent to the model.",
+            other.name()
+        ));
+    }
+    let quoted = message.reply_to_message.as_deref()?.other?;
+    Some(format!(
+        "I can't read the {} you replied to, so nothing was sent to the model. Ask again without \
+         replying to it.",
+        quoted.name()
+    ))
 }
 
 /// Whether the message, or any item of its album, carries a photo or file.

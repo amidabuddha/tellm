@@ -3068,6 +3068,10 @@ async fn run_model_turn(
     cancelled: &AtomicBool,
     kind: TurnKind,
 ) -> Result<MessageOutcome, String> {
+    if let Some(notice) = model_turn::unreadable_notice(&message) {
+        notify(chat_id, handles, cancelled, &notice).await;
+        return Ok(MessageOutcome::Handled);
+    }
     let message_id = message.message_id;
     let input =
         model_turn::content_parts_from_message(&handles.telegram, &message, handles.bot_user_id)
@@ -4857,6 +4861,9 @@ fn own_input_shape(message: &IncomingMessage) -> String {
             }
         }
     }
+    if let Some(other) = message.other {
+        counts.push((other.name(), 1));
+    }
     let mut parts: Vec<String> = counts
         .into_iter()
         .map(|(label, count)| match count {
@@ -6414,6 +6421,97 @@ mod tests {
         }
     }
 
+    /// A message with these fields besides its id, chat, sender and date.
+    fn received(fields: serde_json::Value) -> IncomingMessage {
+        let mut message = serde_json::json!({
+            "message_id": 1,
+            "date": 1000,
+            "chat": { "id": 42 },
+            "from": { "id": 7, "is_bot": false, "first_name": "Ana" },
+        });
+        message
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        serde_json::from_value(message).unwrap()
+    }
+
+    #[tokio::test]
+    async fn content_no_model_can_get_is_answered_and_never_billed() {
+        let poll = serde_json::json!({
+            "message_id": 1,
+            "date": 1000,
+            "chat": { "id": 42 },
+            "poll": { "question": "When?" }
+        });
+        for (fields, expected) in [
+            (
+                serde_json::json!({ "sticker": { "file_id": "s" } }),
+                "I can't read this sticker, so nothing was sent to the model.",
+            ),
+            // Its caption alone would be billed without what it is about.
+            (
+                serde_json::json!({ "caption": "What is this?", "paid_media": {} }),
+                "I can't read this paid post, so nothing was sent to the model.",
+            ),
+            (
+                serde_json::json!({ "text": "Which one?", "reply_to_message": poll }),
+                "I can't read the poll you replied to, so nothing was sent to the model. \
+                 Ask again without replying to it.",
+            ),
+        ] {
+            let telegram = telegram_mock();
+            let provider = MockHttpServer::start(vec![completion("Billed.", 10, 5)]);
+            let handles = mock_handles(&telegram, &provider);
+
+            handle_allowed_message(42, received(fields), &handles, &AtomicBool::new(false))
+                .await
+                .unwrap();
+
+            assert_eq!(sent_texts(&telegram), vec![expected]);
+            assert!(provider.requests().is_empty(), "{expected}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shared_group_hears_about_unreadable_content_only_when_it_asks_the_bot() {
+        let telegram = telegram_mock();
+        let provider = MockHttpServer::start(vec![completion("Billed.", 10, 5)]);
+        let handles = group_handles(&telegram, &provider, false).await;
+        let from_member = group_message(8, "hi all");
+        let mut from_bot = group_message(99, "Option B.");
+        from_bot.from.as_mut().unwrap().is_bot = true;
+        for (answered, notices) in [(from_member, 0), (from_bot, 1)] {
+            let mut message = received(serde_json::json!({
+                "chat": { "id": GROUP },
+                "sticker": { "file_id": "s" }
+            }));
+            message.reply_to_message = Some(Box::new(answered));
+            handle_allowed_message(GROUP, message, &handles, &AtomicBool::new(false))
+                .await
+                .unwrap();
+            assert_eq!(sent_texts(&telegram).len(), notices);
+        }
+        assert!(provider.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_service_message_is_still_ignored_without_a_word() {
+        let telegram = telegram_mock();
+        let provider = MockHttpServer::start(vec![completion("Billed.", 10, 5)]);
+        let handles = mock_handles(&telegram, &provider);
+        for fields in [
+            serde_json::json!({ "new_chat_title": "Trip" }),
+            serde_json::json!({ "pinned_message": { "message_id": 3 } }),
+        ] {
+            handle_allowed_message(42, received(fields), &handles, &AtomicBool::new(false))
+                .await
+                .unwrap();
+        }
+        assert!(sent_texts(&telegram).is_empty());
+        assert!(provider.requests().is_empty());
+    }
+
     #[tokio::test]
     async fn a_voice_note_is_a_turn_of_its_own_on_gemini() {
         let telegram = telegram_serving(&[b"speech"]);
@@ -7877,6 +7975,8 @@ mod tests {
         voice.text = None;
         voice.voice = file.clone();
         assert_eq!(input_shape(&voice), "voice_note");
+        let sticker = received(serde_json::json!({ "sticker": {} }));
+        assert_eq!(input_shape(&sticker), "sticker");
         let mut album = photo.clone();
         let mut video = voice.clone();
         video.voice = None;

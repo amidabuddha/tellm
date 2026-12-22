@@ -538,7 +538,8 @@ final word.
     Muse models take MP3, WAV and MP4 files. A recording stays in the chat
     and is billed again with every later message; `/new` starts without it.
   - tellm never answers without a file you sent: when the model can't read
-    it, nothing is sent or billed, and the reply says what works.
+    it, nothing is sent or billed, and the reply says what works. The same
+    goes for stickers, polls, locations and contacts, which no model gets.
 - **Replies:** replying to a message sends that message along, with its
   photo or file, so you can ask about something earlier. A quoted photo
   costs its image tokens again.
