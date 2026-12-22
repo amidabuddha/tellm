@@ -20,7 +20,7 @@ use crate::cost;
 use crate::memory::ConversationMemory;
 use crate::ollama;
 use crate::research::ResearchModel;
-use crate::rooms::{ChatMode, FailedTurnRollback, HistoryReset, RoomState};
+use crate::rooms::{ChatMode, FailedTurnRollback, HistoryReset, MAX_HISTORY_BYTES, RoomState};
 use crate::summary;
 use crate::window::{Loss, Window};
 
@@ -31,6 +31,7 @@ pub(crate) struct PreparedChatRequest {
     pub(crate) request: ChatRequest,
     /// The history's size in tokens as last measured.
     pub(crate) history_tokens: Option<u64>,
+    pub(crate) history_bytes: usize,
     pub(crate) rollback: Option<FailedTurnRollback>,
     pub(crate) generation: u64,
     pub(crate) reset_notice: Option<String>,
@@ -41,6 +42,46 @@ pub(crate) struct PreparedChatRequest {
     /// The model that searches for this one, when its config names one; the
     /// request then offers the research function instead of web search.
     pub(crate) researcher: Option<ResearchModel>,
+}
+
+/// How much the chat before a message may have to do with it when the provider
+/// turns that message down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChatShare {
+    /// Nothing: no chat goes along, or the message is too large without it.
+    None,
+    Small,
+    /// Enough to suspect it when the provider doesn't say why.
+    Large,
+}
+
+impl PreparedChatRequest {
+    /// The chat's share of the model's `window`. Where that isn't known, twice
+    /// the size at which tellm offers a summary takes its place. How many
+    /// tokens a file takes isn't known either, and providers also limit the
+    /// size and number of files, so with a new one even a chat of an eighth of
+    /// the window, or one with files of its own, may be too much.
+    pub(crate) fn chat_share(&self, window: Option<Window>) -> ChatShare {
+        let message = &self.request.input;
+        let alone = window.is_some_and(|window| window.is_too_small_for(message));
+        if self.request.history.is_empty() || alone {
+            return ChatShare::None;
+        }
+        let chat = self.history_tokens.unwrap_or(self.history_bytes as u64 / 3);
+        let unknown = 2 * self.model_config.summary_token_threshold();
+        let window = window.map_or(unknown, Window::tokens);
+        let has_file = message
+            .iter()
+            .any(|part| !matches!(part, ContentPart::Text { .. }));
+        let large = match has_file {
+            true => chat >= window / 8 || self.history_bytes >= MAX_HISTORY_BYTES,
+            false => chat >= window / 2,
+        };
+        match large {
+            true => ChatShare::Large,
+            false => ChatShare::Small,
+        }
+    }
 }
 
 /// The research model a room model's config names, if any. Validation at
@@ -96,6 +137,7 @@ pub(crate) fn prepare_chat_request(
         model_config,
         request,
         history_tokens: room.measured_size().filter(|_| sends_history),
+        history_bytes: room.history_bytes(),
         rollback: start.rollback,
         generation,
         reset_notice,
@@ -121,6 +163,7 @@ pub(crate) fn prepare_standalone_request(
         model_config,
         request,
         history_tokens: None,
+        history_bytes: 0,
         rollback: None,
         generation: room.generation(),
         reset_notice: None,
@@ -185,7 +228,7 @@ fn reset_notice(reset: HistoryReset) -> Option<String> {
 }
 
 /// Why a model turn failed. One that was too large for the model is told
-/// apart, so the chat can suggest `/summary`. So is a used-up usage
+/// apart, so the chat can ask what to do. So is a used-up usage
 /// limit, which no retry fixes until the provider resets it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct TurnError {
@@ -193,9 +236,9 @@ pub(crate) struct TurnError {
     /// The input was too large for the model, or its reply filled what the
     /// context window had left.
     pub(crate) context_window: bool,
-    /// The provider turned the input down as too large, by an HTTP error
-    /// status instead of a reply (see [`TurnError::only_input_too_large`]).
-    pub(crate) input_refused: bool,
+    /// The provider turned the request down by an HTTP status that blames the
+    /// request itself, instead of a reply.
+    pub(crate) refused: bool,
     pub(crate) usage_limit: bool,
     /// A transport or temporary service failure can keep an existing
     /// pause waiting. It never starts one.
@@ -210,7 +253,7 @@ impl TurnError {
     /// as too large. Nothing ran, so it cost nothing, and a smaller request
     /// may follow without asking. A reply that filled the window was billed.
     pub(crate) fn only_input_too_large(&self) -> bool {
-        self.input_refused && self.answered.is_empty()
+        self.context_window && self.refused && self.answered.is_empty()
     }
 
     /// This error as one that came after the turn's earlier requests.
@@ -226,7 +269,7 @@ impl From<String> for TurnError {
         Self {
             message,
             context_window: false,
-            input_refused: false,
+            refused: false,
             usage_limit: false,
             temporary: false,
             answered: Vec::new(),
@@ -239,9 +282,13 @@ impl From<ProviderError> for TurnError {
         let cause = error.cause();
         Self {
             context_window: matches!(cause, ProviderError::ContextWindowExceeded { .. }),
-            input_refused: matches!(
+            refused: matches!(
                 cause,
                 ProviderError::ContextWindowExceeded { status: 400.., .. }
+                    | ProviderError::Api {
+                        status: 400 | 413 | 422,
+                        ..
+                    }
             ),
             usage_limit: matches!(cause, ProviderError::UsageLimit { .. }),
             temporary: match cause {
@@ -279,7 +326,7 @@ pub(crate) fn cut_request(model: &str, window: Window, loss: Loss) -> TurnError 
     );
     TurnError {
         context_window: chat,
-        input_refused: chat,
+        refused: chat,
         ..TurnError::from(message)
     }
 }
@@ -295,8 +342,8 @@ fn temporary_plan_error(message: &str) -> bool {
 /// The room's model can change after a toggle was accepted, so a capability
 /// error can still surface per-message; suggest the off switch. A reply that
 /// used its whole output limit on thinking gets the two settings that help:
-/// less thinking, or a higher limit. A chat the model can no longer take in
-/// gets `/summary`, which sends it in parts that fit.
+/// less thinking, or a higher limit. A message that only a full chat leaves
+/// no room gets a question instead (DESIGN.md § Full chats).
 pub(crate) fn provider_error_reply(error: &TurnError) -> String {
     let message = error.message.as_str();
     if error.usage_limit {
@@ -316,7 +363,7 @@ pub(crate) fn provider_error_reply(error: &TurnError) -> String {
     let mut reply = format!("Provider error: {message}");
     if error.context_window {
         reply.push_str(
-            "\nTip: this chat has become too large for the model; /summary carries a summary of it into a new chat",
+            "\nTip: this message alone is too large for the model; send it in smaller parts, or switch with /model to one that takes more",
         );
     } else if message.contains("tellm chatgpt login") {
         reply.push_str(
@@ -950,6 +997,67 @@ mod tests {
     use crate::rooms::RoomSettings;
 
     #[test]
+    fn a_chat_is_suspected_when_it_takes_much_of_the_window_or_a_file_comes_on_top() {
+        let text = || ContentPart::Text {
+            text: "Hi".to_string(),
+        };
+        let picture = || ContentPart::Image {
+            media_type: "image/png".to_string(),
+            base64: String::new(),
+        };
+        let window = Some(Window::shared(1_000_000));
+        let share = |tokens, bytes, input: Vec<ContentPart>, window| {
+            let model = model(WireFormat::Compat);
+            let mut room = RoomState::new(RoomSettings::default());
+            room.append_turn(model.wire_format, vec![serde_json::json!({ "turn": 1 })]);
+            let mut prepared =
+                prepare_chat_request(&mut room, model, None, input, Default::default());
+            prepared.history_tokens = tokens;
+            prepared.history_bytes = bytes;
+            prepared.chat_share(window)
+        };
+        for (tokens, bytes, input, window, expected) in [
+            (Some(499_999), 0, vec![text()], window, ChatShare::Small),
+            (Some(500_000), 0, vec![text()], window, ChatShare::Large),
+            // The size is a guess where the provider reports none.
+            (None, 1_499_999, vec![text()], window, ChatShare::Small),
+            (None, 1_500_000, vec![text()], window, ChatShare::Large),
+            // Twice the 150,000 tokens at which a summary is offered.
+            (Some(149_999), 0, vec![text()], None, ChatShare::Small),
+            (Some(150_000), 0, vec![text()], None, ChatShare::Large),
+            (
+                Some(124_999),
+                0,
+                vec![text(), picture()],
+                window,
+                ChatShare::Small,
+            ),
+            (
+                Some(125_000),
+                0,
+                vec![text(), picture()],
+                window,
+                ChatShare::Large,
+            ),
+            (
+                Some(10),
+                MAX_HISTORY_BYTES,
+                vec![picture()],
+                window,
+                ChatShare::Large,
+            ),
+        ] {
+            let case = format!("{tokens:?} {bytes} {}", input.len());
+            assert_eq!(share(tokens, bytes, input, window), expected, "{case}");
+        }
+        let long = ContentPart::Text {
+            text: "word ".repeat(9_000),
+        };
+        let small = Some(Window::shared(8_000));
+        assert_eq!(share(Some(7_000), 0, vec![long], small), ChatShare::None);
+    }
+
+    #[test]
     fn a_message_is_named_by_its_file_or_its_first_words() {
         let message = |fields: serde_json::Value| -> IncomingMessage {
             let mut message = serde_json::json!({
@@ -1068,7 +1176,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_error_reply_suggests_new_summary_when_the_chat_outgrew_the_window() {
+    fn a_message_too_large_on_its_own_gets_a_way_around() {
         let error = TurnError::from(ProviderError::ContextWindowExceeded {
             status: 400,
             message: "prompt is too long: 1048577 tokens > 1048576 maximum".to_string(),
@@ -1082,10 +1190,9 @@ mod tests {
             "{reply}"
         );
         assert!(
-            reply.contains("Tip: this chat has become too large"),
+            reply.contains("Tip: this message alone is too large"),
             "{reply}"
         );
-        assert!(reply.contains("/summary carries"), "{reply}");
         assert!(
             !TurnError::from(ProviderError::Api {
                 status: 400,

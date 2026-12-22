@@ -447,11 +447,12 @@ impl RoomState {
         self.history[..items].to_vec()
     }
 
-    /// Settles which turns a summary covers and which stay. One that stopped
-    /// early keeps that choice until the conversation goes on, so that running
-    /// it again leaves the same turns word for word.
-    pub fn plan_summary(&mut self) {
-        let older = self.turn_count() - self.kept_by_summary();
+    /// Settles that a summary leaves the newest `kept` turns and covers those
+    /// before them. One that stopped early keeps that choice until the
+    /// conversation goes on (see [`Self::kept_by_summary`]), so that running it
+    /// again leaves the same turns word for word.
+    pub fn plan_summary(&mut self, kept: usize) {
+        let older = self.turn_count() - kept;
         for turn in self.history_turns.iter_mut().take(older) {
             turn.to_summarize = true;
         }
@@ -520,6 +521,31 @@ impl RoomState {
             (Some(window), Some(size)) => size <= window.input_at_most(),
             _ => true,
         }
+    }
+
+    /// The turn that no summary has room for in the model's `window`, as far as
+    /// that can be told from the measured sizes.
+    fn without_room(&self, window: Option<Window>) -> Option<usize> {
+        let later = self.largest_turn()?;
+        let index = self.turn_count() - 1 - later;
+        let sizes = self.sizes();
+        let before = index.checked_sub(1).map_or(0, |last| sizes.after[last]);
+        let size = sizes.after[index] - before;
+        let too_large = index < sizes.measured && size > window?.input_at_most();
+        too_large.then_some(index)
+    }
+
+    /// Whether a summary can make any room. It can't when the one turn there
+    /// is has no room for notes on it.
+    pub fn can_be_summarized(&self, window: Option<Window>) -> bool {
+        self.turn_count() > 1 || self.summary.is_some() || self.without_room(window).is_none()
+    }
+
+    /// The message whose turn a summary would leave out.
+    pub fn left_out_by_summary(&self, window: Option<Window>) -> Option<&Asked> {
+        self.history_turns[self.without_room(window)?]
+            .asked
+            .as_ref()
     }
 
     /// The message that the oldest turn answers.
@@ -1282,7 +1308,7 @@ mod tests {
         let window = Some(Window::shared(1_000_000));
         let turns = [(1_000, Some(10_000)), (5_000_000, None)];
         let mut room = room_with_turns(WireFormat::Compat, turns);
-        room.plan_summary();
+        room.plan_summary(room.kept_by_summary());
         assert_eq!(room.turns_to_summarize(), 2);
         assert!(room.sizes().after[1] > 10_000_000);
         assert_eq!(room.next_summary_part(window), 1);
@@ -1320,17 +1346,55 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_too_large_for_any_summary_is_known_beforehand_when_measured() {
+        let window = Some(Window::shared(1_000_000));
+        let room = |sizes: &[Option<u64>]| {
+            let turns = sizes.iter().map(|size| (10, *size));
+            let mut room = room_with_turns(WireFormat::Compat, turns);
+            for index in 0..sizes.len() {
+                let asked = Asked {
+                    message_id: index as i64 + 1,
+                    name: String::new(),
+                };
+                room.name_turn(index, asked);
+            }
+            room
+        };
+        let left_out = |sizes: &[Option<u64>], window| {
+            let room = room(sizes);
+            let asked = room.left_out_by_summary(window);
+            (
+                asked.map(|asked| asked.message_id),
+                room.can_be_summarized(window),
+            )
+        };
+        let sizes = [Some(5_000), Some(990_000), Some(995_000)];
+        assert_eq!(left_out(&sizes, window), (Some(2), true));
+        assert_eq!(left_out(&sizes, None), (None, true));
+        let smaller = [Some(5_000), Some(980_000), Some(995_000)];
+        assert_eq!(left_out(&smaller, window), (None, true));
+        let guessed = [Some(400_000), None];
+        assert_eq!(left_out(&guessed, window), (None, true));
+        assert_eq!(left_out(&[Some(990_000)], window), (Some(1), false));
+        assert_eq!(left_out(&[], window), (None, true));
+
+        let mut summarized = room(&[Some(990_000)]);
+        summarized.summary = Some("Notes.".to_string());
+        assert!(summarized.can_be_summarized(window));
+    }
+
+    #[test]
     fn a_summary_that_stopped_early_keeps_the_same_turns_until_the_chat_goes_on() {
         for wire_format in [WireFormat::Compat, WireFormat::Anthropic] {
             let turns = (1..=5).map(|turn| (10, Some(turn * 10_000)));
             let mut room = room_with_turns(wire_format, turns);
-            room.plan_summary();
+            room.plan_summary(room.kept_by_summary());
             assert_eq!(room.kept_by_summary(), 1);
 
             room.condense(2, "Notes.".to_string());
 
             // On its own, the newest of the three would be over a quarter.
-            room.plan_summary();
+            room.plan_summary(room.kept_by_summary());
             assert_eq!((room.turns_to_summarize(), room.kept_by_summary()), (2, 1));
             room.set_web_search(true);
             assert_eq!(room.turns_to_summarize(), 2, "the turns are the same");
@@ -1342,7 +1406,7 @@ mod tests {
             };
             room.record_context(wire_format, Some(&usage));
             assert_eq!(room.turns_to_summarize(), 0);
-            room.plan_summary();
+            room.plan_summary(room.kept_by_summary());
             assert_eq!(room.kept_by_summary(), 0, "a new plan for a new size");
             room.condense(4, "All.".to_string());
             assert_eq!(room.turns_to_summarize(), 0);
@@ -1354,7 +1418,7 @@ mod tests {
         let turns = [300_000, 600_000, 1_000_000].map(|size| (10, Some(size)));
         let mut room = room_with_turns(WireFormat::Compat, turns);
         assert_eq!(room.kept_by_summary(), 0);
-        room.plan_summary();
+        room.plan_summary(room.kept_by_summary());
         assert_eq!(room.next_summary_part(None), 3);
         room.at_limit = true;
         assert_eq!(room.next_summary_part(None), 2, "room for the notes");

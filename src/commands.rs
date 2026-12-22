@@ -87,7 +87,11 @@ pub enum CommandAction {
     SummarizeChat,
     /// `/summary later`, the "Keep going" button under tellm's offer to
     /// summarize: the conversation goes on and the offer isn't made again.
+    /// Under tellm's question about a message without room, it drops that one.
     KeepChat,
+    /// `/new answer`, a button under that question: start over and answer the
+    /// message in the new conversation.
+    AnswerInNewChat,
     ShowChatId,
     ShowMode {
         current: rooms::ChatMode,
@@ -388,6 +392,7 @@ fn route_new(args: &str, shared: bool) -> CommandAction {
             reason: CommandReject::StandaloneInSharedGroup,
         },
         Some(value) if value.eq_ignore_ascii_case("summary") => CommandAction::SummarizeChat,
+        Some(value) if value.eq_ignore_ascii_case("answer") => CommandAction::AnswerInNewChat,
         Some(value) => CommandAction::Reject {
             reason: CommandReject::UnknownNewOption {
                 value: value.to_string(),
@@ -1037,6 +1042,10 @@ mod tests {
             route_command("/summary Later"),
             Route::Command(CommandAction::KeepChat),
             "the offer's Keep going button"
+        );
+        assert_eq!(
+            route_command("/new answer"),
+            Route::Command(CommandAction::AnswerInNewChat)
         );
         // Like /new, it is not owner-gated.
         assert_eq!(

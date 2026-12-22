@@ -124,18 +124,24 @@ impl Window {
         4_000.min(self.tokens / 4)
     }
 
-    /// What the server would leave out of `message` and the `chat` before it,
-    /// given that one's measured size. The estimate for the message may be
-    /// too high, so on its own a message is too large only when it has more
+    /// Whether `message` can't fit even without a chat before it: it has more
     /// words than the window has tokens.
-    pub(crate) fn loss(self, chat: Option<u64>, message: &[ContentPart]) -> Option<Loss> {
+    pub(crate) fn is_too_small_for(self, message: &[ContentPart]) -> bool {
         let words = message.iter().map(|part| match part {
             ContentPart::Text { text } => text.split_whitespace().count() as u64,
             ContentPart::Image { .. } | ContentPart::Document { .. } => 0,
         });
+        words.sum::<u64>() > self.tokens
+    }
+
+    /// What the server would leave out of `message` and the `chat` before it,
+    /// given that one's measured size. The estimate for the message may be
+    /// too high, so only [`Self::is_too_small_for`] tells that it is too large
+    /// on its own.
+    pub(crate) fn loss(self, chat: Option<u64>, message: &[ContentPart]) -> Option<Loss> {
         if !self.cuts {
             None
-        } else if words.sum::<u64>() > self.tokens {
+        } else if self.is_too_small_for(message) {
             Some(Loss::Message)
         } else {
             let needed = chat? + message.iter().map(part_tokens).sum::<u64>();

@@ -10,6 +10,7 @@
 //! user message differs, so the provider can serve everything before it from
 //! its prompt cache.
 
+use crate::buttons::cut;
 use crate::cost::format_tokens;
 use crate::rooms::MAX_HISTORY_BYTES;
 use crate::window::Window;
@@ -86,29 +87,7 @@ impl Trigger {
             ),
         };
         let over_cap = !matches!(self, Self::TokenBudget(_));
-        let (part, stays) = match kept {
-            0 => (
-                "the whole chat",
-                "nothing would stay word for word, because the latest exchange is over a \
-                 quarter of the chat"
-                    .to_string(),
-            ),
-            1 => (
-                "the older part",
-                "your latest exchange would stay word for word".to_string(),
-            ),
-            count => (
-                "the older part",
-                format!("your latest {count} exchanges would stay word for word"),
-            ),
-        };
-        let files = if over_cap {
-            format!(
-                " Files and pictures in {part} carry over only as what the notes say about them."
-            )
-        } else {
-            String::new()
-        };
+        let summary = what_a_summary_does(kept, "", over_cap);
         let stay = if over_cap {
             format!(
                 "stay in this chat; before your next message I drop its oldest turns to get back \
@@ -119,11 +98,129 @@ impl Trigger {
         };
         format!(
             "{reached}\n\n\
-             {summarize}: turns {part} into notes for a new chat. Right now, {stays}. This sends \
-             {part} once more, in one request, or in two if one isn't enough.{files}\n\
+             {summarize}: {summary}\n\
              {new_chat}: start fresh, at no cost.\n\
              Keep going: {stay}{going_on} I won't ask again in this chat."
         )
+    }
+}
+
+/// What a summary would cover now, what it would leave as it is and how often
+/// it asks the model. `kept` counts the newest turns that would stay, `then`
+/// is what else pressing the button does, and `files` tells whether the chat
+/// likely holds some.
+fn what_a_summary_does(kept: usize, then: &str, files: bool) -> String {
+    let (part, stays) = match kept {
+        0 => (
+            "the whole chat",
+            "nothing would stay word for word, because the latest exchange is over a \
+             quarter of the chat"
+                .to_string(),
+        ),
+        1 => (
+            "the older part",
+            "your latest exchange would stay word for word".to_string(),
+        ),
+        count => (
+            "the older part",
+            format!("your latest {count} exchanges would stay word for word"),
+        ),
+    };
+    let files = match files {
+        true => {
+            format!(
+                " Files and pictures in {part} carry over only as what the notes say about them."
+            )
+        }
+        false => String::new(),
+    };
+    format!(
+        "turns {part} into notes for a new chat{then}. Right now, {stays}. This sends {part} once \
+         more, in one request, or in two if one isn't enough.{files}"
+    )
+}
+
+/// The most characters of an error that a question shows, so that its choices
+/// always fit in one message with it.
+const ERROR_CHARS: usize = 1_500;
+
+/// Why a message waits in a full chat.
+#[derive(Debug, Clone, Copy)]
+pub enum Waits<'a> {
+    /// The chat has no room for it, as this error says. `ran` tells whether
+    /// the model had already worked on it.
+    NoRoom { error: &'a str, ran: bool },
+    /// The provider turned it down without saying that it is too large.
+    /// Holds what the chat is told about any error.
+    Refused(&'a str),
+    /// The last choice led nowhere.
+    Still,
+}
+
+/// What tellm asks about a message that waits in a full chat.
+#[derive(Debug)]
+pub struct FullChat<'a> {
+    pub waits: Waits<'a>,
+    /// Whether a summary can make any room.
+    pub can_summarize: bool,
+    /// See [`what_a_summary_does`].
+    pub kept: usize,
+    pub files: bool,
+    /// The message whose exchange a summary would have to leave out.
+    pub leaves_out: Option<String>,
+}
+
+impl FullChat<'_> {
+    /// The question sent above its buttons.
+    pub fn question(&self) -> String {
+        let choices = "Answer in a new chat: starts fresh, without anything from this chat.\n\
+             Don't send it: this chat stays as it is.";
+        self.text("Summarize and answer", choices)
+    }
+
+    /// The question where Telegram refuses the buttons. It names only
+    /// commands without an argument, since Telegram links just the first word
+    /// of a command (see [`Trigger::offer_fallback`]).
+    pub fn fallback(&self) -> String {
+        self.text("/summary", "/new: starts a new chat without this message.")
+    }
+
+    fn text(&self, summarize: &str, others: &str) -> String {
+        let why = match self.waits {
+            Waits::NoRoom { error, ran } => {
+                let error = cut(error, ERROR_CHARS);
+                let again = match ran {
+                    true => {
+                        " The model had already worked on it, which was probably billed, and \
+                         starts over when it is sent again."
+                    }
+                    false => "",
+                };
+                format!(
+                    "This chat has no room left for this message, so it waits.{again}\n({error})"
+                )
+            }
+            Waits::Refused(error) => format!(
+                "{}\n\nThis chat may have become too large for it, so this message waits.",
+                cut(error, ERROR_CHARS)
+            ),
+            Waits::Still => "This message still waits.".to_string(),
+        };
+        let summary = match self.can_summarize {
+            true => {
+                let then = " and then answers this message there";
+                let does = what_a_summary_does(self.kept, then, self.files);
+                let without = self.leaves_out.as_ref().map(|name| {
+                    format!(
+                        " It has no room for an earlier message ({name}) and its answer, so it \
+                         leaves them out."
+                    )
+                });
+                format!("{summarize}: {does}{}\n", without.unwrap_or_default())
+            }
+            false => format!("A summary can't make room: {NO_ROOM}.\n"),
+        };
+        format!("{why}\n\n{summary}{others}\n\nMessages you send meanwhile wait behind it.")
     }
 }
 
@@ -133,6 +230,12 @@ pub const LATER: &str = "later";
 /// Reply to `/summary later`.
 pub const KEPT_GOING: &str =
     "This chat goes on. /summary carries it into a new chat whenever you like.";
+
+/// Reply to the same command about a message that waits in a full chat.
+pub const NOT_SENT: &str = "Not sent. This chat stays as it is.";
+
+/// Reply to `/new answer` when no message waits in a full chat.
+pub const NOTHING_WAITS: &str = "No message waits for room in this chat. /new starts a new chat.";
 
 /// The user message of a summary request. The new conversation's system
 /// prompt holds the room's role and memory block again, so the summary
@@ -304,6 +407,55 @@ mod tests {
             prompt_block("- Moving to Sofia in May."),
             "Summary of the earlier part of this conversation:\n- Moving to Sofia in May."
         );
+    }
+
+    #[test]
+    fn the_question_about_a_full_chat_says_what_each_choice_does() {
+        let full = |waits, can_summarize, leaves_out: Option<&str>| FullChat {
+            waits,
+            can_summarize,
+            kept: 2,
+            files: false,
+            leaves_out: leaves_out.map(str::to_string),
+        };
+        let no_room = |ran| Waits::NoRoom {
+            error: "prompt is too long",
+            ran,
+        };
+        assert_eq!(
+            full(no_room(false), true, None).question(),
+            "This chat has no room left for this message, so it waits.\n\
+             (prompt is too long)\n\n\
+             Summarize and answer: turns the older part into notes for a new chat and then \
+             answers this message there. Right now, your latest 2 exchanges would stay word \
+             for word. This sends the older part once more, in one request, or in two if one \
+             isn't enough.\n\
+             Answer in a new chat: starts fresh, without anything from this chat.\n\
+             Don't send it: this chat stays as it is.\n\n\
+             Messages you send meanwhile wait behind it."
+        );
+        let ran = full(no_room(true), true, None).question();
+        assert!(ran.contains("probably billed"), "{ran}");
+        let left_out = full(Waits::Still, true, Some("a.pdf")).question();
+        assert!(left_out.contains("an earlier message (a.pdf) and its answer"));
+        assert!(left_out.starts_with("This message still waits.\n\nSummarize and answer:"));
+        let refused = full(Waits::Refused("Provider error: no"), false, None).question();
+        assert!(refused.starts_with("Provider error: no\n\n"), "{refused}");
+        assert!(refused.contains("\n\nA summary can't make room: "));
+        assert!(!refused.contains("Summarize and answer"), "{refused}");
+
+        let long = "e".repeat(5_000);
+        for waits in [
+            Waits::Refused(&long),
+            Waits::NoRoom {
+                error: &long,
+                ran: true,
+            },
+        ] {
+            let question = full(waits, true, Some("a.pdf")).question();
+            assert!(question.len() < 4_096, "Telegram takes it with its buttons");
+            assert!(question.contains("e…"), "{question}");
+        }
     }
 
     #[test]

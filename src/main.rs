@@ -12,13 +12,13 @@ mod memory;
 mod menu;
 mod model_turn;
 mod ollama;
+mod pause;
 mod persistence;
 mod prompts;
 mod research;
 mod rooms;
 mod runtime;
 mod summary;
-mod usage_pause;
 mod window;
 mod wizard;
 

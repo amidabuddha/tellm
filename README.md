@@ -521,8 +521,8 @@ final word.
   - Images go only to models that `ollama show` lists with `vision`.
   - Ollama drops the oldest messages without saying so when a chat outgrows
     the context window it loaded the model with. tellm compares the two before
-    each message, tells you instead of sending it, and doesn't lose anything.
-    Start Ollama with a larger `OLLAMA_CONTEXT_LENGTH` for longer chats.
+    each message and asks you first, as for any full chat (below). Start Ollama
+    with a larger `OLLAMA_CONTEXT_LENGTH` for longer chats.
 - **Conversation size:** at 4 MiB of history, and outside the ChatGPT plan
   at the model's `summary_tokens` threshold (150k by default), tellm asks
   once whether to summarize the chat into a fresh one. Buttons answer:
@@ -539,6 +539,15 @@ final word.
     leaves out only that one and says so in a reply to your message. Reply to
     the same message to bring it back.
   - tellm never summarizes on its own.
+- **Full chats:** when a chat leaves a message no room in the model's context
+  window, the message waits and tellm asks what to do:
+  - **Summarize and answer** makes room with a summary, then answers.
+  - **Answer in a new chat** starts fresh with this message.
+  - **Don't send it** keeps the chat as it is.
+
+  What you send meanwhile waits too and is answered in order. `/new` drops it
+  all, and after `/model` the new model answers it. A restart of tellm clears
+  every chat, waiting messages included.
 - **Attachments:** up to 20 MB each, the most Telegram lets bots download.
   - Text files of any kind (notes, Markdown, CSV, code, subtitles) work with
     every model. They can be in an older encoding such as Windows-1251; if a

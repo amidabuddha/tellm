@@ -53,7 +53,7 @@ equivalent, no router layer. Dispatch is a plain enum match in the binary.
 | root binary | Runtime loop, command router, sessions, pairing, wizard, local Ollama lifecycle |
 
 Inside the root binary, runtime-owned concerns are split into
-`src/{runtime,model_turn,attachments,persistence,wizard,rooms,access,commands,ollama,cost,memory,summary,window,research,chatgpt,usage_pause}.rs`.
+`src/{runtime,model_turn,attachments,persistence,wizard,rooms,access,commands,ollama,cost,memory,summary,window,research,chatgpt,pause}.rs`.
 The private `model_turn` module owns Telegram input/attachment normalization
 (what a reply quotes included),
 provider-neutral request construction, provider dispatch and secret lookup,
@@ -75,8 +75,10 @@ whose model delegates web search to a research model (see § Research).
 The private `chatgpt` module runs the terminal side of Sign in with ChatGPT:
 the browser flow, the login record and serialized token refreshes, and
 hands a plan model's request its access token (see § ChatGPT sign-in). The
-private `usage_pause` module holds a chat paused by a plan usage limit and
-its notices; the chat's worker runs the pause (see § Usage-limit pause).
+private `pause` module holds a message that can't be answered yet, because of
+a plan usage limit (see § Usage-limit pause) or a full chat (see § Full
+chats), with the messages behind it and their notices; the chat's worker runs
+the pause.
 
 ## Unified parameter set
 
@@ -343,8 +345,8 @@ Notes:
   2026-11-27 against platform.claude.com, handling stop reasons): the reply
   stopped because the chat filled the context window. A cut-off answer gets
   a closing note pointing at `/summary`; one without text is the same
-  context-window error as an oversized prompt, so the error reply offers
-  `/summary` too.
+  context-window error as an oversized prompt, so the chat asks what to do
+  (§ Full chats).
 - A chat-completions 200 is not always an answer (checked 2026-11-27
   against openrouter.ai, API errors): a body with an `error` object and no
   `choices`, or with an `error` on `choices[0]` and `finish_reason: error`,
@@ -372,9 +374,9 @@ Notes:
   stored reply (`store: true`, which tellm never sends) that comes after the
   model has run. xAI, Gemini, DeepSeek and the rest of the chat-completions
   dialect document none, so theirs stay ordinary API errors. A recognized one
-  becomes `ProviderError::ContextWindowExceeded`: the chat's error reply
-  suggests `/summary`, and a summary request goes out again with the older
-  half of its turns (§ Summaries).
+  becomes `ProviderError::ContextWindowExceeded`: the chat asks what to do (§
+  Full chats), and a summary request goes out again with the older half of its
+  turns (§ Summaries).
 - An error is told apart by whether the model had run. A request turned down by
   an HTTP error status cost nothing. A reply that arrived but is no use (a
   refusal, one cut off before any text, one that broke off), or a later request
@@ -967,6 +969,49 @@ calls a billing API and never fetches prices.
   that the chat still wants it, as a turn with research does; one no longer
   wanted ends the summary without a notice.
 
+### Full chats
+
+A message that the conversation leaves no room in the model's context window
+waits, and the chat asks what to do about it. The conversation stays as it is,
+since a failed turn is rolled back.
+
+- tellm knows a full chat by the errors that providers document for it (§
+  Unified parameter set) and, on Ollama, before it sends anything (§
+  Configuration).
+- A provider may also turn a message down for the size or number of the files
+  in the chat, or without saying that the chat is too large. So the error of
+  any HTTP 400, 413 or 422 comes with the same question when the conversation
+  takes at least half of the window, or, for a message with a file, an eighth
+  of it or 4 MiB of history. Twice `summary_tokens` stands in for a window that
+  isn't known. A timeout, a dropped connection and any other status get the
+  usual error reply.
+- A message is too large on its own when no conversation goes along or it has
+  more words than the window has tokens. Making room can't help it, so it gets
+  the error with a tip.
+- The question is a reply to the message, with a button for each choice.
+  "Summarize and answer" runs `/summary` and sends the message again. "Answer
+  in a new chat" runs `/new answer`, which starts over and sends it there.
+  "Don't send it" runs `/summary later`, which drops it. The question says how
+  many exchanges a summary would leave word for word, which one it has no room
+  for as far as the measured sizes tell, and whether the model had already
+  worked on the message, such as before a research call. If the only exchange
+  has no room for notes on it, the first choice is left out.
+- The answer quotes its message. If the provider turns it down again as too
+  large, which costs nothing, and the summary has used only one of its two
+  requests, the other one covers the exchanges it had kept, and the message
+  goes out one last time. In any other case only the user has it sent again.
+- When a summary fails, the conversation and the message stay, and a new
+  question takes the place of the one whose button was pressed.
+- The buttons follow the rules for those of an offer, and the question takes
+  the place of an open one. Where Telegram refuses them, the question names
+  `/summary` and `/new` instead. If it can't be delivered at all, the notice
+  about the next message names them.
+- The chat's worker holds the message as it does one that stopped at the plan's
+  usage limit (§ Usage-limit pause), but the user ends this pause, not a timer.
+  Later messages wait behind it and follow in order. `/summary` works as the
+  first button. A new conversation drops everything that waits; after a switch
+  to another model, that one answers all of it.
+
 ## Research
 
 - A room model whose table names a `researcher`, another configured model,
@@ -1399,7 +1444,9 @@ Argument semantics: `/new` starts a new conversation; `/new summary`
 works as `/summary`, which carries a summary of this one into it
 (§ Summaries) and ignores arguments except `later`: `/summary later`, the
 "Keep going" button under tellm's offer, keeps the conversation and closes
-the offer; any other `/new` argument is refused,
+the offer; `/new answer`, a button under tellm's question about a full chat,
+starts over with the message that waits (§ Full chats); any other `/new`
+argument is refused,
 so a mistyped `summary` never ends a conversation. `/id`
 replies with the current Telegram chat id,
 `/mode [chat|message]`, `/model [key]` (the model the room already uses
@@ -1732,7 +1779,7 @@ because tellm is an agent OpenAI hasn't verified.
 ### Usage-limit pause
 
 The chat's worker (§ Runtime model) pauses a conversation whose turn
-stopped at the plan's usage limit; `usage_pause` holds the state, in memory
+stopped at the plan's usage limit; `pause` holds the state, in memory
 only, so a restart drops a pause and what it held.
 
 - The failed turn is rolled back like any other and returns the limit and
@@ -1747,8 +1794,8 @@ only, so a restart drops a pause and what it held.
 - Messages sent meanwhile wait behind the stopped one, in order, after the
   album and split-text gathering every message gets; the first gets one
   notice with the next try's time. At most 32 wait; more are dropped with
-  one notice. Commands, button presses and answers to tellm's prompts run
-  at once.
+  one notice. Commands, button presses, answers to tellm's prompts and
+  messages with nothing for the model run at once.
 - Only a delivered model reply earns the recovery notice. A permanent
   provider error or a delivery failure is reported and ends the pause
   without claiming recovery or retrying a committed turn. In either case
@@ -1856,7 +1903,7 @@ only, so a restart drops a pause and what it held.
   (three bytes to a token, 768 tokens to a picture, which is Ollama's own
   count) leaves less room for the answer than a summary gets for its notes (§
   Summaries), or when the message alone has more words than the window has
-  tokens. Models that Ollama runs with MLX (`details.format` `safetensors`)
+  tokens (§ Full chats). Models that Ollama runs with MLX (`details.format` `safetensors`)
   are never cut, so they have no window to compare with. Neither have cloud
   models, known by their tag (`cloud` or `…-cloud`): loading one would be a
   paid request (all checked 2026-12-22 against docs.ollama.com and the source

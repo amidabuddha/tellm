@@ -94,6 +94,21 @@ pub fn summary_offer() -> Vec<Vec<Button>> {
     ]]
 }
 
+/// The buttons under tellm's question about a message that has no room in the
+/// chat. Like those of an offer, they are the only ones for these commands.
+pub fn full_chat(can_summarize: bool) -> Vec<Vec<Button>> {
+    let summarize = can_summarize.then(|| choice("Summarize and answer", "/summary", false));
+    let not_now = format!("/summary {}", crate::summary::LATER);
+    summarize
+        .into_iter()
+        .chain([
+            choice("Answer in a new chat", "/new answer", false),
+            choice("Don't send it", &not_now, false),
+        ])
+        .map(|button| vec![button])
+        .collect()
+}
+
 /// The one button under `/cost`: turn the cost line the other way.
 pub fn cost(shown: bool) -> Vec<Vec<Button>> {
     let button = if shown {
@@ -131,7 +146,7 @@ pub fn forget(memory: &Memory) -> Vec<Vec<Button>> {
 }
 
 /// The first `max` characters of `text`, ending in "…" when cut.
-fn cut(text: &str, max: usize) -> String {
+pub fn cut(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
     }
