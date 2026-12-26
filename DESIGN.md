@@ -1907,10 +1907,14 @@ only, so a restart drops a pause and what it held.
   `127.0.0.1`; a down `[::1]` endpoint is an error that says so. While a
   child tellm started is still running, tellm never starts another: an
   unreachable endpoint with a live child is an error naming its pid, and a
-  child that has exited is reaped and may be started again. Before dispatching a new
-  image input, tellm calls `POST /api/show` and requires the model's reported
+  child that has exited is reaped and may be started again. Before starting
+  the server, tellm checks the compat feature and file restrictions. The
+  local chat-completions adapter accepts JPEG, PNG and WebP data URLs
+  (checked 2026-12-26 against docs.ollama.com/openai and Ollama's
+  `decodeImageURL`). For a new image input, tellm calls `POST /api/show`
+  before loading model weights and requires the model's reported
   `capabilities` to contain `vision`; a missing capability, malformed metadata,
-  or metadata API failure rejects the turn before inference (checked 2026-08-02
+  or metadata API failure rejects the turn before inference (checked 2026-12-26
   against docs.ollama.com/api-reference/show-model-details). This dynamic check
   applies only to the recognized local Ollama endpoint; other compat endpoints
   retain their provider-defined image behavior.

@@ -62,10 +62,10 @@ const DOCUMENTED: &[(&str, Window)] = &[
 
 /// The window of `model`: the one Ollama loaded a local model with, or else
 /// the documented one.
-pub(crate) async fn of(model: &ModelConfig) -> Result<Option<Window>, String> {
+pub(crate) async fn of(model: &ModelConfig, needs_vision: bool) -> Result<Option<Window>, String> {
     match &model.base_url {
         Some(base_url) if model.wire_format == WireFormat::Compat && ollama::is_local(base_url) => {
-            ollama::loaded_window(base_url, &model.model_name).await
+            ollama::loaded_window(base_url, &model.model_name, needs_vision).await
         }
         _ => Ok(documented(model)),
     }
@@ -266,9 +266,9 @@ mod tests {
     async fn a_server_elsewhere_is_not_asked_for_its_window() {
         let mut elsewhere = model("gemma4");
         elsewhere.base_url = Some("http://192.0.2.1:11434/v1".to_string());
-        assert_eq!(of(&elsewhere).await, Ok(None));
+        assert_eq!(of(&elsewhere, false).await, Ok(None));
         let mut cloud = model("gemma4:31b-cloud");
         cloud.base_url = Some("http://localhost:11434/v1".to_string());
-        assert_eq!(of(&cloud).await, Ok(None));
+        assert_eq!(of(&cloud, false).await, Ok(None));
     }
 }

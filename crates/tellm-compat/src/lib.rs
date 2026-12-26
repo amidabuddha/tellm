@@ -300,7 +300,9 @@ impl Compat {
     }
 }
 
-fn validate_supported(request: &ChatRequest) -> Result<(), ProviderError> {
+/// Checks that need no server, so a caller can reject an unsupported
+/// request before starting a local model. The client also checks at send.
+pub fn validate_supported(request: &ChatRequest) -> Result<(), ProviderError> {
     if request.research || !request.research_results.is_empty() {
         return Err(ProviderError::Unsupported(
             "chat completions compat does not support tellm's research function".to_string(),

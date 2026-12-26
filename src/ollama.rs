@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tellm_compat::PROVIDER_REQUEST_TIMEOUT;
-use tellm_core::ChatResponse;
+use tellm_core::{ChatResponse, ContentPart, ProviderError, check_image_types};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::spawn_blocking;
 use tokio::time::{Instant as TokioInstant, sleep};
@@ -175,20 +175,20 @@ pub(crate) async fn ensure_ready(base_url: &str) -> Result<(), String> {
     }
 }
 
-/// Reject image-bearing requests before inference when the narrowly
-/// recognized local Ollama model does not advertise vision support. Other
-/// chat-completions-compatible endpoints do not expose Ollama's model metadata
-/// API and are left to their provider request path.
-pub(crate) async fn require_vision_capability(base_url: &str, model: &str) -> Result<(), String> {
-    let Some(addr) = local_addr(base_url) else {
-        return Ok(());
-    };
-
-    require_vision_at(&format!("http://{addr}/api/show"), model).await
+/// The local chat-completions adapter decodes only these data URLs.
+/// Checked 2026-12-26 against docs.ollama.com/openai and Ollama's
+/// openai/openai.go (decodeImageURL). Other compat servers set their own limits.
+pub(crate) fn check_images(input: &[ContentPart]) -> Result<(), ProviderError> {
+    check_image_types(input, "local Ollama", |kind| {
+        matches!(
+            kind,
+            "image/jpeg" | "image/jpg" | "image/png" | "image/webp"
+        )
+    })
 }
 
 async fn require_vision_at(show_url: &str, model: &str) -> Result<(), String> {
-    // Checked 2026-08-02 against docs.ollama.com/api-reference/show-model-details:
+    // Checked 2026-12-26 against docs.ollama.com/api-reference/show-model-details:
     // POST /api/show accepts `model` and returns a `capabilities` string array;
     // vision-capable models include the literal `vision`.
     let response = model_info_http()
@@ -248,13 +248,37 @@ async fn require_vision_at(show_url: &str, model: &str) -> Result<(), String> {
 /// the window is depends on the free memory at that moment. `None` when there
 /// is nothing to compare a request with (see [`window_at`]), and for a model
 /// that Ollama runs in its cloud, where loading it would be a paid request.
-pub(crate) async fn loaded_window(base_url: &str, model: &str) -> Result<Option<Window>, String> {
-    let Some(addr) = local_addr(base_url).filter(|_| !runs_in_the_cloud(model)) else {
+pub(crate) async fn loaded_window(
+    base_url: &str,
+    model: &str,
+    needs_vision: bool,
+) -> Result<Option<Window>, String> {
+    let Some(addr) = local_addr(base_url) else {
         return Ok(None);
     };
+    if !needs_vision && runs_in_the_cloud(model) {
+        return Ok(None);
+    }
     ensure_ready(base_url).await?;
+    window_for_input(&format!("http://{addr}"), base_url, model, needs_vision).await
+}
+
+/// Check the model's metadata before loading its weights. Cloud models
+/// still need the capability check, but must never receive a load request.
+pub(crate) async fn window_for_input(
+    server: &str,
+    base_url: &str,
+    model: &str,
+    needs_vision: bool,
+) -> Result<Option<Window>, String> {
+    if needs_vision {
+        require_vision_at(&format!("{server}/api/show"), model).await?;
+    }
+    if runs_in_the_cloud(model) {
+        return Ok(None);
+    }
     remember_model(base_url, model);
-    window_at(&format!("http://{addr}"), model).await
+    window_at(server, model).await
 }
 
 /// Whether a model's tag names a cloud model. Checked 2026-12-22 against
@@ -850,6 +874,28 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(exited.child.is_none());
+    }
+
+    #[tokio::test]
+    async fn vision_is_verified_before_loading_and_cloud_models_are_never_loaded() {
+        for (model, expected) in [
+            ("local", vec!["/api/show", "/api/generate", "/api/ps"]),
+            ("remote:cloud", vec!["/api/show"]),
+        ] {
+            let server = MockHttpServer::start(vec![
+                MockResponse::json(200, json!({"capabilities":["vision"]})),
+                MockResponse::json(200, json!({})),
+                MockResponse::json(200, json!({"models":[]})),
+            ]);
+            let url = server.base_url();
+            window_for_input(url, url, model, true).await.unwrap();
+            let paths = server
+                .requests()
+                .into_iter()
+                .map(|request| request.path)
+                .collect::<Vec<_>>();
+            assert_eq!(paths, expected);
+        }
     }
 
     #[tokio::test]

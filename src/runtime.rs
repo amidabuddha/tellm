@@ -248,11 +248,33 @@ fn provider_dispatcher() -> Dispatcher {
 
 type WindowReply =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Window>, String>> + Send>>;
-type WindowLookup = Arc<dyn Fn(ModelConfig) -> WindowReply + Send + Sync>;
+type WindowLookup = Arc<dyn Fn(ModelConfig, bool) -> WindowReply + Send + Sync>;
 
 /// Finds out how much a model takes in at once, which may load a local one.
 fn window_lookup() -> WindowLookup {
-    Arc::new(|model| Box::pin(async move { window::of(&model).await }))
+    Arc::new(|model, needs_vision| Box::pin(async move { window::of(&model, needs_vision).await }))
+}
+
+/// Reject unsupported local requests before the lookup can start a server.
+/// Checking vision needs the server, but precedes loading the model.
+async fn request_window(
+    prepared: &PreparedChatRequest,
+    handles: &RuntimeHandles,
+) -> Result<Option<Window>, String> {
+    let model = &prepared.model_config;
+    let mut needs_vision = false;
+    if model.wire_format == WireFormat::Compat
+        && model.base_url.as_deref().is_some_and(ollama::is_local)
+    {
+        let request = &prepared.request;
+        tellm_compat::validate_supported(request).map_err(|error| error.to_string())?;
+        ollama::check_images(&request.input).map_err(|error| error.to_string())?;
+        needs_vision = request
+            .input
+            .iter()
+            .any(|part| matches!(part, ContentPart::Image { .. }));
+    }
+    (handles.window)(model.clone(), needs_vision).await
 }
 
 /// The forum topic a message was sent in. A message in a forum's General
@@ -2025,7 +2047,7 @@ async fn ask_about_full_chat(
         config.models.get(&key).cloned()
     };
     let window = match model {
-        Some(model) => (handles.window)(model).await.unwrap_or_default(),
+        Some(model) => (handles.window)(model, false).await.unwrap_or_default(),
         None => None,
     };
     let (text, earlier, reset_rx) = {
@@ -3457,7 +3479,7 @@ async fn run_model_turn(
     // One turn may take several requests when the model calls research; it
     // is stored and billed as one, and only once every call is answered.
     let generation = prepared.generation;
-    let window = (handles.window)(prepared.model_config.clone()).await;
+    let window = request_window(&prepared, handles).await;
     let chat_share = prepared.chat_share(window.clone().unwrap_or_default());
     let completed = match refuse_a_cut_request(&prepared, window) {
         Ok(()) => {
@@ -4123,7 +4145,7 @@ async fn summarize_part(
     if prepared.generation != generation {
         return Ok(SummaryPart::Superseded);
     }
-    let window = match (handles.window)(prepared.model_config.clone()).await {
+    let window = match request_window(&prepared, handles).await {
         Ok(window) => window,
         Err(error) => {
             let error = SummaryError {
@@ -7230,6 +7252,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unsupported_inputs_never_load_a_local_ollama_model() {
+        // Checked 2026-12-26 against docs.ollama.com/api-reference/show-model-details.
+        for (name, kind, expected) in [
+            ("notes.pdf", "application/pdf", vec![]),
+            ("drawing.tiff", "image/tiff", vec![]),
+            ("photo.jpg", "image/jpeg", vec!["/api/show"]),
+        ] {
+            let telegram = telegram_serving(&[b"mock file"]);
+            let server = MockHttpServer::start(vec![MockResponse::json(
+                200,
+                serde_json::json!({"capabilities":["completion"]}),
+            )]);
+            let (mut handles, sent) = scripted_handles(&telegram, vec![]);
+            handles
+                .config
+                .lock()
+                .await
+                .models
+                .get_mut("local")
+                .unwrap()
+                .base_url = Some("http://127.0.0.1:11434/v1".to_string());
+            // Route the lookup to the mock after local endpoint detection,
+            // without touching a real Ollama process or the unload list.
+            let addr = server.base_url().to_string();
+            handles.window = Arc::new(move |model, vision| {
+                let addr = addr.clone();
+                Box::pin(async move {
+                    ollama::window_for_input(&addr, &addr, &model.model_name, vision).await
+                })
+            });
+            let message = file_message(name, Some(kind), "Read this");
+            let mut ready = VecDeque::new();
+            assert!(process(&handles, message, None, &mut ready).await.is_none());
+            let paths = server
+                .requests()
+                .into_iter()
+                .map(|request| request.path)
+                .collect::<Vec<_>>();
+            assert_eq!(paths, expected, "{name}");
+            assert!(sent.lock().unwrap().is_empty());
+            assert_eq!(sent_texts(&telegram).len(), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn a_text_file_that_cannot_be_read_never_sends_its_caption_alone() {
         let telegram = telegram_serving(&[b"\xec\xeb\x00\x01\xff"]);
         let provider = MockHttpServer::start(vec![completion("Billed.", 10, 5)]);
@@ -9790,7 +9857,7 @@ mod tests {
         let sent_and_left = |window, answers, sizes: &'static [u64]| async move {
             let telegram = telegram_mock();
             let (mut handles, sent) = scripted_handles(&telegram, answers);
-            handles.window = Arc::new(move |_| Box::pin(async move { Ok(window) }));
+            handles.window = Arc::new(move |_, _| Box::pin(async move { Ok(window) }));
             fill_chat_with_questions(&handles, sizes).await;
             let done = summarize(&handles, &AtomicBool::new(false)).await;
             let sent = sent.lock().unwrap().clone();
@@ -9929,7 +9996,7 @@ mod tests {
         ] {
             let telegram = telegram_mock();
             let (mut handles, _) = scripted_handles(&telegram, answers);
-            handles.window = Arc::new(move |_| Box::pin(async move { Ok(window) }));
+            handles.window = Arc::new(move |_, _| Box::pin(async move { Ok(window) }));
             fill_chat_with_questions(&handles, sizes).await;
             let before = handles.rooms.lock().await.get(42).unwrap().history.clone();
 
@@ -9997,7 +10064,7 @@ mod tests {
             MockResponse::json(status, answer)
         });
         let (mut handles, _) = scripted_handles(&telegram, Vec::new());
-        handles.window = Arc::new(|_| Box::pin(async { Ok(Some(Window::shared(1_000_000))) }));
+        handles.window = Arc::new(|_, _| Box::pin(async { Ok(Some(Window::shared(1_000_000))) }));
         fill_chat_with_questions(&handles, &[985_000, 990_000]).await;
 
         let done = summarize(&handles, &AtomicBool::new(false)).await;
@@ -11564,7 +11631,8 @@ mod tests {
             let case = format!("{size} {error}");
             let telegram = telegram_mock_with_offer_ids(30);
             let (mut handles, sent) = scripted_handles(&telegram, vec![Err(error.into())]);
-            handles.window = Arc::new(|_| Box::pin(async { Ok(Some(Window::shared(1_000_000))) }));
+            handles.window =
+                Arc::new(|_, _| Box::pin(async { Ok(Some(Window::shared(1_000_000))) }));
             fill_chat(&handles, &[size]).await;
 
             let message = new_message(7, "Hi");
@@ -11587,7 +11655,7 @@ mod tests {
         let telegram = telegram_mock_with_offer_ids(30);
         let provider = MockHttpServer::start(vec![completion(&"yes ".repeat(512), 1_950, 512)]);
         let mut handles = mock_handles(&telegram, &provider);
-        handles.window = Arc::new(|_| Box::pin(async { Ok(Some(Window::cutting(4_096))) }));
+        handles.window = Arc::new(|_, _| Box::pin(async { Ok(Some(Window::cutting(4_096))) }));
         let mut ready = VecDeque::new();
         for (id, text) in [
             (1, "/mode message"),
@@ -11617,7 +11685,7 @@ mod tests {
     async fn a_chat_that_ollama_would_cut_asks_before_anything_is_sent() {
         let telegram = telegram_mock_with_offer_ids(30);
         let (mut handles, sent) = scripted_handles(&telegram, Vec::new());
-        handles.window = Arc::new(|_| Box::pin(async { Ok(Some(Window::cutting(8_192))) }));
+        handles.window = Arc::new(|_, _| Box::pin(async { Ok(Some(Window::cutting(8_192))) }));
         fill_chat(&handles, &[3_000, 7_500]).await;
         let mut ready = VecDeque::new();
 
@@ -11641,7 +11709,7 @@ mod tests {
     /// the `nth` time. It gets a window of 8,192 tokens.
     fn reset_during_load(handles: &mut RuntimeHandles, nth: u64) {
         let (rooms, loads) = (handles.rooms.clone(), AtomicU64::new(0));
-        handles.window = Arc::new(move |_| {
+        handles.window = Arc::new(move |_, _| {
             let resets = loads.fetch_add(1, Ordering::Relaxed) + 1 == nth;
             let rooms = rooms.clone();
             Box::pin(async move {
@@ -11693,7 +11761,7 @@ mod tests {
         let telegram = telegram_mock_with_offer_ids(30);
         let answers = vec![model_answer("It does.", 5_000, 10)];
         let (mut handles, sent) = scripted_handles(&telegram, answers);
-        handles.window = Arc::new(|_| Box::pin(async { Ok(Some(Window::cutting(8_192))) }));
+        handles.window = Arc::new(|_, _| Box::pin(async { Ok(Some(Window::cutting(8_192))) }));
         {
             let mut rooms = handles.rooms.lock().await;
             let room = rooms.get_or_default(42);
@@ -11730,7 +11798,7 @@ mod tests {
         let notes = "note ".repeat(1_500);
         let (mut handles, sent) =
             scripted_handles(&telegram, vec![model_answer(&notes, 6_000, 1_500)]);
-        handles.window = Arc::new(|_| Box::pin(async { Ok(Some(Window::cutting(8_192))) }));
+        handles.window = Arc::new(|_, _| Box::pin(async { Ok(Some(Window::cutting(8_192))) }));
         fill_chat_with_questions(&handles, &[6_000]).await;
         let mut ready = VecDeque::new();
         let message = new_message(7, &"word ".repeat(2_200));
@@ -11755,7 +11823,7 @@ mod tests {
         for (sizes, message) in [(&[][..], "Hi"), (&[7_500][..], long.as_str())] {
             let telegram = telegram_mock_with_offer_ids(30);
             let (mut handles, _) = scripted_handles(&telegram, vec![Err(too_long())]);
-            handles.window = Arc::new(|_| Box::pin(async { Ok(Some(Window::shared(8_192))) }));
+            handles.window = Arc::new(|_, _| Box::pin(async { Ok(Some(Window::shared(8_192))) }));
             fill_chat(&handles, sizes).await;
 
             let message = new_message(7, message);
@@ -11844,7 +11912,7 @@ mod tests {
     async fn the_question_replaces_an_open_offer_and_names_what_a_summary_leaves_out() {
         let telegram = telegram_mock_with_offer_ids(30);
         let (mut handles, _) = scripted_handles(&telegram, vec![Err(too_long())]);
-        handles.window = Arc::new(|_| Box::pin(async { Ok(Some(Window::shared(1_000_000))) }));
+        handles.window = Arc::new(|_, _| Box::pin(async { Ok(Some(Window::shared(1_000_000))) }));
         fill_chat_with_questions(&handles, &[5_000, 995_000, 999_000]).await;
         handles
             .rooms
@@ -11876,7 +11944,7 @@ mod tests {
         ] {
             let telegram = telegram_mock_with_offer_ids(30);
             let (mut handles, _) = scripted_handles(&telegram, vec![Err(too_long())]);
-            handles.window = Arc::new(move |_| Box::pin(async move { Ok(Some(window)) }));
+            handles.window = Arc::new(move |_, _| Box::pin(async move { Ok(Some(window)) }));
             fill_chat_with_questions(&handles, sizes).await;
 
             let message = new_message(7, "Will it fit?");
