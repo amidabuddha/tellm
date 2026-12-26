@@ -673,7 +673,8 @@ impl RoomState {
         self.history.drain(..items);
         let measured = sizes.after[..sizes.measured].iter().skip(count);
         for (turn, size) in self.history_turns.iter_mut().zip(measured) {
-            turn.size_after = Some(prompt + (size - dropped));
+            let remaining = prompt + (size - dropped);
+            turn.size_after = (remaining > 0).then_some(remaining);
         }
         self.history_prefix_changed();
     }
@@ -1187,6 +1188,19 @@ mod tests {
             room.record_context(wire_format, usage.as_ref());
         }
         room
+    }
+
+    #[test]
+    fn dropping_a_turn_never_turns_a_decreasing_measurement_into_a_zero_size() {
+        let mut room = room_with_turns(
+            WireFormat::Compat,
+            [(10, Some(990_000)), (10, Some(985_000))],
+        );
+        assert_eq!(room.prompt_tokens(), 0);
+        room.leave_out(1);
+        assert_eq!(room.history_turns[0].size_after, None);
+        assert_eq!(room.measured_size(), None);
+        assert!(room.sizes().after[0] > 0, "fall back to the retained bytes");
     }
 
     #[test]
