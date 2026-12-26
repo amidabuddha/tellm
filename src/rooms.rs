@@ -318,29 +318,22 @@ impl RoomState {
     }
 
     /// Records the conversation's size after a committed reply, from the
-    /// usage the provider reported for it. A message-mode request carries no
-    /// conversation, so it has no size to record. A reply that can't measure
+    /// usage the provider reported for it. A message-mode exchange keeps its
+    /// size for a switch to chat, without a running budget. A reply that can't measure
     /// the conversation (see [`reply_measures_conversation`]) keeps the last
     /// measured size as a lower bound, until a later reply measures it again.
     pub fn record_context(&mut self, wire_format: WireFormat, usage: Option<&Usage>) {
-        if self.settings.mode == ChatMode::Message {
-            self.context_tokens = None;
-            self.context_at_least = false;
+        if usage.is_some_and(|usage| !reply_measures_conversation(wire_format, usage)) {
+            self.context_at_least = self.context_tokens.is_some();
             return;
         }
-        match usage {
-            Some(usage) if !reply_measures_conversation(wire_format, usage) => {
-                self.context_at_least = self.context_tokens.is_some();
-            }
-            usage => {
-                self.context_tokens = usage.map(Usage::context_size);
-                self.context_at_least = false;
-                if let Some(turn) = self.history_turns.back_mut() {
-                    // Some servers report zeros instead of no usage.
-                    turn.size_after = self.context_tokens.filter(|size| *size > 0);
-                }
-            }
+        let size = usage.map(Usage::context_size);
+        if let Some(turn) = self.history_turns.back_mut() {
+            // Some servers report zeros instead of no usage.
+            turn.size_after = size.filter(|size| *size > 0);
         }
+        self.context_tokens = size.filter(|_| self.settings.mode == ChatMode::Chat);
+        self.context_at_least = false;
     }
 
     /// Notes which message the latest turn answers.

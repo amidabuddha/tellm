@@ -11330,6 +11330,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn switching_to_chat_counts_the_retained_exchange_before_sending_to_ollama() {
+        let telegram = telegram_mock_with_offer_ids(30);
+        let provider = MockHttpServer::start(vec![completion(&"yes ".repeat(512), 1_950, 512)]);
+        let mut handles = mock_handles(&telegram, &provider);
+        handles.window = Arc::new(|_| Box::pin(async { Ok(Some(Window::cutting(4_096))) }));
+        let mut ready = VecDeque::new();
+        for (id, text) in [
+            (1, "/mode message"),
+            (2, &"a ".repeat(1_900)),
+            (3, "/mode chat"),
+        ] {
+            assert!(
+                process(&handles, new_message(id, text), None, &mut ready)
+                    .await
+                    .is_none()
+            );
+        }
+        {
+            let rooms = handles.rooms.lock().await;
+            let room = rooms.get(42).unwrap();
+            assert_eq!(room.settings.mode, ChatMode::Chat);
+            assert_eq!(room.context_size(), None, "no running message-mode budget");
+            assert_eq!(room.measured_size(), Some(2_462));
+        }
+        let question = new_message(4, &"b ".repeat(1_900));
+        let pause = process(&handles, question, None, &mut ready).await;
+        assert!(pause.is_some_and(|pause| pause.is_for_full_chat()));
+        assert_eq!(provider.requests().len(), 1);
+    }
+
+    #[tokio::test]
     async fn a_chat_that_ollama_would_cut_asks_before_anything_is_sent() {
         let telegram = telegram_mock_with_offer_ids(30);
         let (mut handles, sent) = scripted_handles(&telegram, Vec::new());

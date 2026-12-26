@@ -876,7 +876,9 @@ calls a billing API and never fetches prices.
   reported them; for a reply that took several requests, the last one's. A
   local Ollama reply counts without its thinking, which most of Ollama's
   templates leave out of the next prompt.
-  Unknown usage records no size, and message mode records none. A reply
+  Unknown usage records no size. Message mode has no running budget, but
+  keeps the latest exchange's measured size for the window check if the
+  user switches to chat mode. A reply
   whose provider ran its own web search inside the request on the Responses
   or Anthropic wire format measures nothing: after each search the model
   reads the conversation again, and the usage bills every pass, so its input
