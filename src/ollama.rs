@@ -374,7 +374,7 @@ pub(crate) fn leave_out_thinking(response: &mut ChatResponse) {
     }
     let answer = text_tokens(&response.text);
     if let Some(usage) = &mut response.usage {
-        let input = usage.context_size() - usage.output_tokens;
+        let input = usage.context_size().saturating_sub(usage.output_tokens);
         usage.context_tokens = Some(input + usage.output_tokens.min(answer));
     }
 }
@@ -1096,6 +1096,14 @@ mod tests {
             assert_eq!(usage.context_size(), size);
             assert_eq!(usage.output_tokens, 800, "the reply's own count stays");
         }
+
+        // An explicit context size may cover less than the billed output.
+        let mut smaller = response("Let me think.");
+        smaller.usage.as_mut().unwrap().context_tokens = Some(100);
+        leave_out_thinking(&mut smaller);
+        let usage = smaller.usage.unwrap();
+        assert_eq!(usage.context_size(), 4);
+        assert_eq!(usage.output_tokens, 800);
     }
 
     #[test]
