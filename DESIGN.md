@@ -586,7 +586,9 @@ Notes:
 - **Images.** Telegram photos always arrive as JPEG. An image sent as a file
   gets its type from its first bytes, since the sender's client may name
   another one or none; the type it names counts only for a kind tellm doesn't
-  know. Anthropic and OpenAI take JPEG, PNG, GIF and WebP (checked 2026-11-27,
+  know. JPEG and PNG signatures suffice on their own. Signatures that
+  could be plain text also need a zero byte within the first 32 bytes.
+  Anthropic and OpenAI take JPEG, PNG, GIF and WebP (checked 2026-11-27,
   platform.claude.com vision and developers.openai.com images and vision);
   Gemini also takes HEIC, HEIF, BMP and TIFF; xAI and Meta check their own. An
   image of another type is refused before the request is sent, and the reply

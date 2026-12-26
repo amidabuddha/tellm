@@ -317,18 +317,15 @@ fn media_type(name: Option<&str>, declared: Option<&str>) -> String {
     }
 }
 
-/// The type of a picture by the signature it starts with. Checked 2026-12-22
-/// against mimesniff.spec.whatwg.org/#matching-an-image-type-pattern, and
-/// against files macOS wrote for TIFF, HEIC and BMP's empty fields. A
-/// picture has a zero byte near its start and a text has none, so a text that
-/// begins with `GIF89a` stays one.
+/// The type of a picture by the signature it starts with. Checked 2026-12-26
+/// against mimesniff.spec.whatwg.org/#matching-an-image-type-pattern.
+/// JPEG and PNG start with bytes that cannot begin UTF-8. For signatures
+/// that could also be text, such as `GIF89a`, require an early zero too.
 fn picture_type(bytes: &[u8]) -> Option<&'static str> {
-    if !bytes.iter().take(32).any(|byte| *byte == 0) {
-        return None;
-    }
     Some(match bytes {
         [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => "image/png",
         [0xff, 0xd8, 0xff, ..] => "image/jpeg",
+        _ if !bytes.iter().take(32).any(|byte| *byte == 0) => return None,
         [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => "image/gif",
         [
             b'R',
@@ -702,7 +699,13 @@ mod tests {
     fn a_picture_is_told_by_its_first_bytes_whatever_it_is_called() {
         for (bytes, expected) in [
             (b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".as_slice(), "image/png"),
+            (b"\x89PNG\r\n\x1a\n", "image/png"),
             (b"\xff\xd8\xff\xe0\0\x10JFIF\0", "image/jpeg"),
+            // A JPEG beginning with a long COM segment has no early zero.
+            (
+                b"\xff\xd8\xff\xfe\x01\x02A long comment before the image data",
+                "image/jpeg",
+            ),
             (b"GIF89a\x40\0\x40\0\xf7\0\0", "image/gif"),
             (b"RIFF\x24\x02\0\0WEBPVP8 ", "image/webp"),
             (b"\0\0\0\x24ftypheic\0\0\0\0", "image/heic"),
@@ -727,6 +730,7 @@ mod tests {
         }
         for text in [
             "GIF89a is an old format.",
+            "RIFF1234WEBP is a file signature.",
             "BM",
             "II*",
             "MM and II* are marks.",
