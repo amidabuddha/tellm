@@ -529,9 +529,9 @@ Notes:
   generated image content becomes `GeneratedImage`. The image-model gate is a
   fail-closed naming heuristic, not a capability-discovery API: an id counts
   when it contains `-image` (gemini-3.1-flash-image, gemini-3-pro-image) or
-  `nano-banana` (gemini-nano-banana-2.1, the current image model; checked
-  2026-11-16). Update it when Google's public image model ids change shape
-  again.
+  `nano-banana` (gemini-nano-banana-3 and earlier gemini-nano-banana-2.1;
+  checked 2026-12-26). Update it when Google's public image model ids change
+  shape again.
 - **File upload requires no extraction.** Files and images pass through
   natively, each only to a provider that documents its type (checked
   2026-12-22: platform.claude.com Files API; developers.openai.com file

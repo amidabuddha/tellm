@@ -246,6 +246,8 @@ async fn image_generation_extracts_image_content() {
 #[test]
 fn image_model_rule_covers_current_google_image_ids() {
     for model in [
+        "gemini-nano-banana-3",
+        "Gemini-Nano-Banana-3",
         "gemini-nano-banana-2.1",
         "Gemini-Nano-Banana-2.1",
         "gemini-3.1-flash-image",
@@ -255,6 +257,7 @@ fn image_model_rule_covers_current_google_image_ids() {
         assert!(tellm_gemini::is_image_generation_model(model), "{model}");
     }
     for model in [
+        "gemini-4-hydrogen",
         "gemini-4-carbon",
         "gemini-4-argon",
         "gemini-3.8-flash",
@@ -283,14 +286,14 @@ async fn nano_banana_model_is_accepted_for_image_generation() {
     let mut req = request();
     req.image_generation = true;
     req.web_search = false;
-    req.model = "gemini-nano-banana-2.1".to_string();
+    req.model = "gemini-nano-banana-3".to_string();
 
     let response = client(&mock).chat(&req).await.unwrap();
 
     assert_eq!(response.images.len(), 1);
     assert_eq!(response.images[0].media_type, "image/jpeg");
     let body = mock.requests()[0].json_body();
-    assert_eq!(body["model"], "gemini-nano-banana-2.1");
+    assert_eq!(body["model"], "gemini-nano-banana-3");
     assert_eq!(body["response_format"], json!({ "type": "image" }));
 }
 

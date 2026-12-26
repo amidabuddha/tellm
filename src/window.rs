@@ -26,8 +26,8 @@ pub(crate) enum Loss {
     Message,
 }
 
-/// The windows providers document, by how the model's id starts. All checked
-/// 2026-12-22.
+/// The windows providers document, by how the model's id starts. Checked
+/// 2026-12-22; Muse Ember and Gemini 4 Hydrogen added 2026-12-26.
 const DOCUMENTED: &[(&str, Window)] = &[
     // platform.claude.com, models overview and model deprecations.
     ("claude-fable-5", Window::shared(1_000_000)),
@@ -54,10 +54,12 @@ const DOCUMENTED: &[(&str, Window)] = &[
     // dev.meta.ai, models.
     ("muse-wonder-1", Window::shared(1_048_576)),
     ("muse-spark-1", Window::shared(1_048_576)),
-    // aistudio.google.com, Gemini 4 Carbon and Neon: "unified input and
-    // output token limit".
+    ("muse-ember-1", Window::shared(1_048_576)),
+    // aistudio.google.com, Gemini 4 Carbon, Neon, and Hydrogen: "unified
+    // input and output token limit".
     ("gemini-4-carbon", Window::shared(1_048_576)),
     ("gemini-4-neon", Window::shared(1_048_576)),
+    ("gemini-4-hydrogen", Window::shared(1_048_576)),
 ];
 
 /// The window of `model`: the one Ollama loaded a local model with, or else
@@ -213,7 +215,9 @@ mod tests {
             ("claude-opus-5-6", 1_000_000),
             ("claude-haiku-4-5-20251001", 200_000),
             ("gemini-4-neon", 1_048_576),
+            ("gemini-4-hydrogen", 1_048_576),
             ("grok-4.7-latest", 500_000),
+            ("muse-ember-1.1", 1_048_576),
         ] {
             assert_eq!(documented(&model(name)), Some(Window::shared(tokens)));
         }

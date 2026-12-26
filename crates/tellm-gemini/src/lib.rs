@@ -187,8 +187,8 @@ fn default_http_client() -> reqwest::Client {
 
 /// Name fragments that mark a Gemini image generation model. `-image` covers
 /// gemini-3.1-flash-image and gemini-3-pro-image; `nano-banana` covers
-/// gemini-nano-banana-2.1, the current image model, whose id no longer
-/// carries `-image` (checked 2026-11-16 against ai.google.dev models and
+/// gemini-nano-banana-3 (and earlier gemini-nano-banana-2.1), whose id no
+/// longer carries `-image` (checked 2026-12-26 against aistudio.google.com
 /// image generation docs).
 const IMAGE_MODEL_MARKERS: [&str; 2] = ["-image", "nano-banana"];
 
@@ -444,7 +444,7 @@ fn request_fields(
     if request.image_generation {
         if !is_image_generation_model(&request.model) {
             return Err(ProviderError::Unsupported(format!(
-                "Gemini image generation requires an image-capable model such as gemini-nano-banana-2.1, not {}",
+                "Gemini image generation requires an image-capable model such as gemini-nano-banana-3, not {}",
                 request.model
             )));
         }
