@@ -515,7 +515,7 @@ impl RoomState {
     /// turn on, or without that one if a summary has no room for it, by its
     /// measured size or because the provider `refused` it alone. `None` if the
     /// summary can't go on: that turn isn't the `largest` one (see
-    /// [`Self::largest_turn`]) or is all there is, or the next one has no room
+    /// [`Self::largest_turn`]) or is all there is, or another turn has no room
     /// either, as when a local model is loaded with a smaller window than
     /// before.
     pub fn rest_to_summarize(
@@ -533,8 +533,20 @@ impl RoomState {
             return None;
         }
         rest.leave_out(1);
-        let goes_on = rest.turns_to_summarize() == 0 || rest.oldest_fits(window);
-        goes_on.then_some(rest)
+        // Even a turn kept verbatim must fit on its own. After a smaller
+        // local window loads, a second oversized turn can be anywhere
+        // in the retained quarter. Its size must include the prompt too.
+        if let Some(window) = window {
+            let prompt = rest.prompt_tokens();
+            let mut before = prompt;
+            for after in rest.history_turns.iter().filter_map(|turn| turn.size_after) {
+                if prompt + after.saturating_sub(before) > window.input_at_most() {
+                    return None;
+                }
+                before = after;
+            }
+        }
+        Some(rest)
     }
 
     /// Whether a summary can make any room.
@@ -1351,6 +1363,10 @@ mod tests {
         let ollama = Some(Window::cutting(4_096));
         let both = [Some(8_000), Some(13_500)];
         assert_eq!(left_out(&both, ollama), (None, false));
+        let kept = [Some(16_000), Some(21_000)];
+        assert_eq!(left_out(&kept, ollama), (None, false));
+        let later = [Some(20_000), Some(21_000), Some(25_000)];
+        assert_eq!(left_out(&later, ollama), (None, false));
         let one = [Some(8_000), Some(9_500)];
         assert_eq!(left_out(&one, ollama), (Some(1), true));
         let after_another = [Some(1_000), Some(9_000), Some(14_500)];

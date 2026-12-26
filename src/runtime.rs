@@ -9831,6 +9831,14 @@ mod tests {
                 Vec::new(),
                 summary::no_room_reply(),
             ),
+            // Even when the next exchange belongs to the newest quarter,
+            // omitting the first would still leave an unusable chat.
+            (
+                Some(Window::cutting(4_096)),
+                &[16_000, 21_000][..],
+                Vec::new(),
+                summary::no_room_reply(),
+            ),
         ] {
             let telegram = telegram_mock();
             let (mut handles, _) = scripted_handles(&telegram, answers);
