@@ -366,8 +366,9 @@ Notes:
   error table defines this code as "Input exceeds the model's context
   window"); OpenRouter's `error.metadata.error_type` `context_length_exceeded`
   on chat completions (openrouter.ai, errors), all checked 2026-11-19; and
-  Meta's HTTP 400 "the model's context length is only …", which has no code
-  (dev.meta.ai, error handling, checked 2026-12-22). Over the bytes one
+  Meta's HTTP 400 "the model's context length is only …", matched without
+  regard to capitalization because there is no code for it
+  (dev.meta.ai, error handling, checked 2026-12-26). Over the bytes one
   request may have (checked 2026-12-22): Anthropic's HTTP 413
   `request_too_large` and OpenRouter's `payload_too_large`. No other 413 is
   read this way: it could come from a proxy, and Meta documents one for a

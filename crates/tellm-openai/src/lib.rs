@@ -983,7 +983,7 @@ pub const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
 
 /// What Meta's message says when the input and the output it leaves room for
 /// don't fit the model's context window. Its HTTP 400 has no code for that
-/// (checked 2026-12-22 against dev.meta.ai, error handling).
+/// (checked 2026-12-26 against dev.meta.ai/docs/error-handling).
 pub const META_CONTEXT_LENGTH: &str = "the model's context length is only";
 
 /// Whose documented errors a failed request is read with. xAI documents none
@@ -1006,7 +1006,7 @@ fn api_error(status: u16, body: &Value, errors: Errors) -> ProviderError {
             let code = body.pointer("/error/code").and_then(Value::as_str);
             status == 400 && code == Some(CONTEXT_LENGTH_EXCEEDED)
         }
-        Errors::Meta => status == 400 && message.contains(META_CONTEXT_LENGTH),
+        Errors::Meta => status == 400 && message.to_ascii_lowercase().contains(META_CONTEXT_LENGTH),
         Errors::Undocumented => false,
     };
     if over_window {

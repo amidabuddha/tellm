@@ -629,8 +629,10 @@ async fn metas_message_says_that_the_context_window_is_full() {
     let over_window = "You passed 1200064 input tokens and requested 1 output tokens. However, \
          the model's context length is only 1048576 tokens, resulting in a maximum input length \
          of 1048575 tokens. Please reduce the length of the input prompt";
+    let uppercase = over_window.to_ascii_uppercase();
     for (model, message, recognized) in [
         ("muse-wonder-1.0", over_window, true),
+        ("muse-wonder-1.0", uppercase.as_str(), true),
         ("muse-wonder-1.0", "Invalid value for 'input'.", false),
         ("grok-4.7", over_window, false),
         ("gpt-6.3-astra", over_window, false),
