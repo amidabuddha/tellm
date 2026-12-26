@@ -428,11 +428,11 @@ Notes:
   system prompt first with that role and never mention `developer`
   (docs.x.ai). The role follows the provider detection in the next note,
   not a per-model list.
-- A Responses request gets xAI or Meta handling when its base URL names the
-  provider (`api.x.ai`, `api.grok.com`, `api.meta.ai`; checked 2026-12-26
-  against docs.grok.com) or, behind a proxy, when its model id
-  starts with `grok-` or `muse-`; every Meta Model API id starts with `muse-`
-  (checked 2026-11-17 against dev.meta.ai).
+- Responses selects xAI or Meta by the hostname in the base URL. The xAI
+  hosts are `api.x.ai`, `api.grok.com` and their `mtls.` variants. Meta uses
+  `api.meta.ai` (checked 2026-12-26 against docs.grok.com and dev.meta.ai).
+  These hosts take precedence over model aliases. For other hosts, including
+  proxies, a model id starting with `grok-` or `muse-` selects xAI or Meta.
 - OpenAI Responses web search uses the `web_search` tool. xAI Responses uses
   `web_search` plus `x_search` for tellm's search toggle (checked
   2026-07-09 against docs.x.ai for Grok 4.5). Meta Model API Responses uses

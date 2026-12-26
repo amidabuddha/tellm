@@ -705,15 +705,35 @@ async fn xai_image_generation_sends_tool_and_detects_generated_media_types() {
         .map(|image| image.media_type.as_str())
         .collect();
     assert_eq!(media_types, vec!["image/jpeg", "image/webp", "image/png"]);
+}
 
-    assert!(tellm_openai::is_xai_endpoint(
-        Some("https://api.grok.com/v1"),
-        "future-model"
-    ));
-    assert!(tellm_openai::is_xai_endpoint(
-        Some("https://api.x.ai/v1"),
-        "future-model"
-    ));
+#[test]
+fn responses_recognizes_provider_hosts_and_proxied_model_names() {
+    for (url, model, xai, meta) in [
+        ("https://api.grok.com/v1", "future-model", true, false),
+        ("https://API.GROK.COM:443/v1", "future-model", true, false),
+        ("https://api.x.ai/v1", "future-model", true, false),
+        ("https://mtls.api.grok.com/v1", "future-model", true, false),
+        ("https://api.meta.ai/v1", "future-model", false, true),
+        ("https://proxy.test/api.grok.com", "custom", false, false),
+        ("https://api.x.ai.example/v1", "custom", false, false),
+        ("https://proxy.test/api.meta.ai", "custom", false, false),
+        ("https://proxy.test/v1", "Grok-custom", true, false),
+        ("https://proxy.test/v1", "Muse-custom", false, true),
+        ("https://api.grok.com/v1", "muse-alias", true, false),
+        ("https://api.meta.ai/v1", "grok-alias", false, true),
+    ] {
+        assert_eq!(
+            tellm_openai::is_xai_endpoint(Some(url), model),
+            xai,
+            "{url} {model}"
+        );
+        assert_eq!(
+            tellm_openai::is_meta_model_api_endpoint(Some(url), model),
+            meta,
+            "{url} {model}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -241,8 +241,9 @@ impl Responses {
         request: &ChatRequest,
         answered: &mut Vec<Option<Usage>>,
     ) -> Result<ChatResponse, ProviderError> {
-        let is_xai = self.is_xai_request(request);
-        let is_meta = self.is_meta_model_api_request(request);
+        let provider = endpoint(Some(&self.base_url), &request.model);
+        let is_xai = provider == Endpoint::Xai;
+        let is_meta = provider == Endpoint::Meta;
         if is_meta && request.image_generation {
             return Err(ProviderError::Unsupported(
                 "Meta Model API Responses supports image understanding, not image_generation"
@@ -320,14 +321,7 @@ impl Responses {
         let response_body = if self.chatgpt_plan {
             self.send_plan_request(body).await?
         } else {
-            let errors = if is_xai {
-                Errors::Undocumented
-            } else if is_meta {
-                Errors::Meta
-            } else {
-                Errors::OpenAi
-            };
-            self.send_request(&body, errors).await?
+            self.send_request(&body, provider).await?
         };
         let output = response_body
             .get("output")
@@ -549,7 +543,7 @@ impl Responses {
     async fn send_request(
         &self,
         body: &RequestBody<&Value>,
-        errors: Errors,
+        provider: Endpoint,
     ) -> Result<Value, ProviderError> {
         let response = self
             .http
@@ -562,7 +556,7 @@ impl Responses {
 
         match read_provider_response(response).await? {
             ProviderReply::Success(body) => Ok(body),
-            ProviderReply::Error { status, body } => Err(api_error(status, &body, errors)),
+            ProviderReply::Error { status, body } => Err(api_error(status, &body, provider)),
         }
     }
 
@@ -601,39 +595,45 @@ impl Responses {
         }
         stream.finish()
     }
+}
 
-    fn is_xai_request(&self, request: &ChatRequest) -> bool {
-        is_xai_endpoint(Some(&self.base_url), &request.model)
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Endpoint {
+    OpenAi,
+    Meta,
+    Xai,
+}
 
-    fn is_meta_model_api_request(&self, request: &ChatRequest) -> bool {
-        is_meta_model_api_endpoint(Some(&self.base_url), &request.model)
+/// A provider host takes precedence over a model alias. A proxy may have
+/// a provider's name in its path, so check only the parsed hostname.
+/// Checked 2026-12-26 against docs.grok.com (inference and mTLS) and
+/// dev.meta.ai (Model API reference and models).
+fn endpoint(base_url: Option<&str>, model_name: &str) -> Endpoint {
+    let url = base_url.and_then(|url| url::Url::parse(url).ok());
+    let host = url
+        .as_ref()
+        .and_then(|url| url.host_str())
+        .map(|host| host.trim_end_matches('.'));
+    match host {
+        Some("api.x.ai" | "api.grok.com" | "mtls.api.x.ai" | "mtls.api.grok.com") => Endpoint::Xai,
+        Some("api.meta.ai") => Endpoint::Meta,
+        _ => match model_name.get(..5) {
+            Some(id) if id.eq_ignore_ascii_case("grok-") => Endpoint::Xai,
+            Some(id) if id.eq_ignore_ascii_case("muse-") => Endpoint::Meta,
+            _ => Endpoint::OpenAi,
+        },
     }
 }
 
-/// Whether a Responses request targets xAI rather than OpenAI. Shared with
-/// the runtime so capability gating can't drift from request routing.
-/// Checked 2026-12-26 against docs.grok.com: xAI serves Responses at both
-/// `api.x.ai` and `api.grok.com`.
+/// Shared with the runtime so capability checks match request routing.
 pub fn is_xai_endpoint(base_url: Option<&str>, model_name: &str) -> bool {
-    base_url.is_some_and(|url| url.contains("api.x.ai") || url.contains("api.grok.com"))
-        || model_name
-            .get(..5)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("grok-"))
+    endpoint(base_url, model_name) == Endpoint::Xai
 }
 
 /// Whether a Responses request targets Meta Model API. Shared with the
 /// runtime so `/imagegen` gating matches the provider backstop.
 pub fn is_meta_model_api_endpoint(base_url: Option<&str>, model_name: &str) -> bool {
-    // Checked 2026-07-09 against dev.meta.ai Model API docs: the Responses
-    // base URL is https://api.meta.ai/v1. Rechecked 2026-11-17 (choose a
-    // model): every Model API id starts with "muse-", as in muse-wonder-1.0,
-    // muse-spark-1.3 and muse-ember-1.0, so the name test covers all of them
-    // when a proxy hides the base URL.
-    base_url.is_some_and(|url| url.contains("api.meta.ai"))
-        || model_name
-            .get(..5)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("muse-"))
+    endpoint(base_url, model_name) == Endpoint::Meta
 }
 
 /// Every field of a request but its `input`.
@@ -1011,28 +1011,22 @@ pub const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
 /// (checked 2026-12-26 against dev.meta.ai/docs/error-handling).
 pub const META_CONTEXT_LENGTH: &str = "the model's context length is only";
 
-/// Whose documented errors a failed request is read with. xAI documents none
-/// for the context window (docs.x.ai debugging errors and Responses
-/// reference, checked 2026-11-19).
-#[derive(Clone, Copy)]
-enum Errors {
-    OpenAi,
-    Meta,
-    Undocumented,
-}
-
 /// Turns an error response into a [`ProviderError`], telling a request over
 /// the context window apart from other API errors where the provider
 /// documents how it says so.
-fn api_error(status: u16, body: &Value, errors: Errors) -> ProviderError {
+fn api_error(status: u16, body: &Value, provider: Endpoint) -> ProviderError {
     let message = api_error_message(body);
-    let over_window = match errors {
-        Errors::OpenAi => {
+    let over_window = match provider {
+        Endpoint::OpenAi => {
             let code = body.pointer("/error/code").and_then(Value::as_str);
             status == 400 && code == Some(CONTEXT_LENGTH_EXCEEDED)
         }
-        Errors::Meta => status == 400 && message.to_ascii_lowercase().contains(META_CONTEXT_LENGTH),
-        Errors::Undocumented => false,
+        Endpoint::Meta => {
+            status == 400 && message.to_ascii_lowercase().contains(META_CONTEXT_LENGTH)
+        }
+        // No documented signal in the xAI error or Responses references
+        // (docs.x.ai, checked 2026-11-19).
+        Endpoint::Xai => false,
     };
     if over_window {
         ProviderError::ContextWindowExceeded { status, message }
