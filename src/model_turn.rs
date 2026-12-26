@@ -472,11 +472,13 @@ pub(crate) fn require_reply_content(response: ChatResponse) -> Result<ChatRespon
 pub(crate) async fn dispatch_provider(
     model: &ModelConfig,
     request: &ChatRequest,
+    reset: tokio::sync::watch::Receiver<u64>,
 ) -> Result<ChatResponse, TurnError> {
     match model.wire_format {
         WireFormat::Anthropic => {
             let api_key = required_api_key(model).await?;
             Anthropic::new(api_key, model.base_url.clone())
+                .with_request_guard(move || matches!(reset.has_changed(), Ok(false)))
                 .with_max_effort(model.max_effort.clone())
                 .with_off_effort(model.off_effort.clone())
                 .with_max_tokens(model.max_output_tokens)

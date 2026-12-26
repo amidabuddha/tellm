@@ -455,18 +455,39 @@ fn answered_before(error: &ProviderError) -> &[Option<tellm_core::Usage>] {
     }
 }
 
+fn paused() -> MockResponse {
+    MockResponse::json(
+        200,
+        json!({
+            "content": [{ "type": "text", "text": "Part one. " }],
+            "stop_reason": "pause_turn",
+            "usage": { "input_tokens": 900, "output_tokens": 40 }
+        }),
+    )
+}
+
+#[tokio::test]
+async fn cancellation_before_a_continuation_keeps_the_first_requests_usage() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mock = MockAnthropic::start(vec![paused()]);
+    let first = AtomicBool::new(true);
+    let error = client(&mock)
+        .with_request_guard(move || first.swap(false, Ordering::Relaxed))
+        .chat(&request())
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error.cause(), ProviderError::Cancelled));
+    assert_eq!(mock.requests().len(), 1);
+    let [Some(usage)] = answered_before(&error) else {
+        panic!("one answer should be counted: {error:?}");
+    };
+    assert_eq!((usage.input_tokens, usage.output_tokens), (900, 40));
+}
+
 #[tokio::test]
 async fn a_paused_reply_stops_at_the_callers_limit_of_requests() {
-    let paused = || {
-        MockResponse::json(
-            200,
-            json!({
-                "content": [{ "type": "text", "text": "Part one. " }],
-                "stop_reason": "pause_turn",
-                "usage": { "input_tokens": 900, "output_tokens": 40 }
-            }),
-        )
-    };
     let mock = MockAnthropic::start(vec![paused(), paused(), paused()]);
     let limited = ChatRequest {
         max_requests: Some(2),
@@ -483,14 +504,7 @@ async fn a_paused_reply_stops_at_the_callers_limit_of_requests() {
 #[tokio::test]
 async fn a_failed_continuation_reports_the_paused_request_before_it() {
     let mock = MockAnthropic::start(vec![
-        MockResponse::json(
-            200,
-            json!({
-                "content": [{ "type": "text", "text": "Part one. " }],
-                "stop_reason": "pause_turn",
-                "usage": { "input_tokens": 900, "output_tokens": 40 }
-            }),
-        ),
+        paused(),
         MockResponse::json(
             400,
             json!({ "error": {

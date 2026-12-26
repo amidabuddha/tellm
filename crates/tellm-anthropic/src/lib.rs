@@ -160,6 +160,7 @@ pub struct Anthropic {
     max_tokens: Option<u32>,
     request_fields: serde_json::Map<String, Value>,
     request_timeout: Duration,
+    still_wanted: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl Anthropic {
@@ -176,7 +177,15 @@ impl Anthropic {
             max_tokens: None,
             request_fields: serde_json::Map::new(),
             request_timeout: PROVIDER_REQUEST_TIMEOUT,
+            still_wanted: Arc::new(|| true),
         }
+    }
+
+    /// Check just before each HTTP send, including continuations inside
+    /// the client. A cancellation retains usage from replies already read.
+    pub fn with_request_guard(mut self, check: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.still_wanted = Arc::new(check);
+        self
     }
 
     /// Sets the effort value sent for `ThinkingLevel::Max`, from the model's
@@ -227,6 +236,7 @@ impl Anthropic {
             max_tokens: None,
             request_fields: serde_json::Map::new(),
             request_timeout,
+            still_wanted: Arc::new(|| true),
         }
     }
 }
@@ -476,7 +486,7 @@ pub fn usage_from_response(body: &Value) -> Option<Usage> {
 
 impl Anthropic {
     async fn send_request(&self, body: &RequestBody<Outgoing<'_>>) -> Result<Value, ProviderError> {
-        let response = self
+        let request = self
             .http
             .post(format!("{}/v1/messages", self.base_url))
             // The API takes the key in either header; the SDKs send it as a
@@ -489,9 +499,11 @@ impl Anthropic {
                 self.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
             ))
             .header(CONTENT_TYPE, "application/json")
-            .body(body.to_bytes())
-            .send()
-            .await?;
+            .body(body.to_bytes());
+        if !(self.still_wanted)() {
+            return Err(ProviderError::Cancelled);
+        }
+        let response = request.send().await?;
 
         match read_provider_response(response).await? {
             ProviderReply::Success(body) => Ok(body),

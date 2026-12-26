@@ -235,12 +235,14 @@ type MenuCache = Arc<StdMutex<BTreeMap<CommandScope, Vec<(String, String)>>>>;
 type ModelReply = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<ChatResponse, model_turn::TurnError>> + Send>,
 >;
-type Dispatcher = Arc<dyn Fn(ModelConfig, ChatRequest) -> ModelReply + Send + Sync>;
+type Dispatcher = Arc<
+    dyn Fn(ModelConfig, ChatRequest, tokio::sync::watch::Receiver<u64>) -> ModelReply + Send + Sync,
+>;
 
 /// Sends requests to the providers themselves.
 fn provider_dispatcher() -> Dispatcher {
-    Arc::new(|model, request| {
-        Box::pin(async move { model_turn::dispatch_provider(&model, &request).await })
+    Arc::new(|model, request, reset| {
+        Box::pin(async move { model_turn::dispatch_provider(&model, &request, reset).await })
     })
 }
 
@@ -267,7 +269,11 @@ fn dispatch_fn(
     handles: &RuntimeHandles,
 ) -> impl Fn(ModelConfig, ChatRequest) -> ModelReply + Clone + Send + 'static {
     let dispatch = handles.dispatch.clone();
-    move |model, request| dispatch(model, request)
+    // Subscribe before complete_turn checks the generation. Every request
+    // of this turn, including parallel research and provider-internal
+    // continuations, observes the same reset boundary.
+    let reset = handles.reset_epoch.subscribe();
+    move |model, request| dispatch(model, request, reset.clone())
 }
 
 impl RuntimeHandles {
@@ -9275,7 +9281,7 @@ mod tests {
         let rooms = handles.rooms.clone();
         // The first request is over the context window, and the terminal
         // resets the room while it is out.
-        handles.dispatch = Arc::new(move |model, request| {
+        handles.dispatch = Arc::new(move |model, request, _| {
             log.lock().unwrap().push((model.model_name, request));
             let rooms = rooms.clone();
             Box::pin(async move {
@@ -9319,7 +9325,7 @@ mod tests {
         let mut handles = mock_handles(telegram, &provider);
         let sent = SentRequests::default();
         let (log, answers) = (sent.clone(), StdMutex::new(answers.into_iter()));
-        handles.dispatch = Arc::new(move |model, request| {
+        handles.dispatch = Arc::new(move |model, request, _| {
             log.lock().unwrap().push((model.model_name, request));
             let answer = answers.lock().unwrap().next().expect("a scripted answer");
             Box::pin(async { answer })
@@ -9963,6 +9969,76 @@ mod tests {
         assert_eq!(sent_texts(&telegram), [notice.clone(), notice]);
         let last = sent_message_bodies(&telegram).pop().unwrap();
         assert!(last.get("reply_parameters").is_none(), "{last}");
+    }
+
+    #[tokio::test]
+    async fn a_terminal_reset_prevents_an_anthropic_continuation() {
+        // Mock stop reasons checked 2026-12-26 against
+        // platform.claude.com/docs/en/build-with-claude/handling-stop-reasons.
+        for summary in [false, true] {
+            let telegram = telegram_mock();
+            let (resume, wait) = std::sync::mpsc::channel();
+            let provider = MockHttpServer::start_with(move |_| {
+                wait.recv_timeout(Duration::from_secs(3))
+                    .expect("terminal reset");
+                MockResponse::json(
+                    200,
+                    serde_json::json!({
+                        "content": [{"type":"text","text":"Beginning"}],
+                        "stop_reason":"pause_turn"
+                    }),
+                )
+            });
+            let mut handles = mock_handles(&telegram, &provider);
+            handles.dispatch = dummy_key_provider_dispatcher();
+            let mut model = test_model(WireFormat::Anthropic);
+            model.base_url = Some(provider.base_url().to_string());
+            handles
+                .config
+                .lock()
+                .await
+                .models
+                .insert("local".to_string(), model);
+            {
+                let mut rooms = handles.rooms.lock().await;
+                let room = rooms.get_or_default(42);
+                room.settings.web_search = true;
+                room.append_turn(
+                    WireFormat::Anthropic,
+                    compat_turn("Old question", "Old answer"),
+                );
+            }
+            let work = async {
+                let cancelled = AtomicBool::new(false);
+                if summary {
+                    assert_eq!(summarize(&handles, &cancelled).await, SummaryEnd::Failed);
+                } else {
+                    let result =
+                        handle_model_message(42, text_message("Next"), &handles, &cancelled)
+                            .await
+                            .unwrap();
+                    assert!(matches!(result, MessageOutcome::Superseded));
+                }
+            };
+            let reset = async {
+                timeout(Duration::from_secs(3), async {
+                    while provider.requests().is_empty() {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("first request reached the provider");
+                handles.reset_all_histories().await;
+                resume.send(()).unwrap();
+            };
+            tokio::join!(work, reset);
+            assert_eq!(provider.requests().len(), 1);
+            assert!(sent_texts(&telegram).is_empty());
+            let rooms = handles.rooms.lock().await;
+            let room = rooms.get(42).unwrap();
+            assert_eq!(room.turn_count(), 0);
+            assert_eq!(room.cost, cost::ChatCost::default());
+        }
     }
 
     #[tokio::test]
@@ -10945,7 +11021,7 @@ mod tests {
         let limited = Arc::new(AtomicBool::new(true));
         let sent: SentRequests = Arc::default();
         let (flag, log) = (Arc::clone(&limited), Arc::clone(&sent));
-        handles.dispatch = Arc::new(move |model: ModelConfig, request: ChatRequest| {
+        handles.dispatch = Arc::new(move |model: ModelConfig, request: ChatRequest, _| {
             log.lock()
                 .unwrap()
                 .push((model.model_name.clone(), request.clone()));
@@ -11781,7 +11857,7 @@ mod tests {
         let provider = MockHttpServer::start(Vec::new());
         let (mut handles, _, sent) = plan_handles(&telegram, &provider).await;
         let log = Arc::clone(&sent);
-        handles.dispatch = Arc::new(move |model, request| {
+        handles.dispatch = Arc::new(move |model, request, _| {
             log.lock().unwrap().push((model.model_name, request));
             Box::pin(async {
                 Ok(main_reply(
@@ -11919,7 +11995,7 @@ mod tests {
 
         let working = handles.dispatch.clone();
         let url = provider.base_url().to_string();
-        handles.dispatch = Arc::new(move |_, _| {
+        handles.dispatch = Arc::new(move |_, _, _| {
             let request = reqwest::Client::builder()
                 .no_proxy()
                 .build()
@@ -11935,7 +12011,7 @@ mod tests {
         let pause = try_paused_message(42, pause, &handles, &cancelled, &mut ready)
             .await
             .expect("a transport failure cannot establish that the plan is back");
-        handles.dispatch = Arc::new(|_, _| {
+        handles.dispatch = Arc::new(|_, _, _| {
             Box::pin(async {
                 Err(tellm_core::ProviderError::Api {
                     status: 503,
@@ -11972,7 +12048,7 @@ mod tests {
         let cancelled = AtomicBool::new(false);
         let mut ready = VecDeque::new();
         let pause = pause_with_waiting_message(&handles).await;
-        handles.dispatch = Arc::new(|_, _| {
+        handles.dispatch = Arc::new(|_, _, _| {
             Box::pin(async {
                 Err(tellm_core::ProviderError::Refusal("can't answer".into()).into())
             })
@@ -11997,7 +12073,7 @@ mod tests {
         let mut ready = VecDeque::new();
         let pause = pause_with_waiting_message(&handles).await;
         let rooms = handles.rooms.clone();
-        handles.dispatch = Arc::new(move |_, _| {
+        handles.dispatch = Arc::new(move |_, _, _| {
             let rooms = rooms.clone();
             Box::pin(async move {
                 rooms.lock().await.reset_all_history();
@@ -12224,7 +12300,7 @@ mod tests {
         let sent: SentRequests = Arc::default();
         let replies = Arc::new(StdMutex::new(main_replies.into_iter()));
         let log = Arc::clone(&sent);
-        handles.dispatch = Arc::new(move |model: ModelConfig, request: ChatRequest| {
+        handles.dispatch = Arc::new(move |model: ModelConfig, request: ChatRequest, _| {
             log.lock()
                 .unwrap()
                 .push((model.model_name.clone(), request.clone()));
@@ -12466,7 +12542,7 @@ mod tests {
         let dispatch_barrier_clone = Arc::clone(&dispatch_barrier);
         let base_dispatch = handles.dispatch.clone();
         let first_old = Arc::new(AtomicBool::new(true));
-        handles.dispatch = Arc::new(move |model, request| {
+        handles.dispatch = Arc::new(move |model, request, reset| {
             let is_old = request
                 .input
                 .iter()
@@ -12478,7 +12554,7 @@ mod tests {
                 if block {
                     barrier.arrive_and_wait().await;
                 }
-                base(model, request).await
+                base(model, request, reset).await
             })
         });
 
@@ -12559,12 +12635,12 @@ mod tests {
         let dispatch_barrier = TestBarrier::new();
         let dispatch_barrier_clone = Arc::clone(&dispatch_barrier);
         let base_dispatch = handles.dispatch.clone();
-        handles.dispatch = Arc::new(move |model, request| {
+        handles.dispatch = Arc::new(move |model, request, reset| {
             let barrier = Arc::clone(&dispatch_barrier_clone);
             let base = base_dispatch.clone();
             Box::pin(async move {
                 barrier.arrive_and_wait().await;
-                base(model, request).await
+                base(model, request, reset).await
             })
         });
 
@@ -12635,7 +12711,7 @@ mod tests {
         let aborted_clone = Arc::clone(&aborted_flag);
         let dispatched = Arc::new(StdMutex::new(Vec::<String>::new()));
         let dispatched_clone = Arc::clone(&dispatched);
-        handles.dispatch = Arc::new(move |_, request| {
+        handles.dispatch = Arc::new(move |_, request, _| {
             let text = request
                 .input
                 .iter()
@@ -12713,7 +12789,7 @@ mod tests {
 
         let gate = Arc::new(StdMutex::new(None::<Arc<TestBarrier>>));
         let gate_clone = Arc::clone(&gate);
-        handles.dispatch = Arc::new(move |_, request| {
+        handles.dispatch = Arc::new(move |_, request, _| {
             let asked = request
                 .input
                 .iter()
@@ -12862,7 +12938,7 @@ mod tests {
         let mut handles = mock_handles(&telegram, &provider);
         let dispatches = Arc::new(AtomicU64::new(0));
         let dispatches_clone = Arc::clone(&dispatches);
-        handles.dispatch = Arc::new(move |_, _| {
+        handles.dispatch = Arc::new(move |_, _, _| {
             dispatches_clone.fetch_add(1, Ordering::AcqRel);
             Box::pin(async {
                 Ok(ChatResponse {
@@ -12931,7 +13007,7 @@ mod tests {
         let mut handles = mock_handles(&telegram, &provider);
         let dispatches = Arc::new(AtomicU64::new(0));
         let dispatches_clone = Arc::clone(&dispatches);
-        handles.dispatch = Arc::new(move |_, _| {
+        handles.dispatch = Arc::new(move |_, _, _| {
             dispatches_clone.fetch_add(1, Ordering::AcqRel);
             Box::pin(async {
                 Ok(ChatResponse {
@@ -13584,13 +13660,14 @@ mod tests {
     fn dummy_key_provider_dispatcher() -> Dispatcher {
         use tellm_core::Provider;
 
-        Arc::new(|model, request| {
+        Arc::new(|model, request, reset| {
             Box::pin(async move {
                 match model.wire_format {
                     WireFormat::Anthropic => tellm_anthropic::Anthropic::new(
                         "dummy-anthropic-key",
                         model.base_url.clone(),
                     )
+                    .with_request_guard(move || matches!(reset.has_changed(), Ok(false)))
                     .with_max_effort(model.max_effort.clone())
                     .with_off_effort(model.off_effort.clone())
                     .with_max_tokens(model.max_output_tokens)

@@ -438,6 +438,9 @@ pub mod research {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
+    /// The caller withdrew the turn before the next request went out.
+    #[error("request cancelled")]
+    Cancelled,
     /// Shown with its causes (see [`http_error_text`]), so a timeout and a
     /// dropped connection read differently in the log and the chat.
     #[error("http error: {}", http_error_text(.0))]

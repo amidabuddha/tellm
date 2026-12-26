@@ -320,7 +320,11 @@ Notes:
   continuing the request with the paused assistant message appended; return all
   assistant messages from the loop in `turn_items` so opaque history remains
   replayable. A request with a `max_requests` stops there with an error; a
-  summary sets it (§ Summaries).
+  summary sets it (§ Summaries). The runtime subscribes to terminal resets
+  before checking the turn's generation. The client checks that subscription
+  before each HTTP send, including continuations on the research model.
+  Cancellation preserves the usage already returned to the client and
+  never charges the reset conversation.
 - Handle Anthropic `stop_reason: max_tokens` (checked 2026-11-16 against
   platform.claude.com, stop reasons and the Claude Fable 5.2 migration
   guide): thinking counts toward the limit, so a reply can stop mid-answer or
