@@ -249,10 +249,9 @@ pub(crate) fn content_part(
         .filter(|name| !name.is_empty());
     let declared = file.mime_type.as_deref().or(kind.usual_type());
     let mut media_type = media_type(name.as_deref(), declared);
-    // Where the first bytes tell, they count: word processors also save RTF
-    // under a `.doc` name, and a picture from the web is often a WebP that is
-    // called `.jpg`.
-    if bytes.starts_with(b"{\\rtf") {
+    // Word processors also save RTF under a .doc name. But a text file
+    // can start with the same literal markup, for instance in sample code.
+    if !is_text_type(&media_type) && bytes.starts_with(b"{\\rtf") {
         media_type = RTF.to_string();
     } else if let Some(picture) = picture_type(&bytes) {
         media_type = picture.to_string();
@@ -654,12 +653,29 @@ mod tests {
     }
 
     #[test]
+    fn an_rtf_prefix_in_a_text_or_source_file_is_literal_text() {
+        let contents = r"{\rtf1 example}";
+        for name in ["notes.txt", "notes.md", "main.rs", "main.py"] {
+            assert_eq!(
+                text_of(name, contents.as_bytes()),
+                format!("File {name}:\n\n{contents}")
+            );
+        }
+    }
+
+    #[test]
     fn pdf_rtf_and_pictures_stay_files_even_when_they_hold_plain_text() {
         for (name, mime_type, bytes, expected) in [
             (Some("a.pdf"), None, "%PDF-1.4", PDF),
             (None, Some("application/pdf"), "%PDF-1.4", PDF),
             (Some("a.rtf"), Some("text/rtf"), "{\\rtf1 hi}", RTF),
             (Some("old.doc"), None, "{\\rtf1 hi}", RTF),
+            (
+                Some("blob"),
+                Some("application/octet-stream"),
+                "{\\rtf1 hi}",
+                RTF,
+            ),
         ] {
             match content_part(Kind::Document, &file(name, mime_type), bytes.into()).unwrap() {
                 ContentPart::Document {

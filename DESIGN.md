@@ -580,8 +580,9 @@ Notes:
     leaves in one. They show as `�`, which the heading says too.
   - A file that says it is text but can't be read fails the turn before any
     request, naming the file.
-  - RTF stays a file: as text it would bill its markup and its pictures,
-    which it writes out as digits.
+  - RTF stays a file even under a Word document name, since sending it
+    as text would bill its markup and embedded pictures. An explicit
+    text or source file keeps its literal RTF markup as text.
 - **Images.** Telegram photos always arrive as JPEG. An image sent as a file
   gets its type from its first bytes, since the sender's client may name
   another one or none; the type it names counts only for a kind tellm doesn't
