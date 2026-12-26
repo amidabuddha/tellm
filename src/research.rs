@@ -94,14 +94,10 @@ pub(crate) struct Limits {
     /// Requests to the room's model; a model still calling research at the
     /// last one fails the turn.
     pub(crate) main_requests: usize,
-    /// Whether going on with a reply that its provider paused counts as one
-    /// of them too.
-    pub(crate) counts_pauses: bool,
     pub(crate) refusal: &'static str,
-    /// Whether the reply gets a line listing its sources (see
-    /// [`with_sources`]). A summary's text becomes the new chat's start, so
-    /// it stays the model's own.
-    pub(crate) lists_sources: bool,
+    /// A summary counts paused continuations against its request limit and
+    /// keeps only the final answer as notes, without an added source list.
+    is_summary: bool,
 }
 
 impl Limits {
@@ -109,9 +105,8 @@ impl Limits {
     pub(crate) const MESSAGE: Self = Self {
         calls: MAX_CALLS_PER_MESSAGE,
         main_requests: 5,
-        counts_pauses: false,
         refusal: LIMIT_REACHED,
-        lists_sources: true,
+        is_summary: false,
     };
     /// A summary request declares the function too, so its tool list (and
     /// with it the cached prefix) is the conversation's, but it never
@@ -122,9 +117,8 @@ impl Limits {
         Self {
             calls: 0,
             main_requests: requests_left,
-            counts_pauses: true,
             refusal: NOT_WHILE_SUMMARIZING,
-            lists_sources: false,
+            is_summary: true,
         }
     }
 }
@@ -193,7 +187,7 @@ where
     let today = console::local_date(SystemTime::now());
 
     for sent in 0..limits.main_requests {
-        let taken = if limits.counts_pauses {
+        let taken = if limits.is_summary {
             answered.len()
         } else {
             sent
@@ -209,7 +203,7 @@ where
         let input = std::mem::take(&mut request.input);
         let sent = ChatRequest {
             input,
-            max_requests: limits.counts_pauses.then(|| limits.main_requests - taken),
+            max_requests: limits.is_summary.then(|| limits.main_requests - taken),
             ..request.clone()
         };
         let response = match dispatch(main.clone(), sent).await {
@@ -222,7 +216,11 @@ where
             own_search_sources(main.wire_format, &response),
         );
         turn_items.extend(shared(response.turn_items));
-        if !response.text.trim().is_empty() {
+        // A preamble to a refused tool call cannot stand in for missing
+        // notes. Keep the request's usage and items either way.
+        if (!limits.is_summary || response.research_calls.is_empty())
+            && !response.text.trim().is_empty()
+        {
             texts.push(response.text);
         }
         images.extend(response.images);
@@ -234,10 +232,10 @@ where
             let text = texts.join("\n\n");
             return Ok(Some(Researched {
                 response: ChatResponse {
-                    text: if limits.lists_sources {
-                        with_sources(text, &sources)
-                    } else {
+                    text: if limits.is_summary {
                         text
+                    } else {
+                        with_sources(text, &sources)
                     },
                     images,
                     turn_items: turn_items.into_iter().map(Arc::unwrap_or_clone).collect(),

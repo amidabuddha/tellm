@@ -12231,12 +12231,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_empty_answer_after_a_refused_research_call_keeps_the_chat_and_counts_both_requests()
+    {
+        let telegram = telegram_mock();
+        let (handles, sent) = research_handles(
+            &telegram,
+            vec![
+                main_reply(
+                    "Let me check the prices first.",
+                    serde_json::json!({"round": 0}),
+                    1_000,
+                    20,
+                    &["prices"],
+                ),
+                main_reply(" ", serde_json::json!({"round": 1}), 1_100, 10, &[]),
+            ],
+        )
+        .await;
+        let history = compat_turn("I move in May.", "Understood.");
+        handles
+            .rooms
+            .lock()
+            .await
+            .get_or_default(42)
+            .append_turn(WireFormat::Responses, history);
+        let end = summarize(&handles, &AtomicBool::new(false)).await;
+        assert_eq!(end, SummaryEnd::Failed);
+        assert_eq!(sent.lock().unwrap().len(), 2);
+        let rooms = handles.rooms.lock().await;
+        let room = rooms.get(42).unwrap();
+        assert_eq!(questions(&room.history), ["I move in May."]);
+        assert_eq!(room.summary, None);
+        assert_eq!(
+            (room.cost.input_tokens, room.cost.output_tokens),
+            (2_100, 30)
+        );
+    }
+
+    #[tokio::test]
     async fn a_summary_in_a_research_room_never_reaches_the_research_model() {
         let telegram = telegram_mock();
         let (handles, sent) = research_handles(
             &telegram,
             vec![
-                main_reply("", serde_json::json!({"round": 0}), 1_000, 10, &["x"]),
+                main_reply(
+                    "Checking.",
+                    serde_json::json!({"round": 0}),
+                    1_000,
+                    10,
+                    &["x"],
+                ),
                 main_reply("- Notes.", serde_json::json!({"round": 1}), 1_100, 20, &[]),
             ],
         )

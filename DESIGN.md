@@ -953,6 +953,8 @@ calls a billing API and never fetches prices.
   `incomplete` (cut off before finishing on any wire format) — leaves the
   conversation as it was and tells the user so, without making extra provider
   calls or storing a local cutoff notice as the next conversation's summary.
+  After a refused research call, only the final answer can supply notes.
+  Introductory text before the call never substitutes for an empty answer.
   What it cost joins the total. Both the incomplete-summary notice and the
   generic summary failure notice (which preserves the provider diagnostic)
   explain that running `/summary` again sends a new request that may incur
