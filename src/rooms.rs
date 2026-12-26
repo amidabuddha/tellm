@@ -555,6 +555,9 @@ impl RoomState {
         let index = self.without_room(window)?;
         let mut rest = self.clone();
         rest.plan_summary(self.kept_by_summary());
+        if index >= rest.turns_to_summarize() {
+            return None;
+        }
         if index > 0 {
             rest.condense(index, String::new());
         }
@@ -1382,6 +1385,27 @@ mod tests {
         let mut summarized = room(&[Some(990_000)]);
         summarized.summary = Some("Notes.".to_string());
         assert!(summarized.can_be_summarized(window));
+    }
+
+    #[test]
+    fn a_partial_summary_never_names_a_kept_exchange_as_left_out() {
+        let mut room = room_with_turns(
+            WireFormat::Compat,
+            [(10, Some(16_000)), (10, Some(17_000)), (10, Some(22_000))],
+        );
+        room.name_turn(
+            2,
+            Asked {
+                message_id: 3,
+                name: "Kept".to_string(),
+            },
+        );
+        room.plan_summary(room.kept_by_summary());
+        room.condense(1, "Notes.".to_string());
+        let smaller = Some(Window::cutting(4_096));
+        assert_eq!(room.turns_to_summarize(), 1);
+        assert_eq!(room.without_room(smaller), Some(1));
+        assert!(room.left_out_by_summary(smaller).is_none());
     }
 
     #[test]
