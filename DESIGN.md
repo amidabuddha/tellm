@@ -1229,8 +1229,9 @@ since a failed turn is rolled back.
   core.telegram.org/bots/api#getfile). Declared oversize files are rejected
   before download; unknown-length bodies are read incrementally and stopped at
   the same limit. One item of an album that can't be sent stops the whole
-  album, so nothing is left out unsaid. When the caption is a command, the
-  command runs and the chat is told that the file was not used.
+  album, so nothing is left out unsaid. A command in a caption skips the
+  file. The chat gets a notice about the unused file unless the command
+  was rejected or requested shutdown.
 - A reply carries the message it replies to, in every kind of chat and mode:
   that message's text or caption, each line after `> `, under a heading that
   says whose it is ("Replying to your earlier message:" for the bot's,

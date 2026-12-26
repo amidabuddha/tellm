@@ -2370,8 +2370,12 @@ async fn handle_allowed_message(
             Route::Command(action) => {
                 log_update_route(&message, UpdateKind::Message, UpdateRoute::Command);
                 let asked_in = Some(message.message_id);
+                let mention_file = !matches!(
+                    action,
+                    CommandAction::Reject { .. } | CommandAction::Shutdown
+                ) && model_turn::has_any_attachment(&message);
                 let handled = handle_command(chat_id, action, asked_in, handles, cancelled).await;
-                if model_turn::has_any_attachment(&message) {
+                if mention_file {
                     notify(chat_id, handles, cancelled, COMMAND_WITH_FILE_NOTICE).await;
                 }
                 if worker_can_reply(chat_id, handles, cancelled).await {
@@ -7166,6 +7170,37 @@ mod tests {
             assert_eq!(last.contains("was not used"), about_the_file, "{last}");
         }
         assert!(provider.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rejected_caption_or_shutdown_has_no_follow_up_about_the_file() {
+        let telegram = telegram_mock();
+        let provider = MockHttpServer::start(vec![]);
+        let mut handles = group_handles(&telegram, &provider, false).await;
+        let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
+        handles.shutdown_tx = shutdown_tx;
+        for from in [8, 7] {
+            let mut message = group_message(from, "");
+            message.text = None;
+            message.caption = Some("/shutdown".to_string());
+            message.document = file_message("notes.txt", Some("text/plain"), "").document;
+            handle_allowed_message(GROUP, message, &handles, &AtomicBool::new(false))
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            shutdown_rx.try_recv(),
+            Ok(ShutdownReason::Telegram)
+        ));
+        assert_eq!(
+            sent_texts(&telegram),
+            [
+                format_reject(CommandReject::SharedGroupOwnerOnly),
+                "Shutting down.".to_string(),
+            ]
+        );
+        assert!(provider.requests().is_empty());
+        assert!(request_bodies(&telegram, "getFile").is_empty());
     }
 
     #[tokio::test]
