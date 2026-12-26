@@ -1603,7 +1603,11 @@ itself.
   too" (`/group shared`); until an owner chooses, it is shared. `/group` in
   a group shows the same buttons, the current choice checked. The room's
   conversation is kept when the marking changes: a shared group neither
-  reads nor writes it.
+  reads nor writes it. A private full-chat or plan-limit pause stays with
+  that conversation. While shared, the group answers addressed messages
+  independently, never queues them behind the private message, and suspends
+  plan retries. Returning to private resumes the pause. A model change
+  while shared drops the private queue with the old conversation.
 - Addressed messages only: a message goes to the model only when its text or
   any caption mentions the bot (`@username` as a whole word, ignoring ASCII
   case, as Telegram compares usernames; checked 2026-11-28 against
@@ -1628,8 +1632,9 @@ itself.
   else gets a refusal. An unknown command is ignored rather than refused,
   since it is most likely another bot's. Owners' commands work as anywhere
   else, except that `/mode` shows message mode and refuses changes, `/new
-  summary` is refused (a summary of the room's earlier conversation would be
-  posted for everyone), and `/memory`, `/remember` and `/forget` are refused
+  summary` and `/new answer` are refused (they could post the earlier
+  conversation or answer a private message for everyone), and `/memory`,
+  `/remember` and `/forget` are refused
   so facts are never listed or echoed where others read them.
 - Joins in a private group: Telegram sends bots service messages whatever
   their privacy mode (checked 2026-11-28 against

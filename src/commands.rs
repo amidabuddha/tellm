@@ -387,9 +387,15 @@ pub fn pair_code<'a>(text: &'a str, bot_username: Option<&str>) -> Option<&'a st
 fn route_new(args: &str, shared: bool) -> CommandAction {
     match first_arg(args) {
         None => CommandAction::ResetHistory,
-        Some(value) if value.eq_ignore_ascii_case("summary") && shared => CommandAction::Reject {
-            reason: CommandReject::StandaloneInSharedGroup,
-        },
+        Some(value)
+            if shared
+                && (value.eq_ignore_ascii_case("summary")
+                    || value.eq_ignore_ascii_case("answer")) =>
+        {
+            CommandAction::Reject {
+                reason: CommandReject::StandaloneInSharedGroup,
+            }
+        }
         Some(value) if value.eq_ignore_ascii_case("summary") => CommandAction::SummarizeChat,
         Some(value) if value.eq_ignore_ascii_case("answer") => CommandAction::AnswerInNewChat,
         Some(value) => CommandAction::Reject {
@@ -1895,6 +1901,7 @@ mod tests {
             "/mode chat",
             "/mode message",
             "/new summary",
+            "/new answer",
             "/summary",
             "/summary later",
         ] {

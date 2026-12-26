@@ -1624,12 +1624,22 @@ fn spawn_chat_worker(
             {
                 break;
             }
+            // Only this worker changes the group's marking. While shared,
+            // neither run the private retry timer nor add to its queue.
+            let shared = if pause.is_some() && chat_id < 0 {
+                let config = handles.config.lock().await;
+                groups::chat_kind(&config, chat_id) == ChatKind::SharedGroup
+            } else {
+                false
+            };
             let message = if let Some(message) = ready.pop_front() {
                 message
             } else {
                 // A paused chat waits for its next try, or for the user,
                 // instead of idling out.
-                let next_try = pause.as_ref().map(Pause::next_try);
+                let next_try = pause
+                    .as_ref()
+                    .map(|paused| if shared { None } else { paused.next_try() });
                 let received = match (read_ahead.take(), next_try) {
                     (Some(message), _) => Ok(Some(message)),
                     (None, Some(None)) => Ok(worker_inbox.recv().await),
@@ -1705,6 +1715,7 @@ fn spawn_chat_worker(
                     reconcile_pause(chat_id, paused, &origin, &worker_cancelled, &mut ready).await;
             }
             if let Some(paused) = pause.as_mut()
+                && !shared
                 && !pause::runs_while_paused(&message, handles.bot())
             {
                 let handles = handles.for_message(&message);
@@ -1816,13 +1827,14 @@ async fn notify(chat_id: i64, handles: &RuntimeHandles, cancelled: &AtomicBool, 
 
 /// The room's model and conversation, which a pause compares with the ones
 /// it stopped in.
-async fn room_conversation(chat_id: i64, handles: &RuntimeHandles) -> (String, u64) {
+async fn room_conversation(chat_id: i64, handles: &RuntimeHandles) -> (String, u64, ChatKind) {
     let config = handles.config.lock().await;
     let mut rooms = handles.rooms.lock().await;
     let room = rooms.get_or_default(chat_id);
     (
         selected_model_key(&config, room, chat_id),
         room.conversation(),
+        groups::chat_kind(&config, chat_id),
     )
 }
 
@@ -1909,7 +1921,7 @@ async fn pause_or_report(
         notify(chat_id, handles, cancelled, &reply).await;
         return None;
     }
-    let (model_key, conversation) = room_conversation(chat_id, handles).await;
+    let (model_key, conversation, _) = room_conversation(chat_id, handles).await;
     if failed.conversation != conversation {
         return None;
     }
@@ -2110,8 +2122,14 @@ async fn reconcile_pause(
     cancelled: &AtomicBool,
     ready: &mut VecDeque<IncomingMessage>,
 ) -> Option<Pause> {
-    let (model_key, conversation) = room_conversation(chat_id, handles).await;
+    let (model_key, conversation, kind) = room_conversation(chat_id, handles).await;
     if model_key != paused.model_key {
+        if kind == ChatKind::SharedGroup {
+            // A model switch resets the room. Never replay a private
+            // message as a standalone question in a shared group.
+            notify(chat_id, handles, cancelled, &paused.reset_notice()).await;
+            return None;
+        }
         let notice = paused.switched_notice(&model_key);
         notify(chat_id, handles, cancelled, &notice).await;
         let others_follow = paused.is_for_full_chat();
@@ -6637,6 +6655,61 @@ mod tests {
         sender.id = from;
         sender.first_name = if from == 99 { "tellm" } else { "Ivo" }.to_string();
         message
+    }
+
+    #[tokio::test]
+    async fn a_shared_group_never_queues_messages_behind_a_private_pause() {
+        let telegram = telegram_mock_with_offer_ids(30);
+        let provider = MockHttpServer::start(vec![]);
+        let mut handles = group_handles(&telegram, &provider, true).await;
+        let (script, sent) = scripted_handles(
+            &telegram,
+            vec![
+                Err(too_long()),
+                model_answer("Standalone", 100, 5),
+                model_answer("Private", 110, 5),
+            ],
+        );
+        handles.dispatch = script.dispatch;
+        handles
+            .rooms
+            .lock()
+            .await
+            .get_or_default(GROUP)
+            .append_turn(
+                WireFormat::Compat,
+                compat_turn("First question", "First answer"),
+            );
+        let worker = spawn_chat_worker(GROUP, handles, None, vec![], None);
+        let send = |id, from, text| {
+            let mut message = group_message(from, text);
+            message.message_id = id;
+            worker.inbox.try_enqueue(message).ok().unwrap();
+        };
+        send(10, 7, "Full chat");
+        send(11, 7, "Private follow-up");
+        send(12, 7, "/group shared");
+        send(13, 8, "Anyone free tonight?");
+        send(14, 8, "@tellm_bot which option?");
+        send(15, 7, "/group private");
+        send(16, 7, "/summary later");
+        send(17, 7, "/id");
+        timeout(Duration::from_secs(3), async {
+            while !sent_texts(&telegram).contains(&chat_id_reply(GROUP)) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the worker processed the queue");
+        worker.handle.abort();
+        assert_eq!(
+            requests(&sent),
+            [
+                "First question > Full chat",
+                " > which option?",
+                "First question > Private follow-up",
+            ]
+        );
     }
 
     #[tokio::test]
