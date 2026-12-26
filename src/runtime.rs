@@ -106,9 +106,9 @@ struct RuntimeHandles {
     /// mock providers in tests.
     dispatch: Dispatcher,
     window: WindowLookup,
-    /// Whether the chat holds a message that it has no room for: what the
-    /// buttons under that question then mean, and why the answer quotes it.
-    message_waits: bool,
+    /// The conversation a full chat's waiting message belongs to. Bind
+    /// both the choice and the replay to it across Telegram round trips.
+    waiting_conversation: Option<u64>,
     /// Reads and writes secrets through the secret facade (mockable in tests).
     secrets: RuntimeSecrets,
     /// Monotonic counter incremented under the `rooms` lock on terminal
@@ -820,7 +820,7 @@ impl Runtime {
             dispatch: provider_dispatcher(),
             window: window_lookup(),
             secrets: RuntimeSecrets::default(),
-            message_waits: false,
+            waiting_conversation: None,
             reset_epoch: Arc::new(tokio::sync::watch::channel(0).0),
             #[cfg(test)]
             worker_hooks: Arc::default(),
@@ -1775,7 +1775,9 @@ enum MessageOutcome {
     Failed(FailedTurn),
     Summarized(SummaryEnd),
     /// The message that waits in a full chat comes next, in a new one.
-    AnswerWaiting,
+    AnswerWaiting {
+        conversation: u64,
+    },
     /// That message isn't to be answered.
     DropWaiting,
 }
@@ -1851,7 +1853,10 @@ async fn process_message(
     ready: &mut VecDeque<IncomingMessage>,
 ) -> Option<Pause> {
     let mut asked_in = handles.for_message(&message);
-    asked_in.message_waits = pause.as_ref().is_some_and(Pause::is_for_full_chat);
+    asked_in.waiting_conversation = pause
+        .as_ref()
+        .filter(|paused| paused.is_for_full_chat())
+        .map(|paused| paused.conversation);
     let could_choose = has_open_question(chat_id, handles).await;
     let outcome = handle_worker_message(chat_id, message.clone(), &asked_in, cancelled).await;
     match (outcome, pause) {
@@ -1859,15 +1864,20 @@ async fn process_message(
             pause_or_report(chat_id, message, ready, failed, &asked_in, cancelled).await
         }
         (_, None) => None,
-        (MessageOutcome::AnswerWaiting, Some(paused)) => {
-            answer_waiting(chat_id, paused, 0, handles, cancelled, ready).await
-        }
-        (outcome, Some(paused)) => {
+        (outcome, Some(mut paused)) => {
+            if let MessageOutcome::AnswerWaiting { conversation } = outcome {
+                // Only the reset requested by this choice carries the queue
+                // across. A later terminal reset still retires it.
+                paused.conversation = conversation;
+            }
             let paused = reconcile_pause(chat_id, paused, &asked_in, cancelled, ready).await?;
             if !paused.is_for_full_chat() {
                 return Some(paused);
             }
             match outcome {
+                MessageOutcome::AnswerWaiting { .. } => {
+                    return answer_waiting(chat_id, paused, 0, handles, cancelled, ready).await;
+                }
                 MessageOutcome::Summarized(SummaryEnd::MadeRoom { requests_left }) => {
                     return answer_waiting(
                         chat_id,
@@ -2067,7 +2077,7 @@ async fn answer_waiting(
     ready: &mut VecDeque<IncomingMessage>,
 ) -> Option<Pause> {
     let mut origin = handles.for_message(&paused.stopped);
-    origin.message_waits = true;
+    origin.waiting_conversation = Some(paused.conversation);
     loop {
         let message = paused.stopped.clone();
         let failed = match handle_worker_message(chat_id, message, &origin, cancelled).await {
@@ -2722,10 +2732,12 @@ async fn handle_command(
             start_over(chat_id, handles).await;
             send_command_reply(handles, chat_id, STARTED_OVER).await
         }
-        CommandAction::AnswerInNewChat if handles.message_waits => {
-            start_over(chat_id, handles).await;
+        CommandAction::AnswerInNewChat if handles.waiting_conversation.is_some() => {
+            let Some(conversation) = start_over(chat_id, handles).await else {
+                return Ok(MessageOutcome::Superseded);
+            };
             send_best_effort(handles, chat_id, STARTED_OVER).await;
-            return Ok(MessageOutcome::AnswerWaiting);
+            return Ok(MessageOutcome::AnswerWaiting { conversation });
         }
         CommandAction::AnswerInNewChat => {
             send_command_reply(handles, chat_id, summary::NOTHING_WAITS).await
@@ -2742,7 +2754,7 @@ async fn handle_command(
                 .await
                 .get_or_default(chat_id)
                 .summary_offer = SummaryOffer::Closed;
-            if handles.message_waits {
+            if handles.waiting_conversation.is_some() {
                 send_best_effort(handles, chat_id, summary::NOT_SENT).await;
                 return Ok(MessageOutcome::DropWaiting);
             }
@@ -3218,9 +3230,17 @@ async fn handle_command(
 
 const STARTED_OVER: &str = "Started a new chat.";
 
-async fn start_over(chat_id: i64, handles: &RuntimeHandles) {
+async fn start_over(chat_id: i64, handles: &RuntimeHandles) -> Option<u64> {
     let mut rooms = handles.rooms.lock().await;
-    rooms.get_or_default(chat_id).reset_history();
+    let room = rooms.get_or_default(chat_id);
+    if handles
+        .waiting_conversation
+        .is_some_and(|id| id != room.conversation())
+    {
+        return None;
+    }
+    room.reset_history();
+    Some(room.conversation())
 }
 
 /// What decides a room's command list for one viewer.
@@ -3398,7 +3418,12 @@ async fn run_model_turn(
         return Ok(MessageOutcome::Superseded);
     }
     let mut prepared = match kind {
-        TurnKind::Conversation => build_chat_request(chat_id, input, handles).await?,
+        TurnKind::Conversation => {
+            let Some(request) = build_chat_request(chat_id, input, handles).await? else {
+                return Ok(MessageOutcome::Superseded);
+            };
+            request
+        }
         TurnKind::Standalone => build_standalone_request(chat_id, input, handles).await?,
     };
     for notice in [&prepared.reset_notice, &prepared.memory_notice]
@@ -3501,7 +3526,8 @@ async fn run_model_turn(
                     let quote = match kind {
                         TurnKind::Standalone => true,
                         TurnKind::Conversation => {
-                            handles.message_waits || messages_waiting(handles, chat_id)
+                            handles.waiting_conversation.is_some()
+                                || messages_waiting(handles, chat_id)
                         }
                     };
                     let target = if quote {
@@ -4049,7 +4075,9 @@ async fn summarize_part(
     let input = vec![ContentPart::Text {
         text: summary::SUMMARY_REQUEST.to_string(),
     }];
-    let mut prepared = build_chat_request(chat_id, input, handles).await?;
+    let Some(mut prepared) = build_chat_request(chat_id, input, handles).await? else {
+        return Ok(SummaryPart::Superseded);
+    };
     if prepared.rollback.is_some() {
         // Preparing the request took the history out for the new wire format.
         // The next ordinary turn announces that reset.
@@ -4165,7 +4193,7 @@ async fn build_chat_request(
     chat_id: i64,
     input: Vec<ContentPart>,
     handles: &RuntimeHandles,
-) -> Result<PreparedChatRequest, String> {
+) -> Result<Option<PreparedChatRequest>, String> {
     if !chat_is_allowed(chat_id, handles).await {
         return Err("chat access was revoked".to_string());
     }
@@ -4179,6 +4207,14 @@ async fn build_chat_request(
     let config = handles.config.lock().await;
     let mut rooms = handles.rooms.lock().await;
     let room = rooms.get_or_default(chat_id);
+    // A reset can also land during an attachment or memory read. Check
+    // under the same lock that captures the new turn's generation.
+    if handles
+        .waiting_conversation
+        .is_some_and(|id| id != room.conversation())
+    {
+        return Ok(None);
+    }
     let model_key = selected_model_key(&config, room, chat_id);
     let model_config = config
         .models
@@ -4188,13 +4224,13 @@ async fn build_chat_request(
     // Resolved before the turn begins: preparing it may already reset the
     // room's history for a new wire format, and nothing after that may fail.
     let researcher = model_turn::research_model_for(&config, &model_config)?;
-    Ok(model_turn::prepare_chat_request(
+    Ok(Some(model_turn::prepare_chat_request(
         room,
         model_config,
         researcher,
         input,
         fresh_memory,
-    ))
+    )))
 }
 
 /// A shared group's request: the room's model and settings, without its
@@ -5650,7 +5686,7 @@ mod tests {
             dispatch: provider_dispatcher(),
             window: window_lookup(),
             secrets: RuntimeSecrets::default(),
-            message_waits: false,
+            waiting_conversation: None,
             reset_epoch: Arc::new(tokio::sync::watch::channel(0).0),
             #[cfg(test)]
             worker_hooks: Arc::default(),
@@ -5738,7 +5774,7 @@ mod tests {
             dispatch: provider_dispatcher(),
             window: window_lookup(),
             secrets: RuntimeSecrets::default(),
-            message_waits: false,
+            waiting_conversation: None,
             reset_epoch: Arc::new(tokio::sync::watch::channel(0).0),
             #[cfg(test)]
             worker_hooks: Arc::default(),
@@ -5866,7 +5902,7 @@ mod tests {
             dispatch: provider_dispatcher(),
             window: window_lookup(),
             secrets: RuntimeSecrets::default(),
-            message_waits: false,
+            waiting_conversation: None,
             reset_epoch: Arc::new(tokio::sync::watch::channel(0).0),
             #[cfg(test)]
             worker_hooks: Arc::default(),
@@ -8981,7 +9017,7 @@ mod tests {
             dispatch: provider_dispatcher(),
             window: window_lookup(),
             secrets: RuntimeSecrets::default(),
-            message_waits: false,
+            waiting_conversation: None,
             reset_epoch: Arc::new(tokio::sync::watch::channel(0).0),
             #[cfg(test)]
             worker_hooks: Arc::default(),
@@ -11110,6 +11146,49 @@ mod tests {
         assert_eq!(texts[2], summary::NOTHING_WAITS);
         let rooms = handles.rooms.lock().await;
         assert_eq!(rooms.get(42).unwrap().turn_count(), 1, "the chat goes on");
+    }
+
+    #[tokio::test]
+    async fn a_terminal_reset_during_new_answer_retires_the_entire_queue() {
+        let (resume, wait) = std::sync::mpsc::channel();
+        let telegram = MockHttpServer::start_with(move |request| {
+            if request.path.ends_with("/sendRichMessage")
+                && shown_text(&request.json_body()) == STARTED_OVER
+            {
+                wait.recv_timeout(Duration::from_secs(3))
+                    .expect("terminal reset");
+            }
+            MockResponse::json(
+                200,
+                serde_json::json!({"ok":true,"result":{"message_id":30}}),
+            )
+        });
+        let (handles, sent, pause) =
+            hold_in_full_chat(&telegram, vec![Err(too_long())], NEARLY_FULL).await;
+        let mut ready = VecDeque::new();
+        let press = process(
+            &handles,
+            offer_press("/new answer"),
+            Some(pause),
+            &mut ready,
+        );
+        let reset = async {
+            timeout(Duration::from_secs(3), async {
+                while sent_texts(&telegram).is_empty() {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the new-chat notice is in flight");
+            assert_eq!(sent_texts(&telegram), [STARTED_OVER]);
+            handles.reset_all_histories().await;
+            resume.send(()).unwrap();
+        };
+        let (after, ()) = tokio::join!(press, reset);
+        assert!(after.is_none());
+        assert!(ready.is_empty());
+        assert_eq!(requests(&sent), ["q1 q2 q3 q4 > Will it fit?"]);
+        assert_eq!(handles.rooms.lock().await.get(42).unwrap().turn_count(), 0);
     }
 
     #[tokio::test]

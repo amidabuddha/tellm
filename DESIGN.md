@@ -993,7 +993,10 @@ since a failed turn is rolled back.
 - The question is a reply to the message, with a button for each choice.
   "Summarize and answer" runs `/summary` and sends the message again. "Answer
   in a new chat" runs `/new answer`, which starts over and sends it there.
-  "Don't send it" runs `/summary later`, which drops it. The question says how
+  "Don't send it" runs `/summary later`, which drops it. Only the new
+  conversation created by `/new answer` inherits the waiting messages.
+  A terminal reset during the choice or replay discards them.
+  The question says how
   many exchanges a summary would leave word for word, which one it has no room
   for as far as the measured sizes tell, and whether the model had already
   worked on the message, such as before a research call. If a summary can't
