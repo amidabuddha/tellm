@@ -128,6 +128,13 @@ pub struct ModelConfig {
     /// offer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary_tokens: Option<u64>,
+    /// Optional context window size in tokens for this model (DESIGN.md §
+    /// Summaries). Overrides tellm's built-in table for summary sizing and
+    /// full-chat refusal checks, so future or custom models work without a
+    /// code update. Must be greater than zero. On local Ollama, the live
+    /// loaded window from `/api/ps` still takes precedence when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
     /// The model's list prices, used to estimate what each reply cost from
     /// the token usage the provider reports. Prices change and are the
     /// user's to keep current; tellm never fetches them. When unset, the
@@ -520,6 +527,11 @@ impl Config {
                         "model \"{key}\": summary_tokens must be greater than zero"
                     ));
                 }
+            }
+            if model.context_window == Some(0) {
+                problems.push(format!(
+                    "model \"{key}\": context_window must be greater than zero"
+                ));
             }
             validate_request_fields(key, model, &mut problems);
 
@@ -1780,6 +1792,7 @@ mod tests {
             off_effort: None,
             max_output_tokens: None,
             summary_tokens: None,
+            context_window: None,
             price: None,
             researcher: None,
             request: BTreeMap::new(),
@@ -2980,6 +2993,76 @@ summary_tokens = 200000
             err.to_string().contains("summary_tokens"),
             "validation error should name summary_tokens: {err}"
         );
+    }
+
+    #[test]
+    fn context_window_roundtrips_and_must_be_positive() {
+        let valid_toml = r#"
+default_model = "future"
+
+[models.future]
+wire_format = "anthropic"
+model_name = "claude-fable-6"
+api_key_secret = "anthropic_api_key"
+context_window = 2000000
+
+[models.plan]
+wire_format = "responses"
+model_name = "gpt-6.3-astra"
+auth = "chatgpt"
+context_window = 400000
+
+[models.unset]
+wire_format = "compat"
+model_name = "local-model"
+base_url = "http://localhost:11434/v1"
+"#;
+        let (config, upgraded) = parse(valid_toml).unwrap();
+        assert!(!upgraded);
+        config.validate().unwrap();
+        assert_eq!(config.models["future"].context_window, Some(2_000_000));
+        assert_eq!(config.models["plan"].context_window, Some(400_000));
+        assert_eq!(config.models["unset"].context_window, None);
+        let serialized = toml::to_string_pretty(&config).unwrap();
+        assert!(
+            serialized.contains("context_window = 2000000"),
+            "{serialized}"
+        );
+        assert!(
+            serialized.contains("context_window = 400000"),
+            "{serialized}"
+        );
+        assert_eq!(
+            serialized.matches("context_window").count(),
+            2,
+            "{serialized}"
+        );
+
+        let negative_toml = r#"
+default_model = "m"
+
+[models.m]
+wire_format = "compat"
+model_name = "m"
+base_url = "http://localhost:11434/v1"
+context_window = -1
+"#;
+        assert!(parse(negative_toml).is_err());
+
+        let zero_toml = r#"
+default_model = "m"
+
+[models.m]
+wire_format = "compat"
+model_name = "m"
+base_url = "http://localhost:11434/v1"
+context_window = 0
+"#;
+        let (zero_cfg, _) = parse(zero_toml).unwrap();
+        let err = zero_cfg
+            .validate()
+            .expect_err("context_window = 0 must fail validation");
+        assert!(err.to_string().contains("context_window"), "{err}");
     }
 
     #[test]

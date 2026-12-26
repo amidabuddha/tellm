@@ -830,12 +830,15 @@ calls a billing API and never fetches prices.
   with the first notes in its system prompt; a turn too large for that room
   goes alone. No turn is sent in both.
 - `window.rs` lists the windows that providers document for their models, and
-  Ollama says which window it loaded a local model with (§ Configuration). For
-  other models, and on the ChatGPT plan, whose windows OpenAI doesn't
-  document, a request leaves nothing free until the provider has refused a
-  message as over the window (§ Unified parameter set). From then on the
-  conversation's last size stands in for the window, since the provider took
-  that much.
+  Ollama says which window it loaded a local model with (§ Configuration). A
+  model's optional positive `context_window` setting in `config.toml` overrides
+  the built-in table (so future or custom models work without a code update),
+  while local Ollama's live `/api/ps` measurement still takes precedence when
+  available. For models without a known or configured window, and on the
+  ChatGPT plan unless `context_window` is set, a request leaves nothing free
+  until the provider has refused a message as over the window (§ Unified
+  parameter set). From then on the conversation's last size stands in for the
+  window, since the provider took that much.
 - One turn can be too large for any summary: its measured size leaves less
   than 16,000 tokens (a 32nd of a window under 512,000, but at least 4,000, or
   a quarter of a small one) for the notes, or the provider turns it down on
@@ -1975,7 +1978,8 @@ only, so a restart drops a pause and what it held.
   `max_effort` and `off_effort`, when present, are each one whitespace-free
   token; `max_output_tokens`, when present, is positive and belongs to an
   Anthropic model; `summary_tokens`, when present, is positive and is not
-  set on a ChatGPT plan (`auth = "chatgpt"`) model; `[models.KEY.request]`,
+  set on a ChatGPT plan (`auth = "chatgpt"`) model; `context_window`, when
+  present, is positive; `[models.KEY.request]`,
   when non-empty, is not set on a ChatGPT plan model, contains only
   JSON-compatible values (no non-finite floats or TOML datetimes), and sets
   no tellm-reserved top-level or nested keys for its wire format; `price` rates and multipliers must be finite and

@@ -2464,6 +2464,7 @@ mod tests {
             off_effort: None,
             max_output_tokens: None,
             summary_tokens: None,
+            context_window: None,
             price: None,
             researcher: None,
             request: std::collections::BTreeMap::new(),

@@ -61,14 +61,23 @@ const DOCUMENTED: &[(&str, Window)] = &[
 ];
 
 /// The window of `model`: the one Ollama loaded a local model with, or else
-/// the documented one.
+/// the configured `context_window` override, or the documented one.
 pub(crate) async fn of(model: &ModelConfig, needs_vision: bool) -> Result<Option<Window>, String> {
-    match &model.base_url {
+    let loaded = match &model.base_url {
         Some(base_url) if model.wire_format == WireFormat::Compat && ollama::is_local(base_url) => {
-            ollama::loaded_window(base_url, &model.model_name, needs_vision).await
+            ollama::loaded_window(base_url, &model.model_name, needs_vision).await?
         }
-        _ => Ok(documented(model)),
-    }
+        _ => None,
+    };
+    Ok(loaded.or_else(|| configured_or_documented(model)))
+}
+
+/// The configured window override, or else the window documented for `model`.
+fn configured_or_documented(model: &ModelConfig) -> Option<Window> {
+    model
+        .context_window
+        .map(Window::shared)
+        .or_else(|| documented(model))
 }
 
 /// The window documented for `model`. OpenAI names none for its models on a
@@ -270,5 +279,29 @@ mod tests {
         let mut cloud = model("gemma4:31b-cloud");
         cloud.base_url = Some("http://localhost:11434/v1".to_string());
         assert_eq!(of(&cloud, false).await, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn configured_context_window_overrides_documented_and_covers_unknown_models() {
+        let mut unknown = model("future-lab-model");
+        unknown.context_window = Some(256_000);
+        assert_eq!(of(&unknown, false).await, Ok(Some(Window::shared(256_000))));
+
+        let mut override_known = model("claude-fable-5-2");
+        override_known.context_window = Some(2_000_000);
+        assert_eq!(
+            of(&override_known, false).await,
+            Ok(Some(Window::shared(2_000_000)))
+        );
+
+        let mut plan = model("gpt-6.3-astra");
+        plan.auth = ModelAuth::ChatGpt;
+        plan.context_window = Some(400_000);
+        assert_eq!(of(&plan, false).await, Ok(Some(Window::shared(400_000))));
+
+        let mut cloud = model("gemma4:31b-cloud");
+        cloud.base_url = Some("http://localhost:11434/v1".to_string());
+        cloud.context_window = Some(128_000);
+        assert_eq!(of(&cloud, false).await, Ok(Some(Window::shared(128_000))));
     }
 }

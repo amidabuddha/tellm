@@ -342,6 +342,11 @@ Model fields:
   window that `ollama ps` shows, because Ollama often allocates less than the
   model's maximum. The check runs after each reply, so it cannot guarantee
   that a large next message will fit.
+- **`context_window`** (optional, positive): the model's context window in
+  tokens, used to plan summary requests and interpret full-chat refusals.
+  Overrides tellm's built-in table when you add a newer or custom model to
+  `config.toml`. On local Ollama, the live window reported by `/api/ps` still
+  takes precedence when available.
 - **`researcher`** (`responses` and `anthropic`): the key of another model
   that does the web searches. See [Research model](#research-model).
 - **`[models.KEY.request]`** (optional; not used on `auth = "chatgpt"`):
