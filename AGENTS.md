@@ -38,15 +38,21 @@ These rules apply to every contributor — human, Claude, Codex, or otherwise.
   operations and stops after the push succeeds.
 - Commit locally as work progresses. Push only when the maintainer asks;
   when a milestone is done, ask once whether to push now or not yet.
-- `.github/workflows/release.yml` publishes a release when a version tag is
-  pushed. Bump the version and tag only for an explicitly requested release;
-  installing the local binary needs neither.
+- A workspace version bump marks the end of an iteration. Bump the version
+  only when the maintainer requests a bump or a release. Push a version
+  tag only for an explicitly requested release, since it triggers
+  `.github/workflows/release.yml` and publishes on GitHub.
 
-## Closure: install the binary and clean up
+## Finishing an iteration
 
-When a change is complete, close it out in this order:
+During an iteration, run the verification gate before every commit. Leave
+the installed binary in place and skip the local release build until the
+workspace version changes. This also applies to ordinary pushes.
 
-1. Run the Verification gate below and commit locally.
+When the iteration ends, follow these steps in order.
+
+1. Update the workspace version in `Cargo.toml` and `Cargo.lock`, run the
+   verification gate below, and commit the bump locally.
 2. Build the release binary, sign it on macOS, and replace the installed
    one atomically:
 
@@ -89,7 +95,11 @@ When a change is complete, close it out in this order:
    certificate, also check that `codesign -dv ~/.local/bin/tellm` shows a
    `TeamIdentifier` (not `not set`) and `codesign -d -r- ~/.local/bin/tellm`
    shows `identifier tellm and anchor apple generic`.
-4. Remove the build output with `cargo clean`. Keep `Cargo.lock`, source
+4. For a requested GitHub release, push the branch and wait for CI to pass
+   on the release commit before pushing its version tag. Wait for all
+   release builds and publication to succeed, then verify the release,
+   downloads and upgrade instructions on GitHub.
+5. Remove the build output with `cargo clean`. Keep `Cargo.lock`, source
    and configuration; secrets live in the keychain or the
    user's config directory, never in this repository.
 
