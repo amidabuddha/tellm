@@ -1904,8 +1904,9 @@ only, so a restart drops a pause and what it held.
   one by the free memory when it loads the model. So before each request tellm
   loads the model the documented way (`POST /api/generate` with only its
   name), which changes nothing when it is loaded already, and reads
-  `context_length` from `GET /api/ps`. A failed connection or a timeout fails
-  the turn; an error reply is left to the chat request, which reports it. A
+  `context_length` from `GET /api/ps`. A failed connection or timeout in
+  either step, or unreadable JSON in a successful lookup, fails the turn.
+  An HTTP error reply is left to the chat request, which reports it. A
   message isn't sent when the conversation's measured size plus the message
   (three bytes to a token, 768 tokens to a picture, which is Ollama's own
   count) leaves less room for the answer than a summary gets for its notes (§

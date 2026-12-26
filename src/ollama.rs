@@ -285,20 +285,35 @@ async fn window_at(server: &str, model: &str) -> Result<Option<Window>, String> 
     }
     loaded.bytes().await.map_err(loading)?;
 
-    let running = model_info_http().get(format!("{server}/api/ps"));
-    let running = match running.send().await {
-        Ok(running) => running.json::<Value>().await.ok(),
-        Err(_) => None,
-    };
-    let entry = running
-        .as_ref()
-        .and_then(|running| running["models"].as_array())
-        .and_then(|models| {
-            models.iter().find(|entry| {
-                let name = entry["model"].as_str().or(entry["name"].as_str());
-                name.is_some_and(|name| is_same_model(name, model))
-            })
-        });
+    running_window(server, model, MODEL_INFO_TIMEOUT).await
+}
+
+// Checked 2026-12-26 against docs.ollama.com/api/ps. A successful load
+// alone tells us nothing about the window. A timeout reading the list
+// must stop the turn just like a timeout loading the model.
+async fn running_window(
+    server: &str,
+    model: &str,
+    timeout: Duration,
+) -> Result<Option<Window>, String> {
+    let lookup =
+        |error| format!("local Ollama could not read the context window for {model:?}: {error}");
+    let running = model_info_http()
+        .get(format!("{server}/api/ps"))
+        .timeout(timeout)
+        .send()
+        .await
+        .map_err(lookup)?;
+    if !running.status().is_success() {
+        return Ok(None);
+    }
+    let running = running.json::<Value>().await.map_err(lookup)?;
+    let entry = running["models"].as_array().and_then(|models| {
+        models.iter().find(|entry| {
+            let name = entry["model"].as_str().or(entry["name"].as_str());
+            name.is_some_and(|name| is_same_model(name, model))
+        })
+    });
     let window = entry
         .filter(|entry| entry["details"]["format"] != "safetensors")
         .and_then(|entry| entry["context_length"].as_u64())
@@ -934,6 +949,41 @@ mod tests {
                 requests[0].json_body(),
                 serde_json::json!({ "model": "gemma4" })
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_or_stalled_window_lookup_stops_the_turn() {
+        let ollama = MockHttpServer::start(vec![
+            MockResponse::bytes(200, "application/json", b"{".to_vec())
+                .then_bytes(Duration::from_millis(500), b"}".to_vec()),
+        ]);
+        let result = running_window(ollama.base_url(), "gemma4", Duration::from_millis(100)).await;
+        assert!(
+            result
+                .unwrap_err()
+                .contains("could not read the context window")
+        );
+
+        for (status, fails) in [(200, true), (404, false)] {
+            let ollama = MockHttpServer::start(vec![
+                MockResponse::json(200, serde_json::json!({})),
+                MockResponse::bytes(status, "application/json", b"{".to_vec()),
+            ]);
+            let result = window_at(ollama.base_url(), "gemma4").await;
+            if fails {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .contains("could not read the context window")
+                );
+            } else {
+                assert_eq!(
+                    result,
+                    Ok(None),
+                    "a server error is left to the chat request"
+                );
+            }
         }
     }
 
