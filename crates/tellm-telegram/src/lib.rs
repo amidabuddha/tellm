@@ -1762,7 +1762,7 @@ fn is_content_refusal(error: &TelegramError) -> bool {
         "expression",
         "is unsupported",
     ];
-    const ACCESS: [&str; 16] = [
+    const ACCESS: [&str; 18] = [
         "forbidden",
         "restricted",
         "rights",
@@ -1775,7 +1775,11 @@ fn is_content_refusal(error: &TelegramError) -> bool {
         "user",
         "topic",
         "thread",
-        "repl",
+        // Client.cpp in tdlib/telegram-bot-api uses "message to be
+        // replied" (checked 2026-12-26). "repl" also matches "replace".
+        "reply",
+        "replied",
+        "replies",
         "business",
         "payment",
         "premium",

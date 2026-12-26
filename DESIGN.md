@@ -1391,7 +1391,8 @@ since a failed turn is rolled back.
   Bot API server also answers 400 for missing rights, closed topics and
   unknown chats (`fail_query_with_error` in Client.cpp of
   github.com/tdlib/telegram-bot-api, checked 2026-12-22), so a 400 that names
-  access, or nothing tellm knows, is final, like 401, 403, 409, rate limits,
+  access, a reply target, or nothing tellm knows, is final, like 401,
+  403, 409, rate limits,
   timeouts and 5xx. Choices
   (the model picker, a group's private or shared marking, the summary
   offer) and reply prompts fall back to plainer text only on explicit HTTP

@@ -463,6 +463,26 @@ async fn requests_after_a_refusal(code: i64, description: &str) -> Vec<String> {
     paths
 }
 
+#[tokio::test]
+async fn reply_targets_and_unrelated_words_with_the_same_prefix_are_distinct() {
+    // Synthetic descriptions containing a content marker as well as
+    // the ambiguous prefix. Only an actual reply target stops fallback.
+    for word in ["replace", "replicated"] {
+        let error = format!("Bad Request: invalid rich text block ({word})");
+        assert_eq!(
+            requests_after_a_refusal(400, &error).await,
+            ["sendRichMessage", "sendMessage"],
+        );
+    }
+    for target in ["reply", "message to be replied", "replies"] {
+        let error = format!("Bad Request: rich message unavailable for {target}");
+        assert_eq!(
+            requests_after_a_refusal(400, &error).await,
+            ["sendRichMessage"]
+        );
+    }
+}
+
 /// Refusals of the content, in the words of the Bot API server (Client.cpp
 /// and td's RichText.cpp and WebPageBlock.cpp) and of
 /// core.telegram.org/method/messages.sendMessage, checked 2026-12-22.
