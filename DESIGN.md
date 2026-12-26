@@ -987,7 +987,10 @@ since a failed turn is rolled back.
   any HTTP 400, 413 or 422 comes with the same question when the conversation
   takes at least half of the window. An eighth is enough when the message's
   text may take the rest, at three bytes to a token, or when it has a file;
-  with a file, so are 4 MiB of history. Twice `summary_tokens` stands in for a
+  with a file, so are 4 MiB of history. For this decision, turns after
+  the last measured size add one token per three stored bytes. The next
+  measurement covers them. This estimate does not change the size used
+  to check Ollama's window before sending. Twice `summary_tokens` stands in for a
   window that isn't known. A timeout, a dropped connection and any other status
   get the usual error reply.
 - A message is too large on its own when no conversation goes along, or when it

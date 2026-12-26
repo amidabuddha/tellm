@@ -369,9 +369,22 @@ impl RoomState {
 
     /// The stored turns' size in tokens up to the latest measurement, if any.
     pub fn measured_size(&self) -> Option<u64> {
-        let sizes = self.sizes();
-        let last = sizes.measured.checked_sub(1)?;
-        Some(sizes.after[last])
+        self.history_turns
+            .iter()
+            .rev()
+            .find_map(|turn| turn.size_after)
+    }
+
+    /// Bytes in exchanges after the last usable measurement. A later
+    /// measurement covers them, so they must then stop counting separately.
+    pub fn unmeasured_bytes(&self) -> usize {
+        self.history_turns
+            .iter()
+            .rev()
+            .take_while(|turn| turn.size_after.is_none())
+            .fold(0_usize, |total, turn| {
+                total.saturating_add(turn.approx_bytes)
+            })
     }
 
     /// Whether tellm should now offer to summarize the conversation into a

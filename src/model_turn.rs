@@ -32,6 +32,8 @@ pub(crate) struct PreparedChatRequest {
     /// The chat's size in tokens: that of its history as last measured, or
     /// about that of a summary's notes when they are all there is of it.
     pub(crate) chat_tokens: Option<u64>,
+    /// History beyond the measurement. Only used to interpret a refusal.
+    unmeasured_bytes: usize,
     /// How many words the role and the memory block have.
     pub(crate) prompt_words: u64,
     pub(crate) history_bytes: usize,
@@ -72,7 +74,10 @@ impl PreparedChatRequest {
         if alone || only_notes && self.chat_tokens.is_none() {
             return ChatShare::None;
         }
-        let chat = self.chat_tokens.unwrap_or(self.history_bytes as u64 / 3);
+        let chat = match self.chat_tokens {
+            Some(size) => size.saturating_add(self.unmeasured_bytes as u64 / 3),
+            None => self.history_bytes as u64 / 3,
+        };
         // So few notes don't explain why a provider turns a message down. With
         // a server that cuts it is tellm that does, and it has counted them.
         let small = match only_notes && !window.is_some_and(Window::cuts) {
@@ -89,7 +94,7 @@ impl PreparedChatRequest {
                 ContentPart::Image { .. } | ContentPart::Document { .. } => has_file = true,
             }
         }
-        let large = match has_file || chat + text > window {
+        let large = match has_file || chat.saturating_add(text) > window {
             true => window / 8,
             false => window / 2,
         };
@@ -159,6 +164,7 @@ pub(crate) fn prepare_chat_request(
         model_config,
         request,
         chat_tokens,
+        unmeasured_bytes: chat_tokens.map_or(0, |_| room.unmeasured_bytes()),
         prompt_words,
         history_bytes: room.history_bytes(),
         rollback: start.rollback,
@@ -187,6 +193,7 @@ pub(crate) fn prepare_standalone_request(
         model_config,
         request,
         chat_tokens: None,
+        unmeasured_bytes: 0,
         prompt_words,
         history_bytes: 0,
         rollback: None,
@@ -1024,6 +1031,45 @@ mod tests {
 
     use super::*;
     use crate::rooms::RoomSettings;
+
+    #[test]
+    fn a_large_unmeasured_search_turn_counts_toward_a_later_text_refusal() {
+        for wire in [WireFormat::Anthropic, WireFormat::Responses] {
+            let mut room = RoomState::new(RoomSettings::default());
+            let measured = Usage {
+                input_tokens: 100,
+                ..Default::default()
+            };
+            room.append_turn(wire, vec![serde_json::json!("Hi")]);
+            room.record_context(wire, Some(&measured));
+            let file = serde_json::Value::String("x".repeat(13 * 1024 * 1024));
+            room.append_turn(wire, vec![file]);
+            room.record_context(
+                wire,
+                Some(&Usage {
+                    web_searches: 1,
+                    ..measured
+                }),
+            );
+            let window = Some(Window::shared(1_000_000));
+            let prepare = |room: &mut RoomState| {
+                prepare_chat_request(
+                    room,
+                    model(wire),
+                    None,
+                    text("Continue"),
+                    Default::default(),
+                )
+            };
+            let next = prepare(&mut room);
+            assert_eq!(next.chat_tokens, Some(100), "keep the actual measurement");
+            assert_eq!(next.chat_share(window), ChatShare::Large);
+
+            room.append_turn(wire, vec![serde_json::json!("Done")]);
+            room.record_context(wire, Some(&measured));
+            assert_eq!(prepare(&mut room).chat_share(window), ChatShare::Small);
+        }
+    }
 
     #[test]
     fn a_chat_is_suspected_when_it_takes_much_of_the_window_or_a_lot_comes_on_top() {
