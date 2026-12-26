@@ -130,11 +130,22 @@ pub enum SummaryOffer {
     #[default]
     NotMade,
     /// Made with an inline keyboard on `(chat_id, message_id)`: only a press
-    /// on that message works, until one is pressed or the conversation ends.
+    /// on that message works, until a choice, summary or reset closes it.
     Open { chat_id: i64, message_id: i64 },
     /// Answered, delivered only as text without buttons, or turned down
     /// with `/summary later`: not made again in this conversation.
     Closed,
+}
+
+impl SummaryOffer {
+    /// Retire the keyboard under the room lock. Telegram can remove it
+    /// afterwards, even if a different offer is already due.
+    pub fn close(&mut self) -> Option<i64> {
+        match std::mem::replace(self, Self::Closed) {
+            Self::Open { message_id, .. } => Some(message_id),
+            Self::NotMade | Self::Closed => None,
+        }
+    }
 }
 
 /// The user's message that a turn answers, so tellm can say which one it

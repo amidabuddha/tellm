@@ -927,7 +927,11 @@ calls a billing API and never fetches prices.
   the offer with no active keyboard, and a new conversation (a summary,
   `/new`, or anything else that resets the chat) or a restarted process
   never lets an earlier offer's buttons act on a newer conversation; a
-  stale press answers that the button no longer works. An offer that
+  stale press answers that the button no longer works. A typed summary that
+  stores even one part retires the earlier keyboard. A typed choice that
+  ends a full-chat pause also removes the old question's buttons. Telegram
+  may leave the keyboard visible if the edit fails, but its choices have
+  already expired. An offer that
   Telegram didn't take leaves the conversation un-offered, so it is made
   again after a later reply if the chat is still that large; tellm
   never re-sends a model request to recover a missing notice. A pressed

@@ -1863,7 +1863,7 @@ async fn process_message(
         .as_ref()
         .filter(|paused| paused.is_for_full_chat())
         .map(|paused| paused.conversation);
-    let could_choose = has_open_question(chat_id, handles).await;
+    let question = open_question(chat_id, handles).await;
     let outcome = handle_worker_message(chat_id, message.clone(), &asked_in, cancelled).await;
     match (outcome, pause) {
         (MessageOutcome::Failed(failed), None) => {
@@ -1876,7 +1876,17 @@ async fn process_message(
                 // across. A later terminal reset still retires it.
                 paused.conversation = conversation;
             }
-            let paused = reconcile_pause(chat_id, paused, &asked_in, cancelled, ready).await?;
+            let resumed = matches!(outcome, MessageOutcome::AnswerWaiting { .. });
+            let paused = reconcile_pause(chat_id, paused, &asked_in, cancelled, ready).await;
+            // A reset or switch clears the room's offer. A typed command
+            // doesn't go through the button handler that strips the keyboard.
+            if (resumed || paused.is_none())
+                && let Some(id) = question
+                && !(message.button_press.is_some() && message.message_id == id)
+            {
+                remove_buttons(chat_id, id, &asked_in).await;
+            }
+            let paused = paused?;
             if !paused.is_for_full_chat() {
                 return Some(paused);
             }
@@ -1902,7 +1912,7 @@ async fn process_message(
                 _ => {}
             }
             // The press that took the buttons away settled nothing.
-            if could_choose && !has_open_question(chat_id, handles).await {
+            if question.is_some() && open_question(chat_id, handles).await.is_none() {
                 let origin = handles.for_message(&paused.stopped);
                 let question = Question {
                     about: paused.stopped.message_id,
@@ -1916,11 +1926,12 @@ async fn process_message(
     }
 }
 
-async fn has_open_question(chat_id: i64, handles: &RuntimeHandles) -> bool {
+async fn open_question(chat_id: i64, handles: &RuntimeHandles) -> Option<i64> {
     let rooms = handles.rooms.lock().await;
-    rooms
-        .get(chat_id)
-        .is_some_and(|room| matches!(room.summary_offer, SummaryOffer::Open { .. }))
+    match rooms.get(chat_id)?.summary_offer {
+        SummaryOffer::Open { message_id, .. } => Some(message_id),
+        _ => None,
+    }
 }
 
 /// Keeps a message that may be answered later, and with it those in `ready`,
@@ -2036,10 +2047,10 @@ async fn ask_about_full_chat(
                 .left_out_by_summary(window)
                 .map(|asked| asked.name.clone()),
         };
-        let earlier = std::mem::replace(&mut room.summary_offer, SummaryOffer::Closed);
+        let earlier = room.summary_offer.close();
         (text, earlier, handles.reset_epoch.subscribe())
     };
-    if let SummaryOffer::Open { message_id, .. } = earlier {
+    if let Some(message_id) = earlier {
         remove_buttons(chat_id, message_id, handles).await;
     }
     let sent = handles
@@ -2597,7 +2608,7 @@ async fn outdated_choice(
 }
 
 /// Removes the buttons under a message once its choice is made. A failure
-/// only leaves stale buttons, which still run their commands.
+/// can leave an old keyboard visible. Closed summary offers still reject it.
 async fn remove_buttons(chat_id: i64, message_id: i64, handles: &RuntimeHandles) {
     if let Err(error) = handles
         .telegram
@@ -2754,12 +2765,13 @@ async fn handle_command(
             return end.map(MessageOutcome::Summarized);
         }
         CommandAction::KeepChat => {
-            handles
-                .rooms
-                .lock()
-                .await
-                .get_or_default(chat_id)
-                .summary_offer = SummaryOffer::Closed;
+            let keyboard = {
+                let mut rooms = handles.rooms.lock().await;
+                rooms.get_or_default(chat_id).summary_offer.close()
+            };
+            if let Some(id) = keyboard {
+                remove_buttons(chat_id, id, handles).await;
+            }
             if handles.waiting_conversation.is_some() {
                 send_best_effort(handles, chat_id, summary::NOT_SENT).await;
                 return Ok(MessageOutcome::DropWaiting);
@@ -3902,7 +3914,7 @@ async fn summarize_into_new_chat(
             SummaryEnd::MadeRoom { requests_left }
         }
     };
-    let (reply, reset_rx) = {
+    let (reply, reset_rx, keyboard) = {
         let mut rooms = handles.rooms.lock().await;
         let Some(room) = rooms
             .get_mut(chat_id)
@@ -3939,6 +3951,14 @@ async fn summarize_into_new_chat(
         if let Some(line) = cost_line {
             reply = model_turn::with_cost_line(&reply, &line);
         }
+        // A typed summary can change history without completing the
+        // plan. Retire the old question before a fresh budget can start.
+        let keyboard =
+            if stored_parts > 0 && matches!(room.summary_offer, SummaryOffer::Open { .. }) {
+                room.summary_offer.close()
+            } else {
+                None
+            };
         match (&unfinished, &spent.model_config) {
             (None, Some(model)) => {
                 room.start_from_summary(model.auth, model.summary_token_threshold());
@@ -3946,8 +3966,11 @@ async fn summarize_into_new_chat(
             (Some(Unfinished::Failed(error)), _) => room.at_limit |= error.turn.context_window,
             (Some(Unfinished::OutOfRequests | Unfinished::NoRoom), _) | (None, None) => {}
         }
-        (reply, handles.reset_epoch.subscribe())
+        (reply, handles.reset_epoch.subscribe(), keyboard)
     };
+    if let Some(id) = keyboard {
+        remove_buttons(chat_id, id, handles).await;
+    }
     let telegram = handles.telegram.with_retry_cancel(reset_rx);
     let mut delivered = match reply.is_empty() {
         true => Ok(()),
@@ -9642,8 +9665,23 @@ mod tests {
         let (handles, sent) = scripted_handles(&telegram, answers);
         let sizes = [10_000, 20_000, 30_000, 40_000, 50_000, 60_000];
         fill_chat(&handles, &sizes).await;
+        handles
+            .rooms
+            .lock()
+            .await
+            .get_mut(42)
+            .unwrap()
+            .summary_offer = SummaryOffer::Open {
+            chat_id: 42,
+            message_id: 30,
+        };
 
         run_out_of_requests(&handles, &telegram, "- Second.").await;
+        let removed = request_bodies(&telegram, "editMessageReplyMarkup");
+        assert_eq!(removed[0]["message_id"], 30);
+        process(&handles, offer_press("/new"), None, &mut VecDeque::new()).await;
+        let presses = request_bodies(&telegram, "answerCallbackQuery");
+        assert_eq!(presses[0]["text"], "This button no longer works.");
 
         let sent = sent.lock().unwrap().clone();
         let histories = sent
@@ -11265,6 +11303,59 @@ mod tests {
         assert!(ready.is_empty());
         assert_eq!(requests(&sent), ["q1 q2 q3 q4 > Will it fit?"]);
         assert_eq!(handles.rooms.lock().await.get(42).unwrap().turn_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_typed_partial_summary_retires_the_question_before_the_waiting_answer() {
+        let telegram = telegram_mock_with_offer_ids(30);
+        let answers = vec![
+            Err(too_long()),
+            Err(too_long()),
+            model_answer("- First.", 20_000, 50),
+            Err(too_long()),
+            model_answer("- Second.", 10_000, 50),
+            model_answer("It fits.", 31_000, 10),
+        ];
+        let sizes = &[10_000, 20_000, 30_000, 40_000, 50_000, 60_000];
+        let (handles, sent, pause) = hold_in_full_chat(&telegram, answers, sizes).await;
+        let mut ready = VecDeque::new();
+        let after = process(
+            &handles,
+            new_message(9, "/summary"),
+            Some(pause),
+            &mut ready,
+        )
+        .await;
+        assert!(after.is_none());
+        assert_eq!(texts_of(&ready), ["And then?"]);
+        let partial = summary::partly_done_reply("- Second.", Stopped::OutOfRequests);
+        assert!(sent_texts(&telegram)[0].starts_with(&partial));
+        assert_eq!(requests(&sent).last().unwrap(), "q4 q5 q6 > Will it fit?");
+        let removed = request_bodies(&telegram, "editMessageReplyMarkup");
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0]["message_id"], 30);
+        assert_eq!(open_question(42, &handles).await, None);
+
+        process(&handles, offer_press("/summary"), None, &mut ready).await;
+        assert_eq!(sent.lock().unwrap().len(), 6);
+        let answers = request_bodies(&telegram, "answerCallbackQuery");
+        assert_eq!(answers[0]["text"], "This button no longer works.");
+    }
+
+    #[tokio::test]
+    async fn typed_choices_strip_the_full_chat_keyboard() {
+        for choice in ["/summary later", "/new answer", "/new"] {
+            let telegram = telegram_mock_with_offer_ids(30);
+            let answers = vec![Err(too_long()), model_answer("It fits.", 100, 5)];
+            let (handles, _, pause) = hold_in_full_chat(&telegram, answers, NEARLY_FULL).await;
+            let mut ready = VecDeque::new();
+            let after = process(&handles, new_message(9, choice), Some(pause), &mut ready).await;
+            assert!(after.is_none());
+            assert_eq!(open_question(42, &handles).await, None);
+            let removed = request_bodies(&telegram, "editMessageReplyMarkup");
+            assert_eq!(removed.len(), 1, "{choice}");
+            assert_eq!(removed[0]["message_id"], 30);
+        }
     }
 
     #[tokio::test]
