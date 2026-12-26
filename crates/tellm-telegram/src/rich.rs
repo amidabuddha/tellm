@@ -283,6 +283,11 @@ impl Renderer<'_> {
                 self.count += blocks.len() - written;
                 self.push_finished(blocks);
             }
+            // Checked 2026-12-26 against core.telegram.org/bots/api#richblockdetails.
+            // With nothing to expand, keep the visible title as a paragraph.
+            Kind::Details(details) if blocks.is_empty() => {
+                self.push_block(json!({ "type": "paragraph", "text": details.summary }));
+            }
             Kind::Details(details) => {
                 let mut block = json!({
                     "type": "details",
@@ -1001,6 +1006,18 @@ mod tests {
             blocks("one\n\n<br>\n\ntwo"),
             json!([paragraph(json!("one")), paragraph(json!("two"))])
         );
+    }
+
+    #[test]
+    fn details_without_content_keep_their_title_as_a_paragraph() {
+        for html in [
+            "<details><summary>Title</summary></details>",
+            "<details open><summary>Title</summary>   </details>",
+        ] {
+            let (rendered, count) = render(html);
+            assert_eq!(rendered, vec![paragraph(json!("Title"))]);
+            assert_eq!(count, 1);
+        }
     }
 
     #[test]

@@ -1368,7 +1368,8 @@ since a failed turn is rolled back.
   run tellm's commands, or media that Telegram fetches from any address
   (checked 2026-12-22 against core.telegram.org/bots/api#rich-markdown-style).
   Headings, emphasis, lists, tables, quotes, code, formulas, footnotes and
-  `<details>` keep their form, simple tags such as `<br>` and `<sub>` work,
+  `<details>` keep their form. A details block with no body shows its
+  title as a paragraph. Simple tags such as `<br>` and `<sub>` work,
   and a line break stays one. A link leads only to a web, mail or phone
   address, a picture becomes a link to open, and any other HTML shows as the
   text it is. What Telegram links by itself in any message (commands,
