@@ -1268,7 +1268,9 @@ since a failed turn is rolled back.
   joins, after a line break (a message sent on behalf of a chat has no
   sender, since every anonymous admin shares its placeholder, so it never
   joins),
-  while every part so far is that long. Shorter messages never wait. A part
+  while every part so far is that long. Shorter messages never wait.
+  Button presses always run separately, even when their command arrives
+  immediately after a long message. A part
   starting with `/` joins as text, and a long command such as `/role` is
   joined the same way. A part that arrives later, or an iOS first part
   shorter than 2,000, is still answered on its own. The log line shows the

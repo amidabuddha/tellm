@@ -1400,7 +1400,8 @@ async fn gather_split_text(
 }
 
 fn is_long_text(message: &IncomingMessage) -> bool {
-    message.media_group_id.is_none()
+    message.button_press.is_none()
+        && message.media_group_id.is_none()
         && message
             .text
             .as_deref()
@@ -1423,6 +1424,7 @@ fn continues_split_text(last: &IncomingMessage, next: &IncomingMessage) -> bool 
         .and_then(|gap| u64::try_from(gap).ok());
     same_sender
         && forum_topic(last) == forum_topic(next)
+        && next.button_press.is_none()
         && next.text.is_some()
         && next.media_group_id.is_none()
         && gap.is_some_and(|gap| gap <= SPLIT_TEXT_GAP_S)
@@ -6500,6 +6502,10 @@ mod tests {
         // Queued while the room was busy: back to back in the queue, but sent
         // later than any part of a split.
         let later = text_part(2, 1003, "and another thing");
+        // A button command travels in the text field too. The worker must
+        // still receive the callback so it can act on it and answer it.
+        let mut press = text_part(2, 1001, "/summary later");
+        press.button_press = Some("callback".to_string());
         let mut photo = album_item(2, "g", None);
         photo.media_group_id = None;
         photo.from = text_part(2, 1000, "").from;
@@ -6528,6 +6534,7 @@ mod tests {
         for (first, next) in [
             (text_part(1, 1000, &long), other_sender),
             (text_part(1, 1000, &long), later),
+            (text_part(1, 1000, &long), press),
             (text_part(1, 1000, &long), photo),
             (anonymous, anonymous_next),
             (on_behalf(1, &long), on_behalf(2, "another admin")),
