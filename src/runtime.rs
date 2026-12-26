@@ -4641,7 +4641,7 @@ fn model_capabilities(config: &Config, model_key: String) -> commands::RoomCapab
         }
         WireFormat::Responses => {
             if tellm_openai::is_xai_endpoint(model.base_url.as_deref(), &model.model_name) {
-                (true, false, "xAI Responses")
+                (true, true, "xAI Responses")
             } else if tellm_openai::is_meta_model_api_endpoint(
                 model.base_url.as_deref(),
                 &model.model_name,
@@ -9001,6 +9001,32 @@ mod tests {
         assert!(capabilities.web_search);
         assert!(!capabilities.image_generation);
         assert_eq!(capabilities.endpoint, "Meta Model API Responses");
+    }
+
+    #[test]
+    fn xai_responses_enable_web_search_and_image_generation_capabilities() {
+        let room = RoomState::new(crate::rooms::RoomSettings {
+            model_key: Some("xai".to_string()),
+            ..crate::rooms::RoomSettings::default()
+        });
+        for (base_url, model_name) in [
+            (Some(tellm_openai::XAI_BASE_URL), "grok-4.7"),
+            (Some("https://api.grok.com/v1"), "future-xai-model"),
+        ] {
+            let mut xai = test_model(WireFormat::Responses);
+            xai.model_name = model_name.to_string();
+            xai.base_url = base_url.map(str::to_string);
+            let config = Config {
+                default_model: "xai".to_string(),
+                models: BTreeMap::from([("xai".to_string(), xai)]),
+                telegram: tellm_config::TelegramConfig::default(),
+            };
+
+            let capabilities = room_capabilities(&config, &room, 42);
+            assert!(capabilities.web_search, "{model_name}");
+            assert!(capabilities.image_generation, "{model_name}");
+            assert_eq!(capabilities.endpoint, "xAI Responses");
+        }
     }
 
     #[tokio::test]

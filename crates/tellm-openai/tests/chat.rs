@@ -656,19 +656,64 @@ async fn metas_message_says_that_the_context_window_is_full() {
 }
 
 #[tokio::test]
-async fn xai_image_generation_is_reported_unsupported_before_network() {
+async fn xai_image_generation_sends_tool_and_detects_generated_media_types() {
+    let mock = MockOpenAi::start(vec![MockResponse::json(
+        200,
+        json!({
+            "id": "resp_xai_img",
+            "object": "response",
+            "output": [
+                {
+                    "type": "image_generation_call",
+                    "id": "ig_1",
+                    "status": "completed",
+                    "result": "/9j/4AAQSkZJRg=="
+                },
+                {
+                    "type": "image_generation_call",
+                    "id": "ig_2",
+                    "status": "completed",
+                    "result": "UklGRh4AAABXRUJQ"
+                },
+                {
+                    "type": "image_generation_call",
+                    "id": "ig_3",
+                    "status": "completed",
+                    "result": "iVBORw0KGgo="
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": "Here you go." }]
+                }
+            ]
+        }),
+    )]);
+
     let mut req = request();
-    req.model = "grok-4.5".to_string();
+    req.model = "grok-4.7".to_string();
+    req.web_search = false;
     req.image_generation = true;
 
-    let error = Responses::new("test-key", Some("http://127.0.0.1:9".to_string()))
-        .chat(&req)
-        .await
-        .unwrap_err();
+    let response = client(&mock).chat(&req).await.unwrap();
+    let body = mock.requests()[0].json_body();
+    assert_eq!(body["tools"], json!([{ "type": "image_generation" }]));
+    assert_eq!(response.text, "Here you go.");
+    let media_types: Vec<&str> = response
+        .images
+        .iter()
+        .map(|image| image.media_type.as_str())
+        .collect();
+    assert_eq!(media_types, vec!["image/jpeg", "image/webp", "image/png"]);
 
-    assert!(
-        matches!(error, ProviderError::Unsupported(message) if message.contains("image_generation"))
-    );
+    assert!(tellm_openai::is_xai_endpoint(
+        Some("https://api.grok.com/v1"),
+        "future-model"
+    ));
+    assert!(tellm_openai::is_xai_endpoint(
+        Some("https://api.x.ai/v1"),
+        "future-model"
+    ));
 }
 
 #[tokio::test]

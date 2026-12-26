@@ -392,7 +392,7 @@ pub(crate) fn provider_error_reply(error: &TurnError) -> String {
         );
     }
     // Provider error texts use both spellings ("image generation" from
-    // Anthropic/compat, "image_generation" from the xAI backstop) — match
+    // Anthropic/compat, "image_generation" from the Meta backstop) — match
     // both.
     let mut reply = format!("Provider error: {message}");
     if error.context_window {
@@ -1256,9 +1256,10 @@ mod tests {
 
     #[test]
     fn provider_error_reply_matches_both_capability_spellings() {
-        // The xAI backstop error uses the underscore form.
-        let xai = reply_to("xAI Responses does not support OpenAI image_generation");
-        assert!(xai.contains("Tip: /imagegen off"), "{xai}");
+        // The Meta backstop error uses the underscore form.
+        let meta =
+            reply_to("Meta Model API Responses supports image understanding, not image_generation");
+        assert!(meta.contains("Tip: /imagegen off"), "{meta}");
         let anthropic = reply_to("Anthropic Messages does not support image generation");
         assert!(anthropic.contains("Tip: /imagegen off"), "{anthropic}");
         let compat =

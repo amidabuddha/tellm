@@ -255,7 +255,7 @@ Validity caveats (OpenAI refreshed 2026-07-10; Anthropic refreshed
   provider API errors.
 - **Capability toggles are gated at the toggle**: `/imagegen on` and
   `/websearch on` refuse in rooms whose wire format or model id can never
-  honor them (image generation: Anthropic/compat/xAI/Meta/non-image Gemini models;
+  honor them (image generation: Anthropic/compat/Meta/non-image Gemini models;
   web search: compat), naming the model and endpoint. Support that still varies
   per model *inside* a capable format (for example, which OpenAI models can use
   the image tool) stays a request-time error, with the error reply suggesting
@@ -429,7 +429,8 @@ Notes:
   (docs.x.ai). The role follows the provider detection in the next note,
   not a per-model list.
 - A Responses request gets xAI or Meta handling when its base URL names the
-  provider (`api.x.ai`, `api.meta.ai`) or, behind a proxy, when its model id
+  provider (`api.x.ai`, `api.grok.com`, `api.meta.ai`; checked 2026-12-26
+  against docs.grok.com) or, behind a proxy, when its model id
   starts with `grok-` or `muse-`; every Meta Model API id starts with `muse-`
   (checked 2026-11-17 against dev.meta.ai).
 - OpenAI Responses web search uses the `web_search` tool. xAI Responses uses
@@ -437,10 +438,13 @@ Notes:
   2026-07-09 against docs.x.ai for Grok 4.5). Meta Model API Responses uses
   the same `web_search` tool,
   supports image understanding through `input_image` and `input_file`, and
-  does not document image generation on this surface (checked 2026-07-09
-  against dev.meta.ai). OpenAI image generation uses `image_generation`, and
-  `image_generation_call.result` base64 payloads become `GeneratedImage`; xAI
-  and Meta image generation are unsupported in the Responses crate.
+  does not support the `image_generation` tool on its reasoning models
+  (checked 2026-12-26 against dev.meta.ai). OpenAI and xAI image generation
+  use `image_generation` (checked 2026-12-26 against developers.openai.com and
+  docs.grok.com), and `image_generation_call.result` base64 payloads become
+  `GeneratedImage` with their PNG/JPEG/WebP media type preserved from
+  `output_format` or the decoded signature; Meta image generation remains
+  unsupported in the Responses crate.
 - The Responses research function (checked 2026-12-12 against
   developers.openai.com, function calling, reasoning and prompt caching;
   dev.meta.ai, tool calling; docs.grok.com, function calling) is a flat

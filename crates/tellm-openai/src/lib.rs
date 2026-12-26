@@ -23,9 +23,11 @@
 //!   2026-11-19, see `system_message`).
 //! - Web search: OpenAI and Meta Model API use `{"type": "web_search"}`;
 //!   xAI uses `web_search` plus `x_search` for tellm's search toggle.
-//! - Image generation: `{"type": "image_generation"}` tool (OpenAI only);
-//!   Meta Model API supports image understanding, not image generation.
-//!   Results come back as base64 in `image_generation_call` output items.
+//! - Image generation: `{"type": "image_generation"}` tool (OpenAI and xAI,
+//!   checked 2026-12-26 against developers.openai.com and docs.grok.com);
+//!   Meta Model API reasoning models support image understanding, not image
+//!   generation. Results come back as raw base64 in `image_generation_call`
+//!   output items (PNG, JPEG, or WebP).
 //! - Files/images: `input_file` / `input_image` content parts. OpenAI takes
 //!   PNG, JPEG, WEBP and GIF images (checked 2026-11-27, see
 //!   `is_supported_openai_image`); xAI and Meta check their own. OpenAI reads
@@ -241,11 +243,6 @@ impl Responses {
     ) -> Result<ChatResponse, ProviderError> {
         let is_xai = self.is_xai_request(request);
         let is_meta = self.is_meta_model_api_request(request);
-        if is_xai && request.image_generation {
-            return Err(ProviderError::Unsupported(
-                "xAI Responses does not support OpenAI image_generation".to_string(),
-            ));
-        }
         if is_meta && request.image_generation {
             return Err(ProviderError::Unsupported(
                 "Meta Model API Responses supports image understanding, not image_generation"
@@ -616,8 +613,10 @@ impl Responses {
 
 /// Whether a Responses request targets xAI rather than OpenAI. Shared with
 /// the runtime so capability gating can't drift from request routing.
+/// Checked 2026-12-26 against docs.grok.com: xAI serves Responses at both
+/// `api.x.ai` and `api.grok.com`.
 pub fn is_xai_endpoint(base_url: Option<&str>, model_name: &str) -> bool {
-    base_url.is_some_and(|url| url.contains("api.x.ai"))
+    base_url.is_some_and(|url| url.contains("api.x.ai") || url.contains("api.grok.com"))
         || model_name
             .get(..5)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("grok-"))
@@ -716,7 +715,8 @@ fn tools(request: &ChatRequest, is_xai: bool) -> Vec<Value> {
         tools.push(research_tool(is_xai));
     }
     if request.image_generation {
-        // Checked 2026-07-04 against OpenAI image generation tool docs.
+        // Checked 2026-12-26 against developers.openai.com and docs.grok.com:
+        // both OpenAI and xAI Responses expose the `image_generation` tool.
         tools.push(json!({ "type": "image_generation" }));
     }
     tools
@@ -964,12 +964,37 @@ fn extract_images(output: &[Value]) -> Vec<GeneratedImage> {
     output
         .iter()
         .filter(|item| item.get("type").and_then(Value::as_str) == Some("image_generation_call"))
-        .filter_map(|item| item.get("result").and_then(Value::as_str))
-        .map(|base64| GeneratedImage {
-            media_type: "image/png".to_string(),
-            base64: base64.to_string(),
+        .filter_map(|item| {
+            let base64 = item.get("result").and_then(Value::as_str)?;
+            Some(GeneratedImage {
+                media_type: generated_image_media_type(item, base64).to_string(),
+                base64: base64.to_string(),
+            })
         })
         .collect()
+}
+
+/// Identifies the image format of an `image_generation_call` payload (checked
+/// 2026-12-26 against developers.openai.com and docs.grok.com: `result` is raw
+/// base64 without a data-URL prefix; OpenAI defaults to PNG and supports
+/// JPEG/WebP, while xAI returns JPEG/PNG).
+fn generated_image_media_type(item: &Value, base64: &str) -> &'static str {
+    if let Some(format) = item.get("output_format").and_then(Value::as_str) {
+        match format.to_ascii_lowercase().as_str() {
+            "jpeg" | "jpg" => return "image/jpeg",
+            "png" => return "image/png",
+            "webp" => return "image/webp",
+            _ => {}
+        }
+    }
+    let trimmed = base64.trim_start();
+    if trimmed.starts_with("/9j/") {
+        "image/jpeg"
+    } else if trimmed.starts_with("UklGR") {
+        "image/webp"
+    } else {
+        "image/png"
+    }
 }
 
 /// OpenAI's error code for input that exceeds the model's context window,
