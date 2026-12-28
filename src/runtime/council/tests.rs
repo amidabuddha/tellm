@@ -654,6 +654,21 @@ async fn bare_menu_spends_nothing_and_a_review_stays_bound_to_the_answer_shown()
 }
 
 #[tokio::test]
+async fn a_review_takes_the_newest_answer_even_if_another_member_asked_for_it() {
+    let f = Fixture::new().await;
+    for (from, model, answer, id) in [(7, "alpha", "To the owner", 17), (8, "beta", "Newest", 19)] {
+        let question = group_message(from, "question");
+        f.handles
+            .council
+            .track(GROUP, &question, Some(0), model, answer)(id);
+    }
+    f.answers(2);
+    f.ask("/council review").await;
+    assert_eq!(f.read("source"), "Newest");
+    assert!(f.read("calls").contains("codex,agy --file"));
+}
+
+#[tokio::test]
 async fn only_selected_text_files_can_be_sent_and_file_names_are_data() {
     let mut f = Fixture::new().await;
     f.telegram = MockHttpServer::start_with(|req| {

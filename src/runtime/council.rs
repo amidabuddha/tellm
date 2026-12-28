@@ -235,6 +235,8 @@ impl Bridge {
         }
     }
 
+    /// Remembers who wrote a reply of the room's conversation, whoever in a
+    /// private group asked for it, so a review gets the answer last seen.
     pub fn track<'a>(
         &'a self,
         chat: i64,
@@ -249,11 +251,9 @@ impl Bridge {
         };
         let answer = conversation
             .filter(|_| {
-                self.settings.as_ref().is_some_and(|s| {
-                    s.chat_ids.contains(&chat)
-                        && message.sender_user_id() == Some(s.owner_user_id)
-                        && !text.trim().is_empty()
-                })
+                self.settings
+                    .as_ref()
+                    .is_some_and(|s| s.chat_ids.contains(&chat) && !text.trim().is_empty())
             })
             .map(|conversation| (conversation, model.to_owned(), Arc::<str>::from(text)));
         move |id| {
