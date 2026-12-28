@@ -33,6 +33,10 @@ compare|propose)
         if [ "$option" = --file ]; then copy=yes; fi
     done
     if [ "$2" = propose ]; then
+        if [ -e quota ]; then
+            echo '{"ok":false,"error":"claude: quota or rate limit exceeded SECRET"}'
+            exit 1
+        fi
         if [ -e edits ]; then
             echo '{"ok":true,"id":"p1111111111111111","by":"claude","status":"ready","notes":"SECRET","files":[{}],"diff":"SECRET"}'
             exit
@@ -59,6 +63,10 @@ discuss)
 resume)
     echo '{"ok":true,"id":"1234567890abcdef","status":"complete"}' ;;
 synthesize)
+    if [ -e quota ]; then
+        echo '{"ok":false,"id":"1234567890abcdef","by":"claude","error":"claude: quota or rate limit exceeded SECRET"}'
+        exit 1
+    fi
     echo '{"ok":true,"id":"1234567890abcdef","by":"claude","text":"A synthesis"}' ;;
 reveal)
     echo '{"ok":true,"id":"1234567890abcdef","participants":[{"label":"A","participant":"agy","served_model":"unverified"},{"label":"B","participant":"codex"},{"label":"C","participant":"claude"}]}' ;;
@@ -526,6 +534,39 @@ async fn single_review_rejects_proposed_edits_even_on_success() {
     assert!(f.sent().contains("No changes were applied"));
     assert!(!f.sent().contains("SECRET"));
     assert!(!f.read("calls").contains("apply"));
+}
+
+#[tokio::test]
+async fn a_failed_single_review_or_synthesis_says_why_and_rests_a_member_out_of_quota() {
+    let f = Fixture::new().await;
+    f.write("quota", json!(true));
+    f.ask("/council hi").await;
+    f.tap(2).await;
+    assert!(
+        f.panel()
+            .contains("Synthesis unavailable (quota or rate limit)")
+    );
+    let limited = || {
+        f.handles
+            .council
+            .state()
+            .limited
+            .contains_key(&Member::Claude)
+    };
+    assert!(limited());
+    f.handles.council.state().limited.clear();
+    f.ready(&["agy"]);
+    f.send(f.review("alpha")).await;
+    f.tap(0).await;
+    assert!(
+        f.panel()
+            .contains("Claude couldn’t finish the review (quota or rate limit)")
+    );
+    assert!(limited());
+    f.tap(0).await;
+    assert!(f.panel().contains("Too few"));
+    assert_eq!(f.read("calls").matches("propose").count(), 1);
+    assert!(!f.sent().contains("SECRET") && !f.panel().contains("SECRET"));
 }
 
 #[tokio::test]

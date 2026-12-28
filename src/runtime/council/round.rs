@@ -179,6 +179,24 @@ impl Context {
             self.say(&format!("Single review by {} in progress.", member.name()))
                 .await?;
             let result = self.call(Call::Single(&assignment, *member)).await?;
+            // Council keeps a record only once the member has answered.
+            if result.json["ok"] != true && result.json["id"].is_null() {
+                let reason = self
+                    .failure(*member, &result.json["error"])
+                    .unwrap_or("check its setup on the Mac");
+                return self
+                    .panel(
+                        &format!(
+                            "{} couldn’t finish the review ({reason}). Nothing was saved. No automatic retry.",
+                            member.name()
+                        ),
+                        vec![
+                            ("Check again".into(), Action::Recheck(assignment)),
+                            ("Cancel".into(), Action::Cancel),
+                        ],
+                    )
+                    .await;
+            }
             let text = single_review(&result.json, *member)?;
             return self.say(&text).await;
         }
@@ -249,9 +267,12 @@ impl Context {
                 let output = self.call(Call::Synthesize(&session, by)).await?;
                 let value = output.json;
                 if value["ok"] != true || value["by"] != by.key() {
-                    return self
-                        .retry(&session, "Synthesis unavailable. Your answers are saved.")
-                        .await;
+                    let reason = self
+                        .failure(by, &value["error"])
+                        .map(|reason| format!(" ({reason})"))
+                        .unwrap_or_default();
+                    let note = format!("Synthesis unavailable{reason}. Your answers are saved.");
+                    return self.retry(&session, &note).await;
                 }
                 let text = value["text"].as_str().ok_or(BAD)?;
                 self.say(&format!(
@@ -298,6 +319,16 @@ impl Context {
         }
     }
 
+    /// Why a member's call failed, if known. One that is out of quota sits
+    /// out new rounds for a while.
+    fn failure(&self, member: Member, error: &Value) -> Option<&'static str> {
+        let reason = error.as_str().and_then(client::reason)?;
+        if reason == client::QUOTA {
+            self.bridge().state().limited.insert(member, Instant::now());
+        }
+        Some(reason)
+    }
+
     async fn retry(&self, session: &Session, note: &str) -> Result<()> {
         self.panel(
             note,
@@ -316,16 +347,7 @@ impl Context {
                 if row["state"] == "saved" {
                     continue;
                 }
-                let reason = row["error"]
-                    .as_str()
-                    .and_then(client::reason)
-                    .unwrap_or("not ready");
-                if reason == "quota or rate limit" {
-                    self.bridge()
-                        .state()
-                        .limited
-                        .insert(*member, Instant::now());
-                }
+                let reason = self.failure(*member, &row["error"]).unwrap_or("not ready");
                 lines.push(format!("⚠ {} ({reason})", member.name()));
             }
         }

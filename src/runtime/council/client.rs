@@ -17,6 +17,7 @@ use super::{Assignment, Member, Session};
 const BAD_OUTPUT: &str = "Council returned an unexpected response. Check its version on the Mac.";
 const FAILED: &str = "Council could not finish. Check its setup on the Mac.";
 const TIMEOUT: &str = "Council timed out. Check its saved session on the Mac before retrying.";
+pub(super) const QUOTA: &str = "quota or rate limit";
 const LIMIT: u64 = 16 * 1024 * 1024;
 
 // Fail as soon as the cap is reached, instead of leaving a child blocked
@@ -72,7 +73,7 @@ pub(super) fn reason(error: &str) -> Option<&'static str> {
     ["quota", "rate limit", "usage limit"]
         .iter()
         .any(|s| lower.contains(s))
-        .then_some("quota or rate limit")
+        .then_some(QUOTA)
         .or_else(|| lower.contains("auth").then_some("sign-in needed"))
         .or_else(|| {
             lower
