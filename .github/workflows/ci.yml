@@ -25,6 +25,11 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # Exercise the optional local command against a mock executable.
+      - if: runner.os == 'macOS'
+        run: |
+          cargo clippy --features council --all-targets --locked -- -D warnings
+          cargo test --features council --locked
 
   msrv:
     # Prove the declared rust-version floor actually builds and passes

@@ -848,6 +848,14 @@ struct ParsedCommand<'a> {
     for_other_bot: bool,
 }
 
+/// Council also needs the original reply and its author, before the
+/// ordinary command router reduces a message to its text.
+#[cfg(feature = "council")]
+pub fn council_args<'a>(text: &'a str, bot_username: Option<&str>) -> Option<&'a str> {
+    let parsed = parse_command(text, bot_username)?;
+    (!parsed.for_other_bot && parsed.name.eq_ignore_ascii_case("council")).then_some(parsed.args)
+}
+
 fn parse_command<'a>(text: &'a str, bot_username: Option<&str>) -> Option<ParsedCommand<'a>> {
     let text = text.trim_start();
     if !text.starts_with('/') {

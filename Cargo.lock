@@ -1900,6 +1900,7 @@ dependencies = [
  "tellm-openai",
  "tellm-telegram",
  "tellm-test-support",
+ "tempfile",
  "tokio",
  "toml",
 ]

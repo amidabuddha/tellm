@@ -9,6 +9,8 @@ use crate::rooms::ChatMode;
 /// What decides the list: the room and who is looking.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Context {
+    #[cfg(feature = "council")]
+    pub council: bool,
     pub kind: ChatKind,
     /// The viewer is one of the bot's owners.
     pub owner: bool,
@@ -170,6 +172,20 @@ pub fn commands(ctx: &Context) -> Vec<Command> {
             );
         }
     }
+    #[cfg(feature = "council")]
+    if ctx.owner && !shared && ctx.council {
+        add(
+            "council",
+            "Ask Council or review a reply",
+            &[
+                "/council QUESTION - ask directly, or reply to an answer for review",
+                "/council brief TASK - draft a question from this chat for approval",
+                "/council review - review this room’s latest answer",
+                "/council status - check or pause a member",
+                "/council show - reopen this conversation’s latest Council session",
+            ],
+        );
+    }
     if ctx.owner && ctx.ollama {
         add(
             "ollama",
@@ -238,6 +254,8 @@ mod tests {
 
     fn owner_in_direct_chat() -> Context {
         Context {
+            #[cfg(feature = "council")]
+            council: false,
             kind: ChatKind::Direct,
             owner: true,
             pinned: None,

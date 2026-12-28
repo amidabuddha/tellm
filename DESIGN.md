@@ -13,7 +13,8 @@ which remains the reference implementation and the author's fallback during the 
   it only reads the token usage each reply reports and shows what the reply
   cost (see § Usage and cost).
 - **Not an agent.** No shell, no skills registry, no browser control, no MCP.
-  The entire capability surface is calls to Telegram and model providers.
+  Published builds call Telegram and model providers. A private build can
+  also accept a human's explicit Council command (§ Private Council).
   Provider traffic is HTTPS by default; cleartext is limited to keyless compat
   endpoints on loopback or a per-model `allow_insecure_http = true` opt-in.
   This is deliberate.
@@ -1513,6 +1514,78 @@ config.toml (removed or renamed) is ignored the same way: the room uses
 `default_model`, and `/model` shows it as the default, until a model with
 that key is configured again.
 
+## Private Council
+
+The optional `council` Cargo feature adds one Telegram command in
+`src/runtime/council.rs`. Published binaries leave the feature off.
+The private installation uses `cargo build --release --features council`
+and a separate `council.toml` in tellm's config directory. It contains
+`binary` (absolute path to the installed Council executable),
+`owner_user_id` (one Telegram user id) and `chat_ids` (explicit list of
+room ids). A missing file leaves Council disabled. The executable,
+subscription sign-ins and Council's own settings stay outside tellm.
+
+The user must also be a current bot owner and the room must be approved
+and either that user's direct chat or a group explicitly marked private.
+Everyone in a private group can read its replies. Check the user and
+room on every command and button, including the age check for privileged
+commands. The menu and help apply the same user and room restrictions.
+Only a typed command or its buttons can start work. Regular text and model
+output never trigger Council.
+
+- Bare `/council` opens the applicable choices without spending quota.
+  `/council QUESTION` sends the question directly to all three participants.
+  Reply to your own question for independent answers. A reply can include
+  one selected Telegram text document. The decoded source, including its
+  heading and any caption, must fit in 4 MiB. No implicit chat context,
+  memory file, filesystem paths or model tools are shared.
+- `/council brief [TASK]` asks the room model for a neutral, standalone
+  question. This is one ordinary metered request on a snapshot of the
+  conversation, including its carried summary in chat mode. Message mode
+  supplies only the task. The draft uses no room role, memory block,
+  search, research or image tool. Its cost joins the room total. Its
+  text stays out of history. Show the complete draft as plain text and
+  require approval before sharing it. All three members are eligible,
+  including the model that drafted the brief.
+- Reply to a model answer with `/council [FOCUS]` to review the selected
+  text without its usage footer. `/council review` alone uses the latest
+  complete answer text in this conversation and topic. Remember the
+  actual configured model name for the last 256 delivered text chunks
+  by chat and Telegram message id, across model switches. Ask the owner
+  to identify an unknown author. Exclude only the matching Council
+  model, allowing for Council's effort suffix. A different model from
+  the same provider still gets all three reviewers.
+- Run Council's non-generating `doctor` before selecting participants.
+  It checks readiness and isolation but cannot guarantee remaining quota.
+  `/council status` lets the user pause or restore a member for new rounds.
+  A pause or observed quota error lasts up to 30 minutes in memory.
+  Warn about absent participants and require approval for a smaller
+  lineup. Recheck before spending. A changed lineup, model or effort
+  requires a fresh decision. Rechecking alone never starts a round.
+- Council requires at least two members for `compare --claims`. With
+  one available reviewer and selected source text, offer a separately
+  confirmed, named review. Council's single-participant `propose` mode
+  receives a temporary copy and a request for notes only. Accept only
+  an unchanged result with no edits or diff. No application, deletion,
+  arbitrary local files or Git operations are exposed.
+- Send each blind answer separately. Buttons request discussion, a
+  named member's synthesis or explicit reveal. A failure during a round
+  can leave successful replies saved but hidden by Council. Show the
+  session id and offer `resume` for missing calls only. No automatic
+  repeat or API fallback. `/council show [ID]` reads a saved session from
+  this conversation and topic, defaulting to the latest. Only the last
+  32 session references are held in memory. Council independently
+  retains plaintext sessions and single-review records on the Mac.
+
+One background job at a time leaves the room worker free. Each keyboard
+is single use, bound to its message, room, topic and conversation, and
+expires after 30 minutes. Reset, revocation, migration, switching a group
+to shared and shutdown retire pending work. The CLI runs directly with
+fixed operations, typed participants, validated session ids, questions
+on stdin and generated private temporary source files. Its JSON views
+supply results. Never read Council's private state or relay raw process
+diagnostics to Telegram or logs.
+
 ## Access control (ported + hardened)
 
 - Default-deny with **per-room, re-armable pairing**: any contact from
@@ -2075,7 +2148,8 @@ are written. Network fallback chains get a small mocked-Telegram harness.
 
 - No MCP, no tools beyond provider-native web search / image generation and
   tellm's one research function, whose only effect is a native web search by
-  another configured model (§ Research).
+  another configured model (§ Research). Private Council is a user
+  command and never offered to a model as a tool.
 - No streaming, except the ChatGPT plan route, which requires it and is
   read to the end inside its client. No conversation persistence (the curated memory in § Memory
   holds facts, not conversations, and a carried summary lives in memory

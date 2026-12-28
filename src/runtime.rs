@@ -1,3 +1,6 @@
+#[cfg(feature = "council")]
+mod council;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -82,6 +85,8 @@ pub struct Runtime {
 
 #[derive(Clone)]
 struct RuntimeHandles {
+    #[cfg(feature = "council")]
+    council: Arc<council::Bridge>,
     telegram: Telegram,
     config: Arc<Mutex<Config>>,
     rooms: Arc<Mutex<RoomStates>>,
@@ -322,6 +327,8 @@ impl RuntimeHandles {
     async fn reset_all_histories(&self) {
         let mut rooms = self.rooms.lock().await;
         rooms.reset_all_history();
+        #[cfg(feature = "council")]
+        self.council.forget(None);
         self.reset_epoch
             .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     }
@@ -848,6 +855,8 @@ impl Runtime {
             dispatch: provider_dispatcher(),
             window: window_lookup(),
             secrets: RuntimeSecrets::default(),
+            #[cfg(feature = "council")]
+            council: council::Bridge::load()?,
             waiting_conversation: None,
             reset_epoch: Arc::new(tokio::sync::watch::channel(0).0),
             #[cfg(test)]
@@ -866,6 +875,8 @@ impl Runtime {
             .await;
 
         stop_chat_workers(dispatchers, &workers).await;
+        #[cfg(feature = "council")]
+        handles.council.shutdown().await;
         if let Err(error) = handles.persistence.shutdown().await {
             log::error!(target: "tellm::persistence", "shutdown flush failed error={error:?}");
         }
@@ -1319,6 +1330,8 @@ async fn handle_migration(old: i64, new: i64, handles: &RuntimeHandles) {
     }
     // The old chat can't be written to any more.
     cancel_chat_worker(&handles.workers, old, true);
+    #[cfg(feature = "council")]
+    handles.council.forget(Some(old));
     if let Err(error) = handles
         .persistence
         .move_room(&handles.rooms, old, new)
@@ -2347,6 +2360,10 @@ async fn handle_allowed_message(
     handles: &RuntimeHandles,
     cancelled: &AtomicBool,
 ) -> Result<MessageOutcome, String> {
+    #[cfg(feature = "council")]
+    if council::handle(&message, handles).await {
+        return Ok(MessageOutcome::Handled);
+    }
     if let Some(query_id) = message.button_press.clone() {
         return handle_button(chat_id, message, &query_id, handles, cancelled).await;
     }
@@ -2369,7 +2386,7 @@ async fn handle_allowed_message(
         {
             Route::Command(action) => {
                 log_update_route(&message, UpdateKind::Message, UpdateRoute::Command);
-                let asked_in = Some(message.message_id);
+                let asked_in = Some(&message);
                 let mention_file = !matches!(
                     action,
                     CommandAction::Reject { .. } | CommandAction::Shutdown
@@ -2765,11 +2782,28 @@ async fn route_command(
 async fn handle_command(
     chat_id: i64,
     action: CommandAction,
-    asked_in: Option<i64>,
+    origin: Option<&IncomingMessage>,
     handles: &RuntimeHandles,
     cancelled: &AtomicBool,
 ) -> Result<MessageOutcome, String> {
+    let asked_in = origin.map(|m| m.message_id);
     let handled = |()| MessageOutcome::Handled;
+    #[cfg(feature = "council")]
+    if matches!(
+        action,
+        CommandAction::ResetHistory
+            | CommandAction::SetMode {
+                mode: ChatMode::Message
+            }
+            | CommandAction::SetRole { .. }
+            | CommandAction::SetModel { .. }
+            | CommandAction::PinModel { .. }
+            | CommandAction::UnpinModel
+    ) || matches!(action, CommandAction::AnswerInNewChat)
+        && handles.waiting_conversation.is_some()
+    {
+        handles.council.end_conversation(chat_id);
+    }
     let done = match action {
         CommandAction::ResetHistory => {
             start_over(chat_id, handles).await;
@@ -3241,6 +3275,10 @@ async fn handle_command(
             send_choices(handles, chat_id, &reply, &groups::group_buttons(kind)).await
         }
         CommandAction::SetGroupPrivate { private } => {
+            #[cfg(feature = "council")]
+            if !private {
+                handles.council.forget(Some(chat_id));
+            }
             // The room's conversation is kept either way: a shared group never
             // reads or writes it, so it continues if the group turns private.
             let access = if private {
@@ -3262,7 +3300,13 @@ async fn handle_command(
             send_command_reply(handles, chat_id, &groups::status_reply(kind, changed)).await
         }
         CommandAction::Help { owner } => {
-            let context = menu_context(chat_id, owner, handles).await;
+            let context = menu_context(
+                chat_id,
+                owner,
+                origin.and_then(IncomingMessage::sender_user_id),
+                handles,
+            )
+            .await;
             send_command_reply(handles, chat_id, &menu::help_text(&context)).await
         }
         CommandAction::Reject { reason } => {
@@ -3288,7 +3332,12 @@ async fn start_over(chat_id: i64, handles: &RuntimeHandles) -> Option<u64> {
 }
 
 /// What decides a room's command list for one viewer.
-async fn menu_context(chat_id: i64, owner: bool, handles: &RuntimeHandles) -> menu::Context {
+async fn menu_context(
+    chat_id: i64,
+    owner: bool,
+    _viewer: Option<i64>,
+    handles: &RuntimeHandles,
+) -> menu::Context {
     let config = handles.config.lock().await;
     let mut rooms = handles.rooms.lock().await;
     let room = rooms.get_or_default(chat_id);
@@ -3302,6 +3351,8 @@ async fn menu_context(chat_id: i64, owner: bool, handles: &RuntimeHandles) -> me
                 && model.base_url.as_deref().is_some_and(ollama::is_local)
         });
     menu::Context {
+        #[cfg(feature = "council")]
+        council: handles.council.allowed(&config, chat_id, _viewer),
         kind,
         owner,
         pinned: config.telegram.pinned_model(chat_id).map(str::to_string),
@@ -3339,7 +3390,12 @@ fn menu_scopes(chat_id: i64, owners: &[i64]) -> Vec<(CommandScope, bool)> {
 async fn sync_menus(chat_id: i64, handles: &RuntimeHandles) {
     let owners = handles.config.lock().await.telegram.owner_user_ids.clone();
     for (scope, owner) in menu_scopes(chat_id, &owners) {
-        let context = menu_context(chat_id, owner, handles).await;
+        let viewer = match scope {
+            CommandScope::ChatMember { user_id, .. } => Some(user_id),
+            CommandScope::Chat(id) if id > 0 => Some(id),
+            _ => None,
+        };
+        let context = menu_context(chat_id, owner, viewer, handles).await;
         let commands = menu::commands(&context)
             .into_iter()
             .map(|command| (command.name.to_string(), command.menu.to_string()))
@@ -3523,7 +3579,7 @@ async fn run_model_turn(
             }
             // The cost joins the room's total only with the turn it paid for,
             // so a reply dropped by a reset never counts toward the new chat.
-            let (committed, reset_rx) = {
+            let (committed, reset_rx, _conversation) = {
                 let mut rooms = handles.rooms.lock().await;
                 let committed = rooms.get_mut(chat_id).and_then(|room| match kind {
                     TurnKind::Conversation => room
@@ -3558,7 +3614,8 @@ async fn run_model_turn(
                     }),
                 });
                 let reset_rx = committed.is_some().then(|| handles.reset_epoch.subscribe());
-                (committed, reset_rx)
+                let conversation = rooms.get(chat_id).map(RoomState::conversation);
+                (committed, reset_rx, conversation)
             };
             match (committed, reset_rx) {
                 (Some(cost_line), Some(reset_rx))
@@ -3584,12 +3641,23 @@ async fn run_model_turn(
                         TurnKind::Standalone => model_turn::ReplyStorage::Standalone,
                     };
                     let delivery_telegram = handles.telegram.with_retry_cancel(reset_rx);
+                    #[cfg(feature = "council")]
+                    let track = handles.council.track(
+                        chat_id,
+                        &message,
+                        _conversation.filter(|_| kind == TurnKind::Conversation),
+                        &prepared.model_config.model_name,
+                        &response.text,
+                    );
+                    #[cfg(not(feature = "council"))]
+                    let track = |_| {};
                     let delivered = model_turn::send_response(
                         &delivery_telegram,
                         target,
                         response,
                         cost_line,
                         storage,
+                        track,
                     )
                     .await;
                     if matches!(delivered, Err(model_turn::DeliveryError::Suppressed)) {
@@ -4418,6 +4486,8 @@ async fn revoke_chat(
         // Flip the cancellation flag before aborting so even a provider future
         // racing its final commit sees revocation synchronously.
         cancel_chat_worker(&handles.workers, target_chat_id, abort_worker);
+        #[cfg(feature = "council")]
+        handles.council.forget(Some(target_chat_id));
 
         // The file gets the same change, applied to it as it is on disk.
         if removed.is_some()
@@ -5741,6 +5811,8 @@ mod tests {
             dispatch: provider_dispatcher(),
             window: window_lookup(),
             secrets: RuntimeSecrets::default(),
+            #[cfg(feature = "council")]
+            council: Arc::default(),
             waiting_conversation: None,
             reset_epoch: Arc::new(tokio::sync::watch::channel(0).0),
             #[cfg(test)]
@@ -5829,6 +5901,8 @@ mod tests {
             dispatch: provider_dispatcher(),
             window: window_lookup(),
             secrets: RuntimeSecrets::default(),
+            #[cfg(feature = "council")]
+            council: Arc::default(),
             waiting_conversation: None,
             reset_epoch: Arc::new(tokio::sync::watch::channel(0).0),
             #[cfg(test)]
@@ -5957,6 +6031,8 @@ mod tests {
             dispatch: provider_dispatcher(),
             window: window_lookup(),
             secrets: RuntimeSecrets::default(),
+            #[cfg(feature = "council")]
+            council: Arc::default(),
             waiting_conversation: None,
             reset_epoch: Arc::new(tokio::sync::watch::channel(0).0),
             #[cfg(test)]
@@ -6708,12 +6784,12 @@ mod tests {
         .expect("the worker is joined");
     }
 
-    const GROUP: i64 = -5;
+    pub(super) const GROUP: i64 = -5;
 
     /// Handles where chat -5 is an allowed group, private or shared, user 7
     /// is the owner, and the bot is @tellm_bot with user id 99. The room
     /// shows no cost line, so the chat holds only the replies.
-    async fn group_handles(
+    pub(super) async fn group_handles(
         telegram: &MockHttpServer,
         provider: &MockHttpServer,
         private: bool,
@@ -6742,7 +6818,7 @@ mod tests {
     }
 
     /// A message just sent in the group by user `from`.
-    fn group_message(from: i64, text: &str) -> IncomingMessage {
+    pub(super) fn group_message(from: i64, text: &str) -> IncomingMessage {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -9178,6 +9254,8 @@ mod tests {
             dispatch: provider_dispatcher(),
             window: window_lookup(),
             secrets: RuntimeSecrets::default(),
+            #[cfg(feature = "council")]
+            council: Arc::default(),
             waiting_conversation: None,
             reset_epoch: Arc::new(tokio::sync::watch::channel(0).0),
             #[cfg(test)]
@@ -9232,7 +9310,7 @@ mod tests {
     }
 
     /// The text of every message tellm sent to the chat.
-    fn sent_texts(telegram: &MockHttpServer) -> Vec<String> {
+    pub(super) fn sent_texts(telegram: &MockHttpServer) -> Vec<String> {
         telegram
             .requests()
             .iter()
@@ -9472,7 +9550,7 @@ mod tests {
     }
 
     /// Handles whose model gives `answers` in order, and what it was sent.
-    fn scripted_handles(
+    pub(super) fn scripted_handles(
         telegram: &MockHttpServer,
         answers: Vec<Result<ChatResponse, model_turn::TurnError>>,
     ) -> (RuntimeHandles, SentRequests) {
@@ -9488,7 +9566,7 @@ mod tests {
         (handles, sent)
     }
 
-    fn model_answer(
+    pub(super) fn model_answer(
         text: &str,
         input_tokens: u64,
         output_tokens: u64,

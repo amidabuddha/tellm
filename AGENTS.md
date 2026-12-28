@@ -63,6 +63,10 @@ When the iteration ends, follow these steps in order.
    mv -f ~/.local/bin/.tellm.new ~/.local/bin/tellm
    ```
 
+   For a private installation with `council.toml` in tellm's config
+   directory, use `cargo build --release --features council` in that
+   sequence. Keep the default feature set for published binaries.
+
    `~/.local/bin` must come first on your `PATH`. Never overwrite the
    installed file in place (for example `cp` onto it): macOS caches code
    signatures and can kill the rewritten binary.

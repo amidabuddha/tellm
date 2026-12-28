@@ -982,6 +982,24 @@ impl Telegram {
         target: impl Into<Target>,
         text: &str,
     ) -> Result<(), TelegramError> {
+        self.send_message_tracked(target, text, |_| {}).await
+    }
+
+    /// Like `send_message`, reporting the id of each delivered chunk so a
+    /// later reply can be attributed to the model that actually wrote it.
+    pub async fn send_message_tracked(
+        &self,
+        target: impl Into<Target>,
+        text: &str,
+        mut delivered: impl FnMut(i64),
+    ) -> Result<(), TelegramError> {
+        // Checked 2026-12-28 against core.telegram.org/bots/api#sendrichmessage,
+        // #sendmessage and #message. Zero is not a usable message id.
+        let mut record = |message: Value| {
+            if let Some(id) = message["message_id"].as_i64().filter(|id| *id > 0) {
+                delivered(id);
+            }
+        };
         let mut target = target.into();
         let text = text.trim();
         let text = if text.is_empty() {
@@ -1004,16 +1022,17 @@ impl Telegram {
                 .await;
 
             match result {
-                Ok(_) => {
+                Ok(message) => {
+                    record(message);
                     sent_any_chunk = true;
                 }
                 Err(error) if should_fallback_from_rich_message_error(&error) => {
                     for legacy_part in chunk_text(&part.source, TEXT_CHUNK_SIZE) {
-                        if let Err(legacy_error) =
-                            self.send_legacy_message_part(target, &legacy_part).await
-                        {
-                            return Err(wrap_partial_delivery(legacy_error, sent_any_chunk));
-                        }
+                        let message = self
+                            .send_legacy_message_part(target, &legacy_part)
+                            .await
+                            .map_err(|error| wrap_partial_delivery(error, sent_any_chunk))?;
+                        record(message);
                         sent_any_chunk = true;
                         target = target.without_reply();
                     }
@@ -1356,7 +1375,7 @@ impl Telegram {
         &self,
         target: Target,
         part: &str,
-    ) -> Result<(), TelegramError> {
+    ) -> Result<Value, TelegramError> {
         // Checked 2026-07-04 against core.telegram.org/bots/api#sendmessage and
         // LinkPreviewOptions on the same page.
         let html_payload = self.payload(
@@ -1374,7 +1393,7 @@ impl Telegram {
             .await;
 
         match html_result {
-            Ok(_) => Ok(()),
+            Ok(message) => Ok(message),
             Err(error) if should_fallback_from_html_message_error(&error) => {
                 let plain_payload = self.payload(
                     target,
@@ -1383,8 +1402,7 @@ impl Telegram {
                 self.retry_on_flood("sendMessage", || {
                     self.post_json::<Value>("sendMessage", &plain_payload)
                 })
-                .await?;
-                Ok(())
+                .await
             }
             Err(error) => Err(error),
         }

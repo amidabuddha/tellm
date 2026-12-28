@@ -72,7 +72,12 @@ repository.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 
+[features]
+# Private installation only. Published binaries use the default feature set.
+council = ["dep:tempfile", "tokio/process", "tokio/io-util"]
+
 [dependencies]
+tempfile = { version = "3", optional = true }
 tellm-core.workspace = true
 tellm-telegram.workspace = true
 tellm-config.workspace = true

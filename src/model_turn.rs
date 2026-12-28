@@ -748,6 +748,7 @@ pub(crate) async fn send_response(
     response: ChatResponse,
     cost_line: Option<String>,
     storage: ReplyStorage,
+    delivered: impl FnMut(i64),
 ) -> Result<(), DeliveryError> {
     let has_text = !response.text.trim().is_empty();
     let mut separate_cost_line = cost_line;
@@ -771,7 +772,7 @@ pub(crate) async fn send_response(
             None => response.text.clone(),
         };
         telegram
-            .send_message(target, &text)
+            .send_message_tracked(target, &text, delivered)
             .await
             .map_err(|error| map_error(error, sent_any))?;
         sent_any = true;
