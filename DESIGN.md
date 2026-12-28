@@ -1569,7 +1569,8 @@ output never trigger Council.
   an unchanged result with no edits or diff. No application, deletion,
   arbitrary local files or Git operations are exposed.
 - Send each blind answer separately. Buttons request discussion, a
-  named member's synthesis or explicit reveal. A failure during a round
+  named member's synthesis or explicit reveal. A discussion labels its
+  reviewers anew, so it can be revealed again. A failure during a round
   can leave successful replies saved but hidden by Council. Show the
   session id and offer `resume` for missing calls only. No automatic
   repeat or API fallback. `/council show [ID]` reads a saved session of

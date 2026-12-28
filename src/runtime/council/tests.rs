@@ -333,6 +333,35 @@ async fn direct_uses_all_three_and_keeps_stdin_and_blind_results_separate() {
 }
 
 #[tokio::test]
+async fn a_discussion_after_a_reveal_can_have_its_reviewers_revealed_too() {
+    let f = Fixture::new().await;
+    let reveal_offered = || {
+        let requests = f.telegram.requests();
+        let panel = requests
+            .iter()
+            .rfind(|r| r.path.ends_with("/sendMessage"))
+            .unwrap();
+        panel.json_body()["reply_markup"]
+            .to_string()
+            .contains("Reveal authors")
+    };
+    f.ask("/council hi").await;
+    assert!(reveal_offered());
+    f.tap(4).await;
+    assert!(!reveal_offered());
+    for file in ["show", "discussion"] {
+        let mut view: Value = serde_json::from_str(&f.read(file)).unwrap();
+        view["status"] = json!("revealed");
+        f.write(file, view);
+    }
+    f.ask("/council show").await;
+    assert!(!reveal_offered());
+    f.tap(0).await;
+    assert!(f.sent().contains("Text X"));
+    assert!(reveal_offered());
+}
+
+#[tokio::test]
 async fn a_draft_uses_the_room_once_and_only_the_approved_brief_goes_to_all_three() {
     let mut f = Fixture::new().await;
     let (script, sent) =

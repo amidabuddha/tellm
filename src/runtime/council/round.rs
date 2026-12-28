@@ -389,7 +389,9 @@ impl Context {
         }
         let mut session = session.clone();
         session.discussed = status == "complete";
-        session.revealed = value["status"] == "revealed";
+        // A discussion gets its own labels, and Council doesn't say whether
+        // it was revealed before or after that. Revealing again is free.
+        session.revealed = value["status"] == "revealed" && !session.discussed;
         self.options(&session).await
     }
 
