@@ -44,7 +44,7 @@ compare|propose)
     if [ -e stalled ]; then
         trap 'echo stopped > stopped; exit 1' TERM
         touch started
-        while :; do sleep 0.05; done
+        while [ ! -e go ]; do sleep 0.05; done
     fi
     if [ -e late ]; then
         echo '{"ok":false,"id":"1234567890abcdef","status":"incomplete","participants":[{"name":"codex","state":"failed","error":"quota or rate limit exceeded SECRET"},{"name":"claude","state":"saved"}]}'
@@ -215,6 +215,30 @@ impl Fixture {
 
     async fn tap(&self, index: usize) {
         self.send(self.press(self.panel_id(), index)).await;
+    }
+
+    /// Starts a round whose members don't answer until the file `go` exists.
+    async fn start_stalled(&self) {
+        self.write("stalled", json!(true));
+        let _ = fs::remove_file(self.dir.path().join("started"));
+        let mut question = group_message(7, "/council decide");
+        question.message_id = 500 + self.telegram.requests().len() as i64;
+        assert!(handle(&question, &self.handles).await);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !self.dir.path().join("started").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the round did not start");
+    }
+
+    /// Sends a command without waiting for Council.
+    async fn command(&self, text: &str) {
+        let message = group_message(7, text);
+        handle_allowed_message(GROUP, message, &self.handles, &AtomicBool::new(false))
+            .await
+            .unwrap();
     }
 
     fn sent(&self) -> String {
@@ -515,33 +539,83 @@ async fn real_delivery_records_the_author_and_does_not_repeat_a_redelivered_requ
 #[tokio::test]
 async fn a_running_round_leaves_the_room_free_and_is_stopped_on_reset() {
     let f = Fixture::new().await;
-    f.write("stalled", json!(true));
-    assert!(handle(&group_message(7, "/council decide"), &f.handles).await);
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while !f.dir.path().join("started").exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    f.start_stalled().await;
     let mut next = group_message(7, "/council another");
     next.message_id = 2;
     assert!(handle(&next, &f.handles).await);
     assert!(f.sent().contains(BUSY));
-    handle_allowed_message(
-        GROUP,
-        group_message(7, "/id"),
-        &f.handles,
-        &AtomicBool::new(false),
-    )
-    .await
-    .unwrap();
+    f.command("/id").await;
     assert!(f.sent().contains(&GROUP.to_string()));
     f.handles.reset_all_histories().await;
     f.wait().await;
     assert_eq!(f.read("stopped").trim(), "stopped");
     assert!(!f.read("calls").contains("show"));
     assert!(f.handles.council.state().sessions.is_empty());
+}
+
+#[tokio::test]
+async fn a_round_outlives_another_model_role_or_mode_and_its_session_stays_open() {
+    let f = Fixture::new().await;
+    {
+        let mut config = f.handles.config.lock().await;
+        let model = config.models["local"].clone();
+        config.models.insert("other".into(), model);
+    }
+    f.start_stalled().await;
+    for command in ["/model other", "/role be brief", "/mode message"] {
+        f.command(command).await;
+    }
+    f.write("go", json!(true));
+    f.wait().await;
+    assert_eq!(f.read("stopped"), "");
+    assert!(f.sent().contains("Text C"));
+    f.command("/model local").await;
+    f.tap(0).await;
+    assert!(f.sent().contains("Text X"));
+    f.ask("/council show").await;
+    assert_eq!(f.sent().matches("Text C").count(), 2);
+}
+
+#[tokio::test]
+async fn a_new_chat_says_that_it_stopped_a_running_round() {
+    let f = Fixture::new().await;
+    f.command("/new").await;
+    assert!(!f.sent().contains(STOPPED));
+    f.start_stalled().await;
+    f.command("/new").await;
+    f.wait().await;
+    assert_eq!(f.read("stopped").trim(), "stopped");
+    assert_eq!(f.sent().matches(STOPPED).count(), 1);
+    f.ask("/council show").await;
+    assert!(f.sent().contains("No such Council session"));
+}
+
+#[tokio::test]
+async fn a_draft_of_a_chat_that_was_reset_meanwhile_is_dropped_with_a_word() {
+    let mut f = Fixture::new().await;
+    let rooms = f.handles.rooms.clone();
+    f.handles.dispatch = Arc::new(move |_, _, _| {
+        let rooms = rooms.clone();
+        Box::pin(async move {
+            rooms.lock().await.get_or_default(GROUP).reset_history();
+            model_answer("Question about the old chat?", 12, 5)
+        })
+    });
+    f.ask("/council brief assess our options").await;
+    assert!(f.sent().contains("the draft was dropped"));
+    assert!(!f.sent().contains("Question about the old chat?"));
+    assert_eq!(f.read("calls"), "");
+    assert_eq!(
+        f.handles
+            .rooms
+            .lock()
+            .await
+            .get(GROUP)
+            .unwrap()
+            .cost
+            .replies,
+        0
+    );
 }
 
 #[tokio::test]

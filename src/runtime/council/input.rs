@@ -23,10 +23,15 @@ fn subcommand<'a>(args: &'a str, command: &str) -> Option<&'a str> {
 impl Context {
     // Freeze the selected answer before the room worker takes a new message.
     pub(super) fn latest(&self, state: &super::State) -> Option<Arc<Assignment>> {
-        let (_, model, text) = state
-            .latest
-            .get(&self.scope.chat)
-            .filter(|(scope, _, text)| *scope == self.scope && text.len() <= SOURCE_BYTES)?;
+        let (.., model, text) =
+            state
+                .latest
+                .get(&self.scope.chat)
+                .filter(|(scope, conversation, _, text)| {
+                    *scope == self.scope
+                        && *conversation == self.conversation
+                        && text.len() <= SOURCE_BYTES
+                })?;
         Some(Arc::new(Assignment {
             question: REVIEW.into(),
             source: Some(text.to_string()),
@@ -232,6 +237,7 @@ impl Context {
             let model = config.models.get(&key).ok_or(EXPIRED)?;
             (room.clone(), model.clone())
         };
+        let conversation = room.conversation();
         if task.is_empty()
             && (room.settings.mode == ChatMode::Message
                 || (room.history.is_empty() && room.summary.is_none()))
@@ -278,8 +284,8 @@ impl Context {
             let mut rooms = self.handles.rooms.lock().await;
             let room = rooms
                 .get_mut(chat)
-                .filter(|r| r.conversation() == self.scope.conversation)
-                .ok_or(EXPIRED)?;
+                .filter(|r| r.conversation() == conversation)
+                .ok_or("The chat was reset while the room model drafted the brief, so the draft was dropped. Send /council brief again.")?;
             room.cost.record_reply(
                 &cost,
                 &model,

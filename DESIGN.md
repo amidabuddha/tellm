@@ -1572,18 +1572,22 @@ output never trigger Council.
   named member's synthesis or explicit reveal. A failure during a round
   can leave successful replies saved but hidden by Council. Show the
   session id and offer `resume` for missing calls only. No automatic
-  repeat or API fallback. `/council show [ID]` reads a saved session from
-  this conversation and topic, defaulting to the latest. Only the last
-  32 session references are held in memory. Council independently
-  retains plaintext sessions and single-review records on the Mac.
+  repeat or API fallback. `/council show [ID]` reads a saved session of
+  this room and topic since the last `/new`, defaulting to the latest.
+  Only the last 32 session references are held in memory. Council
+  independently retains plaintext sessions and single-review records on
+  the Mac.
 
 One background job at a time leaves the room worker free. Each keyboard
-is single use, bound to its message, room, topic and conversation, and
-expires after 30 minutes. Reset, revocation, migration, switching a group
-to shared and shutdown retire pending work. The CLI runs directly with
-fixed operations, typed participants, validated session ids, questions
-on stdin and generated private temporary source files. Its JSON views
-supply results. Never read Council's private state or relay raw process
+is single use, bound to its message, room and topic, and expires after 30
+minutes. Another model, role or mode clears the room's history but leaves
+Council's round, sessions and keyboards alone, since none of them depend
+on it. Only a draft still being written is dropped, with a notice. `/new`
+retires pending work and says when that stopped a request. A terminal
+reset, revocation, migration, switching a group to shared and shutdown
+retire it silently. The CLI runs directly with fixed operations, typed
+participants, validated session ids, questions on stdin and generated
+private temporary source files. Its JSON views supply results. Never read Council's private state or relay raw process
 diagnostics to Telegram or logs.
 
 ## Access control (ported + hardened)

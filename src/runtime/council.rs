@@ -19,10 +19,11 @@ use tellm_telegram::{IncomingMessage, Target};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use super::{RuntimeHandles, chat_is_allowed, forum_topic, remove_buttons};
+use super::{CommandAction, RuntimeHandles, chat_is_allowed, forum_topic, remove_buttons};
 use crate::{buttons, commands, groups, model_turn};
 
 const EXPIRED: &str = "This Council choice has expired.";
+const STOPPED: &str = "Started a new chat and stopped the running Council request. Council keeps any replies it already saved on the Mac.";
 const BUSY: &str = "Council is busy. Wait for the current request to finish.";
 const HELP: &str = "Ask independently with /council QUESTION. Reply with /council to have an answer or text document reviewed.
 
@@ -85,7 +86,6 @@ impl Settings {
 struct Scope {
     chat: i64,
     topic: Option<i64>,
-    conversation: u64,
 }
 
 #[derive(Clone)]
@@ -149,9 +149,10 @@ struct State {
     panels: VecDeque<Panel>,
     sessions: VecDeque<(Scope, Session)>,
     // Store only ids and actual model names for older replies. Keep one
-    // complete answer per room for a review requested without a quote.
+    // complete answer per room, with the conversation it belongs to, for a
+    // review requested without a quote.
     authors: VecDeque<(i64, i64, String)>,
-    latest: BTreeMap<i64, (Scope, String, Arc<str>)>,
+    latest: BTreeMap<i64, (Scope, u64, String, Arc<str>)>,
     limited: BTreeMap<Member, Instant>,
     // Telegram can redeliver the same update. Only fresh typed commands
     // need a replay guard. Buttons already consume a single-use panel.
@@ -197,23 +198,25 @@ impl Bridge {
             .is_some_and(|s| s.allowed(config, chat, user))
     }
 
-    pub fn end_conversation(&self, chat: i64) {
+    /// Whether this stopped a request that was still running.
+    fn end_conversation(&self, chat: i64) -> bool {
         // Keep only the author index so replying to a specific old message
-        // still identifies the writer after a model switch.
-        self.clear(Some(chat), true);
+        // still identifies the writer.
+        self.clear(Some(chat), true)
     }
 
     pub fn forget(&self, chat: Option<i64>) {
         self.clear(chat, false);
     }
 
-    fn clear(&self, chat: Option<i64>, keep_authors: bool) {
+    fn clear(&self, chat: Option<i64>, keep_authors: bool) -> bool {
         let mut state = self.state();
         let remove = |id| chat.is_none_or(|chat| chat == id);
+        let mut stopped = false;
         if let Some(job) = &state.job
             && remove(job.chat)
         {
-            job.stop.send_replace(true);
+            stopped = !job.stop.send_replace(true) && !job.task.is_finished();
         }
         state.panels.retain(|p| !remove(p.scope.chat));
         state.sessions.retain(|(scope, _)| !remove(scope.chat));
@@ -221,6 +224,7 @@ impl Bridge {
             state.authors.retain(|(id, ..)| !remove(*id));
         }
         state.latest.retain(|id, _| !remove(*id));
+        stopped
     }
 
     pub async fn shutdown(&self) {
@@ -242,20 +246,18 @@ impl Bridge {
         let scope = Scope {
             chat,
             topic: forum_topic(message),
-            conversation: conversation.unwrap_or_default(),
         };
-        let answer = self
-            .settings
-            .as_ref()
-            .filter(|s| {
-                conversation.is_some()
-                    && s.chat_ids.contains(&chat)
-                    && message.sender_user_id() == Some(s.owner_user_id)
-                    && !text.trim().is_empty()
+        let answer = conversation
+            .filter(|_| {
+                self.settings.as_ref().is_some_and(|s| {
+                    s.chat_ids.contains(&chat)
+                        && message.sender_user_id() == Some(s.owner_user_id)
+                        && !text.trim().is_empty()
+                })
             })
-            .map(|_| (model.to_owned(), Arc::<str>::from(text)));
+            .map(|conversation| (conversation, model.to_owned(), Arc::<str>::from(text)));
         move |id| {
-            if let Some((model, text)) = &answer {
+            if let Some((conversation, model, text)) = &answer {
                 let mut state = self.state();
                 state.authors.push_back((chat, id, model.clone()));
                 if state.authors.len() > 256 {
@@ -263,7 +265,7 @@ impl Bridge {
                 }
                 state
                     .latest
-                    .insert(chat, (scope, model.clone(), text.clone()));
+                    .insert(chat, (scope, *conversation, model.clone(), text.clone()));
             }
         }
     }
@@ -272,6 +274,10 @@ impl Bridge {
 struct Context {
     handles: RuntimeHandles,
     scope: Scope,
+    /// The room's conversation when the request came in. Only its latest
+    /// answer depends on it. A round goes on when the room changes its
+    /// model, role or mode, and ends through `stop`.
+    conversation: u64,
     reply_to: i64,
     stop: watch::Receiver<bool>,
 }
@@ -295,13 +301,6 @@ impl Context {
             .settings
             .as_ref()
             .is_some_and(|s| s.allowed(&config, chat, Some(s.owner_user_id)))
-            && self
-                .handles
-                .rooms
-                .lock()
-                .await
-                .get(chat)
-                .is_some_and(|room| room.conversation() == self.scope.conversation)
     }
 
     async fn call(&self, call: client::Call<'_>) -> Result<client::Output> {
@@ -417,7 +416,7 @@ impl Context {
                     *scope == self.scope && id.is_none_or(|id| id == session.id)
                 })
                 .map(|(_, session)| Action::Show(session.clone()))
-                .ok_or("No such Council session in this conversation.");
+                .ok_or("No such Council session here since the last /new.");
         }
         if args == "review"
             && message.replied_to().is_none()
@@ -460,6 +459,27 @@ impl Context {
         if let Err(message) = result {
             let _ = self.say(message).await;
         }
+    }
+}
+
+/// Ends Council's work here when the command starts a new chat, and returns
+/// what to say about that chat. Another model, role or mode clears the
+/// room's history too, but no round depends on them and its calls are
+/// already spent.
+pub(super) fn started_over(
+    action: &CommandAction,
+    chat: i64,
+    handles: &RuntimeHandles,
+) -> &'static str {
+    let new_chat = match action {
+        CommandAction::ResetHistory => true,
+        CommandAction::AnswerInNewChat => handles.waiting_conversation.is_some(),
+        _ => false,
+    };
+    if new_chat && handles.council.end_conversation(chat) {
+        STOPPED
+    } else {
+        super::STARTED_OVER
     }
 }
 
@@ -507,12 +527,12 @@ pub(super) async fn handle(message: &IncomingMessage, handles: &RuntimeHandles) 
         let scope = Scope {
             chat,
             topic: forum_topic(message),
-            conversation,
         };
         let (stop, rx) = watch::channel(false);
         let ctx = Context {
             handles: handles.clone(),
             scope,
+            conversation,
             reply_to: message.message_id,
             stop: rx,
         };

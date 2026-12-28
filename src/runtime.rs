@@ -2789,31 +2789,19 @@ async fn handle_command(
     let asked_in = origin.map(|m| m.message_id);
     let handled = |()| MessageOutcome::Handled;
     #[cfg(feature = "council")]
-    if matches!(
-        action,
-        CommandAction::ResetHistory
-            | CommandAction::SetMode {
-                mode: ChatMode::Message
-            }
-            | CommandAction::SetRole { .. }
-            | CommandAction::SetModel { .. }
-            | CommandAction::PinModel { .. }
-            | CommandAction::UnpinModel
-    ) || matches!(action, CommandAction::AnswerInNewChat)
-        && handles.waiting_conversation.is_some()
-    {
-        handles.council.end_conversation(chat_id);
-    }
+    let started_over = council::started_over(&action, chat_id, handles);
+    #[cfg(not(feature = "council"))]
+    let started_over = STARTED_OVER;
     let done = match action {
         CommandAction::ResetHistory => {
             start_over(chat_id, handles).await;
-            send_command_reply(handles, chat_id, STARTED_OVER).await
+            send_command_reply(handles, chat_id, started_over).await
         }
         CommandAction::AnswerInNewChat if handles.waiting_conversation.is_some() => {
             let Some(conversation) = start_over(chat_id, handles).await else {
                 return Ok(MessageOutcome::Superseded);
             };
-            send_best_effort(handles, chat_id, STARTED_OVER).await;
+            send_best_effort(handles, chat_id, started_over).await;
             return Ok(MessageOutcome::AnswerWaiting { conversation });
         }
         CommandAction::AnswerInNewChat => {
