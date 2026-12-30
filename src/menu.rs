@@ -176,14 +176,10 @@ pub fn commands(ctx: &Context) -> Vec<Command> {
     if ctx.owner && !shared && ctx.council {
         add(
             "council",
-            "Ask Council or review a reply",
+            "Get one answer from Council",
             &[
-                "/council QUESTION - ask directly, or reply to an answer for review",
-                "/council brief TASK - draft a question from this chat for approval",
-                "/council review - review this room’s latest answer",
-                "/council full QUESTION - preview a full review, or omit the question to continue the last session",
-                "/council status - check or pause a member",
-                "/council show - reopen this conversation’s latest Council session",
+                "/council QUESTION - ask Council, or reply with /council to review a message",
+                "/council - review the latest answer, draft from chat or reopen the result",
             ],
         );
     }

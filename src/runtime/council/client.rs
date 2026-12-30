@@ -12,7 +12,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::watch;
 
-use super::{Assignment, Member, Session, Step};
+use super::{Assignment, Member, Session};
 
 const BAD_OUTPUT: &str = "Council returned an unexpected response. Check its version on the Mac.";
 const FAILED: &str = "Council could not finish. Check its setup on the Mac.";
@@ -92,13 +92,11 @@ pub(super) type Checks = BTreeMap<Member, Check>;
 
 pub(super) enum Call<'a> {
     Doctor,
-    Compare(&'a Assignment, &'a [Member]),
     Preview(&'a Assignment, &'a [Member], Member),
     Full(&'a Assignment, &'a [Member], Member),
     Single(&'a Assignment, Member),
     Show(&'a Session),
-    Continue(&'a Session, Step),
-    Reveal(&'a Session),
+    Finish(&'a Session),
 }
 
 pub(super) fn valid_id(id: &str) -> bool {
@@ -169,27 +167,19 @@ fn attach(
     Ok(Some(file))
 }
 
-fn continuation(command: &mut Command, session: &Session, step: Step) -> Result<(), &'static str> {
-    let id = session.id.as_str();
-    match step {
-        Step::Discuss => command.args(["discuss", id]),
-        Step::Defend => command.args(["defend", id]),
-        Step::Reassess => command.args(["reassess", id]),
-        Step::Resume => command.args(["resume", id]),
-        Step::Synthesize(by) | Step::Full(by) => {
-            if !session.members.contains(&by) {
-                return Err(BAD_OUTPUT);
-            }
-            if matches!(step, Step::Full(_)) {
-                command.args(["run", "--from", id, "--flow", "deep"]);
-            } else {
-                command.args(["synthesize", id]);
-            }
-            command.args(["--by", by.key()])
-        }
-    };
-    Ok(())
-}
+// Council includes the assignment in its final synthesis prompt, even on
+// --from. Keep its intermediate claim, defense and reassessment formats intact.
+const SYNTHESIS: &str = "
+
+Only when writing the final synthesis, use the following format. Keep all earlier rounds in their required formats.
+Write in the language of the original question or selected material. Begin with a self-contained plain-text answer for the user.
+Give the conclusion in the first sentence. Recommend a specific action and give the main reason.
+Explain what the reviewers agree on, any significant disagreements, and what remains uncertain or needs the user’s judgment.
+Never infer consensus from silence. Omit the debate chronology and reviewer labels from this short answer.
+Aim for 300–450 words, shorter for simple questions. Stay within 500 words and 3000 characters.
+Separate this answer from the detailed synthesis with the following line.
+--- DETAILS ---
+Below it give the detailed synthesis with evidence, blind labels and any remaining objections, following the synthesis instructions.";
 
 pub(super) async fn invoke(
     binary: &Path,
@@ -207,10 +197,10 @@ pub(super) async fn invoke(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     let mut source = None;
-    let single_task;
+    let task;
     let mut input = "";
     let expected = match call {
-        Call::Show(s) | Call::Continue(s, _) | Call::Reveal(s) => {
+        Call::Show(s) | Call::Finish(s) => {
             if !valid_id(&s.id) {
                 return Err(BAD_OUTPUT);
             }
@@ -221,30 +211,24 @@ pub(super) async fn invoke(
     let timeout = match call {
         Call::Doctor | Call::Preview(..) => Duration::from_secs(90),
         // A deep workflow can run all five stages in one process.
-        Call::Full(..) | Call::Continue(_, Step::Full(_)) => Duration::from_secs(5 * 30 * 60),
+        Call::Full(..) | Call::Finish(_) => Duration::from_secs(5 * 30 * 60),
         _ => Duration::from_secs(30 * 60),
     };
     let limit = match call {
-        Call::Full(..) | Call::Show(_) | Call::Continue(..) => SESSION_LIMIT,
+        Call::Full(..) | Call::Show(_) | Call::Finish(_) => SESSION_LIMIT,
         _ => LIMIT,
     };
     match call {
         Call::Doctor => {
             command.arg("doctor");
         }
-        Call::Compare(assignment, members)
-        | Call::Preview(assignment, members, _)
-        | Call::Full(assignment, members, _) => {
-            if let Call::Preview(_, _, by) | Call::Full(_, _, by) = call {
-                if !members.contains(&by) {
-                    return Err(BAD_OUTPUT);
-                }
-                command.args(["run", "-", "--flow", "deep", "--by", by.key()]);
-                if matches!(call, Call::Preview(..)) {
-                    command.arg("--dry-run");
-                }
-            } else {
-                command.args(["compare", "-", "--claims"]);
+        Call::Preview(assignment, members, by) | Call::Full(assignment, members, by) => {
+            if !members.contains(&by) {
+                return Err(BAD_OUTPUT);
+            }
+            command.args(["run", "-", "--flow", "deep", "--by", by.key()]);
+            if matches!(call, Call::Preview(..)) {
+                command.arg("--dry-run");
             }
             command.arg("--participants").arg(
                 members
@@ -253,7 +237,8 @@ pub(super) async fn invoke(
                     .collect::<Vec<_>>()
                     .join(","),
             );
-            input = &assignment.question;
+            task = format!("{}{SYNTHESIS}", assignment.question);
+            input = &task;
             source = attach(&mut command, assignment)?;
         }
         Call::Single(assignment, by) => {
@@ -263,20 +248,33 @@ pub(super) async fn invoke(
                 return Err(FAILED);
             }
             command.args(["propose", "-", "--by", by.key()]);
-            single_task = format!(
-                "{}\nThis is a read-only review. Do not edit the source. Use the NO CHANGES format and put your full independent review in the explanation.",
+            task = format!(
+                "{}\nThis is a read-only review. Do not edit the source. Use the NO CHANGES format and put your independent review in the explanation. Lead with your conclusion, recommendation, reasoning and any important uncertainty. Use the user’s language and plain text, at most 500 words and 3000 characters.",
                 assignment.question
             );
-            input = &single_task;
+            input = &task;
             source = attach(&mut command, assignment)?;
         }
         Call::Show(session) => {
             command.args(["show", &session.id]);
         }
-        Call::Continue(session, step) => continuation(&mut command, session, step)?,
-        Call::Reveal(session) => {
-            command.args(["reveal", &session.id]);
+        Call::Finish(session) => {
+            if !session.members.contains(&session.writer) {
+                return Err(BAD_OUTPUT);
+            }
+            command.args([
+                "run",
+                "--from",
+                &session.id,
+                "--flow",
+                "deep",
+                "--by",
+                session.writer.key(),
+            ]);
         }
+    }
+    if input.len() > 1024 * 1024 {
+        return Err("The Council question is too long. No calls made.");
     }
     let mut child = command.spawn().map_err(|_| FAILED)?;
     let mut stdin = child.stdin.take().ok_or(FAILED)?;
@@ -318,7 +316,7 @@ pub(super) async fn invoke(
             }
             // The CLI prints its session id before it starts a paid call.
             // Retain that id on interruption even without a JSON response.
-            if !*stop.borrow() && matches!(call, Call::Compare(..) | Call::Full(..)) {
+            if !*stop.borrow() && matches!(call, Call::Full(..) | Call::Finish(_)) {
                 return Output::parse(&[], &diagnostics, false, expected).map_err(|_| error);
             }
             if data.len() as u64 > limit {

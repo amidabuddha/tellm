@@ -4,7 +4,6 @@ use std::sync::Arc;
 use tellm_core::ContentPart;
 use tellm_telegram::IncomingMessage;
 
-use super::round::Consent;
 use super::{ALL, Action, Assignment, Author, Context, EXPIRED, HELP, Result};
 use crate::runtime::{dispatch_fn, refuse_a_cut_request, request_window, selected_model_key};
 use crate::{attachments, cost, model_turn, rooms::ChatMode};
@@ -36,8 +35,7 @@ impl Context {
             question: REVIEW.into(),
             source: Some(text.to_string()),
             author: Author::Model(model.clone()),
-            draft: false,
-            full: false,
+            draft_heading: None,
         }))
     }
 
@@ -53,31 +51,23 @@ impl Context {
                 room.settings.mode == ChatMode::Chat
                     && (!room.history.is_empty() || room.summary.is_some())
             });
-        if has_context {
-            actions.push(("Draft from chat · 1 room request".into(), Action::Draft));
-        }
         {
             let state = self.bridge().state();
             if let Some(assignment) = self.latest(&state) {
                 let text = assignment.source.as_deref().unwrap_or_default();
                 let snippet = crate::buttons::cut(text, 34).replace(['\n', '\r'], " ");
-                actions.push((
-                    format!("Review “{snippet}”"),
-                    Action::Review(assignment.clone()),
-                ));
-                actions.push((
-                    format!("Full review “{snippet}”"),
-                    Action::FullReview(assignment),
-                ));
+                actions.push((format!("Review “{snippet}”"), Action::Review(assignment)));
             }
-            actions.push(("Check availability".into(), Action::Status));
+            if has_context {
+                actions.push(("Draft from chat · 1 room request".into(), Action::Draft));
+            }
             if let Some((_, session)) = state
                 .sessions
                 .iter()
                 .rev()
                 .find(|(scope, _)| *scope == self.scope)
             {
-                actions.push(("Show last session".into(), Action::Show(session.clone())));
+                actions.push(("Last Council result".into(), Action::Show(session.clone())));
             }
         }
         self.panel(HELP, actions).await
@@ -98,39 +88,29 @@ impl Context {
                 "Send the text document first, then reply to it with /council and your question.",
             );
         }
-        if args.is_empty() && reply.is_none() {
+        // A retired command must never turn into a request to send an id
+        // or a private drafting task to the reviewers.
+        if subcommand(args, "brief").is_some()
+            || subcommand(args, "show").is_some_and(super::client::valid_id)
+            || (reply.is_none()
+                && matches!(
+                    args,
+                    "" | "help" | "review" | "full" | "status" | "show" | "ask"
+                ))
+        {
             return self.menu().await;
         }
-        if args == "status" && reply.is_none() {
-            return self.availability(None).await;
-        }
-        if let Some(task) = subcommand(args, "brief") {
-            if reply.is_some() {
-                return Err(
-                    "Use /council brief without a reply, or reply with /council to review that message.",
-                );
-            }
-            return self.draft(task).await;
-        }
-        let full = subcommand(args, "full");
-        let review = reply.and_then(|_| subcommand(args, "review"));
-        let focus = full
-            .or(review)
-            .or_else(|| subcommand(args, "ask"))
-            .unwrap_or(args);
         let (source, author) = if let Some(reply) = reply {
             self.quoted(message, reply).await?
         } else {
             (None, Author::Question)
         };
-        let question = if !matches!(author, Author::Question) || review.is_some() {
-            format!("{REVIEW}\n{focus}").trim_end().to_owned()
-        } else if focus.is_empty() && source.is_some() {
+        let question = if !matches!(author, Author::Question) {
+            format!("{REVIEW}\n{args}").trim_end().to_owned()
+        } else if args.is_empty() && source.is_some() {
             "Answer the question or independently evaluate the material in the source.".to_owned()
-        } else if focus.is_empty() || args == "help" {
-            return self.say(HELP).await;
         } else {
-            focus.to_owned()
+            args.to_owned()
         };
         if question.len() > 1024 * 1024 || source.as_ref().is_some_and(|s| s.len() > SOURCE_BYTES) {
             return Err(TEXT_ONLY);
@@ -139,8 +119,7 @@ impl Context {
             question,
             source,
             author,
-            draft: false,
-            full: full.is_some(),
+            draft_heading: None,
         });
         if matches!(assignment.author, Author::Unknown) {
             let mut choices: Vec<_> = ALL
@@ -164,7 +143,7 @@ impl Context {
                 )
                 .await;
         }
-        self.plan(assignment, Consent::Direct).await
+        self.plan(assignment, None).await
     }
 
     async fn quoted(
@@ -240,7 +219,7 @@ impl Context {
 
     /// Take a snapshot, leaving history, prompts, summary offers and any
     /// paused message unchanged. Only the cost of the draft is committed.
-    pub(super) async fn draft(&self, task: &str) -> Result<()> {
+    pub(super) async fn draft(&self) -> Result<()> {
         let chat = self.scope.chat;
         let (mut room, model) = {
             let config = self.handles.config.lock().await;
@@ -251,24 +230,16 @@ impl Context {
             (room.clone(), model.clone())
         };
         let conversation = room.conversation();
-        if task.is_empty()
-            && (room.settings.mode == ChatMode::Message
-                || (room.history.is_empty() && room.summary.is_none()))
+        if room.settings.mode == ChatMode::Message
+            || (room.history.is_empty() && room.summary.is_none())
         {
-            return Err("Use /council brief followed by what you want the room model to ask.");
+            return Err("There’s no chat to draft from. Send /council with your question.");
         }
         room.settings.role = Some(DRAFT.into());
         room.settings.web_search = false;
         room.settings.image_generation = false;
         room.memory = None;
-        if room.settings.mode == ChatMode::Message {
-            room.summary = None;
-        }
-        let task = if task.is_empty() {
-            "Frame the open question in this conversation."
-        } else {
-            task
-        };
+        let task = "Frame the open question in this conversation.";
         let mut prepared = model_turn::prepare_chat_request(
             &mut room,
             model.clone(),
@@ -298,7 +269,7 @@ impl Context {
             let room = rooms
                 .get_mut(chat)
                 .filter(|r| r.conversation() == conversation)
-                .ok_or("The chat was reset while the room model drafted the brief, so the draft was dropped. Send /council brief again.")?;
+                .ok_or("The chat was reset while the room model drafted the brief, so the draft was dropped. Open /council again.")?;
             room.cost.record_reply(
                 &cost,
                 &model,
@@ -306,9 +277,6 @@ impl Context {
                 room.context_size(),
             )
         };
-        if let Some(line) = line {
-            self.say(&format!("Room model draft\n{line}")).await?;
-        }
         let question = response.text.trim();
         if response.incomplete
             || question.is_empty()
@@ -316,19 +284,24 @@ impl Context {
             || !response.images.is_empty()
             || !response.research_calls.is_empty()
         {
-            return Err(
-                "The draft is empty, incomplete or too long to approve. Nothing was sent to Council.",
-            );
+            let mut note = "The draft is empty, incomplete or too long to approve. Nothing was sent to Council.".to_owned();
+            if let Some(line) = line {
+                note.push('\n');
+                note.push_str(&line);
+            }
+            return self.say(&note).await;
         }
         self.plan(
             Arc::new(Assignment {
                 question: question.into(),
                 source: None,
                 author: Author::Question,
-                draft: true,
-                full: false,
+                draft_heading: Some(match line {
+                    Some(line) => format!("Proposed question\n{line}"),
+                    None => "Proposed question".into(),
+                }),
             }),
-            Consent::Preview,
+            None,
         )
         .await
     }

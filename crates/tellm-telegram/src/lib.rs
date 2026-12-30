@@ -1287,14 +1287,61 @@ impl Telegram {
         // #sending-files. The whitelist also prevents caller-controlled MIME
         // values from entering multipart headers.
         let media_type = PhotoMediaType::parse(media_type)?;
+        self.upload(
+            target,
+            "sendPhoto",
+            "photo",
+            media_type.filename(),
+            media_type.content_type(),
+            image_bytes,
+        )
+        .await
+    }
+
+    /// Upload generated text without opening a file or interpreting its contents.
+    pub async fn send_text_document(
+        &self,
+        target: impl Into<Target>,
+        filename: &'static str,
+        text: String,
+    ) -> Result<(), TelegramError> {
+        // Checked 2026-12-30 against core.telegram.org/bots/api#senddocument
+        // and #sending-files. Use one multipart upload with a fixed local name.
+        const LIMIT: usize = 50_000_000;
+        if text.len() > LIMIT {
+            return Err(TelegramError::FileTooLarge {
+                size: text.len(),
+                max_bytes: LIMIT,
+            });
+        }
+        self.upload(
+            target.into(),
+            "sendDocument",
+            "document",
+            filename,
+            "text/plain",
+            text.into_bytes(),
+        )
+        .await
+    }
+
+    async fn upload(
+        &self,
+        target: Target,
+        method: &'static str,
+        field: &'static str,
+        filename: &'static str,
+        content_type: &'static str,
+        bytes: Vec<u8>,
+    ) -> Result<(), TelegramError> {
         let fields = self.target_fields(target);
-        self.retry_on_flood("sendPhoto", || {
-            let photo_bytes = image_bytes.clone();
+        self.retry_on_flood(method, || {
+            let bytes = bytes.clone();
             let fields = fields.clone();
             async move {
-                let photo = Part::bytes(photo_bytes)
-                    .file_name(media_type.filename())
-                    .mime_str(media_type.content_type())
+                let part = Part::bytes(bytes)
+                    .file_name(filename)
+                    .mime_str(content_type)
                     .map_err(|error| self.http_error(error))?;
                 let mut form = Form::new();
                 for (name, value) in fields {
@@ -1304,8 +1351,8 @@ impl Telegram {
                     };
                     form = form.text(name, value);
                 }
-                let form = form.part("photo", photo);
-                self.post_multipart::<Value>("sendPhoto", form).await?;
+                let form = form.part(field, part);
+                self.post_multipart::<Value>(method, form).await?;
                 Ok(())
             }
         })

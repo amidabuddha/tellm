@@ -1023,6 +1023,28 @@ async fn get_file_bytes_stops_an_unknown_length_body_at_the_limit() {
 }
 
 #[tokio::test]
+async fn text_document_upload_preserves_utf8_reply_and_topic() {
+    let mock = MockTelegram::start(vec![MockResponse::json_ok(json!({ "message_id": 6 }))]);
+    let text = "Отговор A\n\n<tg-button> & **plain text**";
+    client(&mock)
+        .in_topic(-100, 55)
+        .send_text_document(Target::reply(-100, 12), "answers.txt", text.to_owned())
+        .await
+        .unwrap();
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 1);
+    let req = &requests[0];
+    assert_eq!(req.path, format!("/bot{TOKEN}/sendDocument"));
+    let body = std::str::from_utf8(&req.body).unwrap();
+    assert!(body.contains("name=\"document\"; filename=\"answers.txt\""));
+    assert!(body.contains("Content-Type: text/plain"));
+    assert!(body.contains("name=\"message_thread_id\"\r\n\r\n55"));
+    assert!(body.contains("name=\"reply_parameters\""));
+    assert!(body.contains("\"message_id\":12"));
+    assert!(body.contains(text));
+}
+
+#[tokio::test]
 async fn send_photo_preserves_supported_media_types_in_multipart_body() {
     let mock = MockTelegram::start(vec![
         MockResponse::json_ok(json!({ "message_id": 6 })),

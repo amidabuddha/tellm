@@ -26,13 +26,7 @@ use crate::{buttons, commands, groups, model_turn};
 const EXPIRED: &str = "This Council choice has expired.";
 const STOPPED: &str = "Started a new chat and stopped the running Council request. Council keeps any replies it already saved on the Mac.";
 const BUSY: &str = "Council is busy. Wait for the current request to finish.";
-const HELP: &str = "Ask independently with /council QUESTION. Reply with /council to have an answer or text document reviewed.
-
-/council review uses the last answer.
-/council full QUESTION or a reply with /council full previews a full review. Choose who writes the synthesis to approve it. Use /council full alone to continue the latest session.
-/council brief TASK asks the room model to draft a question from the chat for approval (one request).
-/council status checks availability and lets you pause a member.
-/council show [ID] reopens the review with Council’s suggested next step and call estimate.";
+const HELP: &str = "Send /council QUESTION or reply to a message or text document with /council and an optional focus. Choose who writes the conclusion to start the review.";
 const PANEL_LIFE: Duration = Duration::from_secs(30 * 60);
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -95,8 +89,7 @@ struct Assignment {
     question: String,
     source: Option<String>,
     author: Author,
-    draft: bool,
-    full: bool,
+    draft_heading: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -112,16 +105,7 @@ struct Session {
     id: String,
     members: Vec<Member>,
     models: Vec<(String, String)>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Step {
-    Discuss,
-    Defend,
-    Reassess,
-    Resume,
-    Synthesize(Member),
-    Full(Member),
+    writer: Member,
 }
 
 #[derive(Clone)]
@@ -129,17 +113,19 @@ enum Action {
     Request(Box<IncomingMessage>, String),
     Draft,
     Review(Arc<Assignment>),
-    FullReview(Arc<Assignment>),
-    Status,
     Identify(Arc<Assignment>, Option<Member>),
-    Recheck(Arc<Assignment>),
-    Availability(Member, bool),
-    Start(Arc<Assignment>, round::Plan, Option<Member>),
+    Start(Arc<Assignment>, round::Plan, Member),
     Show(Session),
-    Options(Session),
-    Continue(Session, view::Offer),
-    Reveal(Session),
+    Finish(Session, view::Offer),
+    Download(Session, view::Document),
+    Notes(Arc<str>),
     Cancel,
+}
+
+impl Action {
+    fn download(&self) -> bool {
+        matches!(self, Self::Download(..) | Self::Notes(_))
+    }
 }
 
 struct Panel {
@@ -147,6 +133,7 @@ struct Panel {
     message_id: i64,
     opened: Instant,
     actions: Vec<Action>,
+    downloads: VecDeque<String>,
 }
 
 struct Job {
@@ -166,8 +153,7 @@ struct State {
     authors: VecDeque<(i64, i64, String)>,
     latest: BTreeMap<i64, (Scope, u64, String, Arc<str>)>,
     limited: BTreeMap<Member, Instant>,
-    // Telegram can redeliver the same update. Only fresh typed commands
-    // need a replay guard. Buttons already consume a single-use panel.
+    // Telegram can redeliver the same typed command.
     seen: VecDeque<(i64, i64)>,
 }
 
@@ -332,11 +318,18 @@ impl Context {
             biased;
             _ = stop.changed() => Err(EXPIRED),
             result = self.handles.telegram.send_message(self.target(), text) =>
-                result.map_err(|_| "Council delivery failed. Use /council show to recover a saved round."),
+                result.map_err(|_| "Council delivery failed. Open /council to recover a saved review."),
         }
     }
 
     async fn panel(&self, text: &str, choices: Vec<(String, Action)>) -> Result<()> {
+        if choices.is_empty() {
+            self.bridge()
+                .state()
+                .panels
+                .retain(|p| p.scope != self.scope);
+            return self.say(text).await;
+        }
         if !self.current().await {
             return Err(EXPIRED);
         }
@@ -354,15 +347,16 @@ impl Context {
             })
             .collect::<Vec<_>>();
         let mut stop = self.stop.clone();
-        let fallback = format!("{text}\nButtons unavailable. No further calls made.");
+        let fallback = format!("{text}\nButtons unavailable. Open /council to try again.");
         let sent = tokio::select! {
             biased;
             _ = stop.changed() => return Err(EXPIRED),
             result = self.handles.telegram.send_buttons_with_fallback(self.target(), text, &rows,
                 &fallback) => result,
         };
-        if let Some(message_id) = sent.map_err(|_| "Could not send Council choices.")?
-            && self.current().await
+        if let Some(message_id) = sent.map_err(
+            |_| "Couldn’t send the Council message. Open /council to check the last result.",
+        )? && self.current().await
         {
             let mut state = self.bridge().state();
             if *self.stop.borrow() {
@@ -376,6 +370,7 @@ impl Context {
                 message_id,
                 opened: Instant::now(),
                 actions,
+                downloads: VecDeque::new(),
             });
             if state.panels.len() > 16 {
                 state.panels.pop_front();
@@ -385,7 +380,7 @@ impl Context {
     }
 
     fn choose(&self, state: &mut State, message: &IncomingMessage, args: &str) -> Result<Action> {
-        if message.button_press.is_some() {
+        if let Some(query) = &message.button_press {
             let choice = args
                 .strip_prefix("choice ")
                 .and_then(|s| s.parse::<usize>().ok())
@@ -404,7 +399,20 @@ impl Context {
                 .get(choice)
                 .cloned()
                 .ok_or(EXPIRED)?;
-            state.panels.remove(index);
+            // Only a read-only download leaves its siblings available.
+            // A replay of the same callback must not resend a document.
+            if action.download() {
+                let seen = &mut state.panels[index].downloads;
+                if seen.contains(query) {
+                    return Err(EXPIRED);
+                }
+                seen.push_back(query.clone());
+                if seen.len() > 32 {
+                    seen.pop_front();
+                }
+            } else {
+                state.panels.remove(index);
+            }
             return Ok(action);
         }
         let key = (message.chat.id, message.message_id);
@@ -418,69 +426,36 @@ impl Context {
         if args.starts_with("choice ") {
             return Err(EXPIRED);
         }
-        let continue_last = args == "full"
-            && message.replied_to().is_none()
-            && !model_turn::has_any_attachment(message);
-        if continue_last || args == "show" || args.starts_with("show ") {
-            let id = args.strip_prefix("show ").map(str::trim);
-            return state
-                .sessions
-                .iter()
-                .rev()
-                .find(|(scope, session)| {
-                    *scope == self.scope && id.is_none_or(|id| id == session.id)
-                })
-                .map(|(_, session)| {
-                    if continue_last {
-                        Action::Options(session.clone())
-                    } else {
-                        Action::Show(session.clone())
-                    }
-                })
-                .ok_or("No such Council session here since the last /new.");
-        }
-        if args == "review"
-            && message.replied_to().is_none()
-            && !model_turn::has_any_attachment(message)
-        {
-            let assignment = self
-                .latest(state)
-                .ok_or("Reply to the answer you want reviewed. I have no recent answer here.")?;
-            return Ok(Action::Review(assignment));
-        }
         Ok(Action::Request(Box::new(message.clone()), args.into()))
     }
 
     async fn run(self, action: Action, button: Option<String>) {
         if let Some(query) = button {
+            let notice = matches!(action, Action::Start(..) | Action::Finish(..))
+                .then_some("Review requested. You can keep chatting.");
             let _ = self
                 .handles
                 .telegram
-                .answer_button(&query, None, false)
+                .answer_button(&query, notice, false)
                 .await;
-            remove_buttons(self.scope.chat, self.reply_to, &self.handles).await;
+            if !action.download() {
+                remove_buttons(self.scope.chat, self.reply_to, &self.handles).await;
+            }
         }
         let result = match action {
             Action::Request(message, args) => self.request(&message, &args).await,
-            Action::Draft => self.draft("").await,
-            Action::Review(assignment) => self.plan(assignment, round::Consent::Direct).await,
-            Action::FullReview(mut assignment) => {
-                Arc::make_mut(&mut assignment).full = true;
-                self.plan(assignment, round::Consent::Preview).await
-            }
-            Action::Status => self.availability(None).await,
+            Action::Draft => self.draft().await,
+            Action::Review(assignment) => self.plan(assignment, None).await,
             Action::Identify(mut assignment, author) => {
                 Arc::make_mut(&mut assignment).author = Author::Chosen(author);
-                self.plan(assignment, round::Consent::Preview).await
+                self.plan(assignment, None).await
             }
-            Action::Recheck(assignment) => self.plan(assignment, round::Consent::Preview).await,
-            Action::Start(assignment, plan, by) => {
-                self.plan(assignment, round::Consent::Approved(plan, by))
-                    .await
-            }
-            Action::Availability(member, pause) => self.availability(Some((member, pause))).await,
+            Action::Start(assignment, plan, by) => self.plan(assignment, Some((plan, by))).await,
+            Action::Show(session) => self.show(&session).await,
+            Action::Finish(session, offer) => self.finish(&session, offer).await,
+            Action::Download(session, document) => self.download(&session, document).await,
+            Action::Notes(text) => self.document("review.txt", text.to_string()).await,
             Action::Cancel => Ok(()),
-            other => self.follow_up(other).await,
         };
         if let Err(message) = result {
             let _ = self.say(message).await;
