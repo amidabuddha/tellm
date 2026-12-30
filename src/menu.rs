@@ -181,6 +181,7 @@ pub fn commands(ctx: &Context) -> Vec<Command> {
                 "/council QUESTION - ask directly, or reply to an answer for review",
                 "/council brief TASK - draft a question from this chat for approval",
                 "/council review - review this room’s latest answer",
+                "/council full QUESTION - preview a full review, or omit the question to continue the last session",
                 "/council status - check or pause a member",
                 "/council show - reopen this conversation’s latest Council session",
             ],

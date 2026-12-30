@@ -12,13 +12,18 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::watch;
 
-use super::{Assignment, Member, Session};
+use super::{Assignment, Member, Session, Step};
 
 const BAD_OUTPUT: &str = "Council returned an unexpected response. Check its version on the Mac.";
 const FAILED: &str = "Council could not finish. Check its setup on the Mac.";
 const TIMEOUT: &str = "Council timed out. Check its saved session on the Mac before retrying.";
 pub(super) const QUOTA: &str = "quota or rate limit";
 const LIMIT: u64 = 16 * 1024 * 1024;
+// A public session view now includes four rounds of replies, parsed
+// positions, their evolution and earlier syntheses in the same object.
+const SESSION_LIMIT: u64 = 64 * 1024 * 1024;
+const TOO_LARGE: &str =
+    "Council’s report is too large for Telegram. Check the saved session on the Mac.";
 
 // Fail as soon as the cap is reached, instead of leaving a child blocked
 // writing to a pipe that nobody is reading while we await its exit.
@@ -88,11 +93,11 @@ pub(super) type Checks = BTreeMap<Member, Check>;
 pub(super) enum Call<'a> {
     Doctor,
     Compare(&'a Assignment, &'a [Member]),
+    Preview(&'a Assignment, &'a [Member], Member),
+    Full(&'a Assignment, &'a [Member], Member),
     Single(&'a Assignment, Member),
     Show(&'a Session),
-    Discuss(&'a Session),
-    Resume(&'a Session),
-    Synthesize(&'a Session, Member),
+    Continue(&'a Session, Step),
     Reveal(&'a Session),
 }
 
@@ -123,6 +128,7 @@ impl Output {
         let json: Value = serde_json::from_slice(stdout).unwrap_or(Value::Null);
         let id = json["id"].as_str().filter(|id| valid_id(id));
         if expected.zip(id).is_some_and(|(a, b)| a != b)
+            || expected.zip(early).is_some_and(|(a, b)| a != b)
             || early.zip(id).is_some_and(|(a, b)| a != b)
         {
             return Err(BAD_OUTPUT);
@@ -144,6 +150,47 @@ impl Output {
     }
 }
 
+// Use a generated, owner-only file so Council places this text inside
+// its SOURCE boundary. No Telegram path is ever used.
+fn attach(
+    command: &mut Command,
+    assignment: &Assignment,
+) -> Result<Option<tempfile::NamedTempFile>, &'static str> {
+    let Some(text) = &assignment.source else {
+        return Ok(None);
+    };
+    let mut file = tempfile::Builder::new()
+        .prefix("source-")
+        .suffix(".txt")
+        .tempfile()
+        .map_err(|_| FAILED)?;
+    file.write_all(text.as_bytes()).map_err(|_| FAILED)?;
+    command.arg("--file").arg(file.path());
+    Ok(Some(file))
+}
+
+fn continuation(command: &mut Command, session: &Session, step: Step) -> Result<(), &'static str> {
+    let id = session.id.as_str();
+    match step {
+        Step::Discuss => command.args(["discuss", id]),
+        Step::Defend => command.args(["defend", id]),
+        Step::Reassess => command.args(["reassess", id]),
+        Step::Resume => command.args(["resume", id]),
+        Step::Synthesize(by) | Step::Full(by) => {
+            if !session.members.contains(&by) {
+                return Err(BAD_OUTPUT);
+            }
+            if matches!(step, Step::Full(_)) {
+                command.args(["run", "--from", id, "--flow", "deep"]);
+            } else {
+                command.args(["synthesize", id]);
+            }
+            command.args(["--by", by.key()])
+        }
+    };
+    Ok(())
+}
+
 pub(super) async fn invoke(
     binary: &Path,
     call: Call<'_>,
@@ -162,78 +209,73 @@ pub(super) async fn invoke(
     let mut source = None;
     let single_task;
     let mut input = "";
-    let mut expected = None;
-    let mut timeout = Duration::from_secs(30 * 60);
+    let expected = match call {
+        Call::Show(s) | Call::Continue(s, _) | Call::Reveal(s) => {
+            if !valid_id(&s.id) {
+                return Err(BAD_OUTPUT);
+            }
+            Some(s.id.as_str())
+        }
+        _ => None,
+    };
+    let timeout = match call {
+        Call::Doctor | Call::Preview(..) => Duration::from_secs(90),
+        // A deep workflow can run all five stages in one process.
+        Call::Full(..) | Call::Continue(_, Step::Full(_)) => Duration::from_secs(5 * 30 * 60),
+        _ => Duration::from_secs(30 * 60),
+    };
+    let limit = match call {
+        Call::Full(..) | Call::Show(_) | Call::Continue(..) => SESSION_LIMIT,
+        _ => LIMIT,
+    };
     match call {
         Call::Doctor => {
             command.arg("doctor");
-            timeout = Duration::from_secs(90);
         }
-        Call::Compare(assignment, _) | Call::Single(assignment, _) => {
-            if let Call::Compare(_, members) = call {
-                command
-                    .args(["compare", "-", "--claims", "--participants"])
-                    .arg(
-                        members
-                            .iter()
-                            .map(|m| m.key())
-                            .collect::<Vec<_>>()
-                            .join(","),
-                    );
-                input = &assignment.question;
-            } else if let Call::Single(_, by) = call {
-                // Council's one-participant command supports notes without
-                // edits. Only the temporary copy can be a proposal target.
-                if assignment.source.is_none() {
-                    return Err(FAILED);
+        Call::Compare(assignment, members)
+        | Call::Preview(assignment, members, _)
+        | Call::Full(assignment, members, _) => {
+            if let Call::Preview(_, _, by) | Call::Full(_, _, by) = call {
+                if !members.contains(&by) {
+                    return Err(BAD_OUTPUT);
                 }
-                command.args(["propose", "-", "--by", by.key()]);
-                single_task = format!(
-                    "{}\nThis is a read-only review. Do not edit the source. Use the NO CHANGES format and put your full independent review in the explanation.",
-                    assignment.question
-                );
-                input = &single_task;
+                command.args(["run", "-", "--flow", "deep", "--by", by.key()]);
+                if matches!(call, Call::Preview(..)) {
+                    command.arg("--dry-run");
+                }
+            } else {
+                command.args(["compare", "-", "--claims"]);
             }
-            if let Some(text) = &assignment.source {
-                // Use a generated, owner-only file so Council places this text
-                // inside its SOURCE boundary. No Telegram path is ever used.
-                let mut file = tempfile::Builder::new()
-                    .prefix("source-")
-                    .suffix(".txt")
-                    .tempfile()
-                    .map_err(|_| FAILED)?;
-                file.write_all(text.as_bytes()).map_err(|_| FAILED)?;
-                command.arg("--file").arg(file.path());
-                source = Some(file);
-            }
+            command.arg("--participants").arg(
+                members
+                    .iter()
+                    .map(|m| m.key())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+            input = &assignment.question;
+            source = attach(&mut command, assignment)?;
         }
-        Call::Show(session)
-        | Call::Discuss(session)
-        | Call::Resume(session)
-        | Call::Synthesize(session, _)
-        | Call::Reveal(session) => {
-            if !valid_id(&session.id) {
-                return Err(BAD_OUTPUT);
+        Call::Single(assignment, by) => {
+            // Council's one-participant command supports notes without
+            // edits. Only the temporary copy can be a proposal target.
+            if assignment.source.is_none() {
+                return Err(FAILED);
             }
-            expected = Some(session.id.as_str());
-            match call {
-                Call::Show(_) => {
-                    command.args(["show", &session.id]);
-                }
-                Call::Discuss(_) => {
-                    command.args(["discuss", &session.id]);
-                }
-                Call::Resume(_) => {
-                    command.args(["resume", &session.id]);
-                }
-                Call::Synthesize(_, by) => {
-                    command.args(["synthesize", &session.id, "--by", by.key()]);
-                }
-                Call::Reveal(_) => {
-                    command.args(["reveal", &session.id]);
-                }
-                _ => unreachable!(),
-            }
+            command.args(["propose", "-", "--by", by.key()]);
+            single_task = format!(
+                "{}\nThis is a read-only review. Do not edit the source. Use the NO CHANGES format and put your full independent review in the explanation.",
+                assignment.question
+            );
+            input = &single_task;
+            source = attach(&mut command, assignment)?;
+        }
+        Call::Show(session) => {
+            command.args(["show", &session.id]);
+        }
+        Call::Continue(session, step) => continuation(&mut command, session, step)?,
+        Call::Reveal(session) => {
+            command.args(["reveal", &session.id]);
         }
     }
     let mut child = command.spawn().map_err(|_| FAILED)?;
@@ -252,7 +294,7 @@ pub(super) async fn invoke(
         _ = stop.changed() => Err(FAILED),
         _ = tokio::time::sleep(timeout) => Err(TIMEOUT),
         result = async {
-            tokio::try_join!(write, read_bounded(stdout, &mut data, LIMIT),
+            tokio::try_join!(write, read_bounded(stdout, &mut data, limit),
                 read_bounded(stderr, &mut diagnostics, 128 * 1024), child.wait())
         } => result.map_err(|_| FAILED),
     };
@@ -276,8 +318,11 @@ pub(super) async fn invoke(
             }
             // The CLI prints its session id before it starts a paid call.
             // Retain that id on interruption even without a JSON response.
-            if !*stop.borrow() && matches!(call, Call::Compare(..)) {
+            if !*stop.borrow() && matches!(call, Call::Compare(..) | Call::Full(..)) {
                 return Output::parse(&[], &diagnostics, false, expected).map_err(|_| error);
+            }
+            if data.len() as u64 > limit {
+                return Err(TOO_LARGE);
             }
             Err(error)
         }

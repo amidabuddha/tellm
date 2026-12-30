@@ -21,9 +21,12 @@ case "$2" in
 doctor)
     cat doctor
     if grep -q 'false' doctor; then exit 1; fi ;;
-compare|propose)
-    test "$3" = -
-    cat > question
+compare|propose|run)
+    if [ "$3" = - ]; then
+        cat > question
+    else
+        test "$2" = run && test "$3" = --from && test "$4" = 1234567890abcdef || exit 10
+    fi
     for option in "$@"; do
         if [ "${copy:-}" = yes ]; then
             cp "$option" source
@@ -32,6 +35,20 @@ compare|propose)
         fi
         if [ "$option" = --file ]; then copy=yes; fi
     done
+    if [ "$2" = run ]; then
+        case " $* " in
+            *" --dry-run "*)
+                test "$3" = -
+                test "$4" = --flow && test "$5" = deep && test "$6" = --by || exit 11
+                printf '{"ok":true,"flow":"deep","dry_run":true,"by":"%s","calls":%s,"upper_bound":true}\n' "$7" "$(cat estimate)"
+                exit ;;
+        esac
+        echo 'session: 1234567890abcdef' >&2
+        cp workflow show
+        if [ -e failed ]; then cat failed; exit 1; fi
+        cat show
+        exit
+    fi
     if [ "$2" = propose ]; then
         if [ -e quota ]; then
             echo '{"ok":false,"error":"claude: quota or rate limit exceeded SECRET"}'
@@ -51,6 +68,8 @@ compare|propose)
         while [ ! -e go ]; do sleep 0.05; done
     fi
     if [ -e late ]; then
+        cp show resumed
+        echo '{"ok":true,"id":"1234567890abcdef","status":"incomplete","stage":"answers"}' > show
         echo '{"ok":false,"id":"1234567890abcdef","status":"incomplete","participants":[{"name":"codex","state":"failed","error":"quota or rate limit exceeded SECRET"},{"name":"claude","state":"saved"}]}'
         exit 1
     fi
@@ -60,13 +79,21 @@ show)
 discuss)
     cp discussion show
     echo '{"ok":true,"id":"1234567890abcdef","discussion":"complete"}' ;;
+defend)
+    cp defense show
+    echo '{"ok":true,"id":"1234567890abcdef","defense":"complete"}' ;;
+reassess)
+    cp reassessment show
+    echo '{"ok":true,"id":"1234567890abcdef","reassessment":{"status":"complete"}}' ;;
 resume)
+    cp resumed show
     echo '{"ok":true,"id":"1234567890abcdef","status":"complete"}' ;;
 synthesize)
     if [ -e quota ]; then
         echo '{"ok":false,"id":"1234567890abcdef","by":"claude","error":"claude: quota or rate limit exceeded SECRET"}'
         exit 1
     fi
+    if [ -e synthesized ]; then cp synthesized show; fi
     echo '{"ok":true,"id":"1234567890abcdef","by":"claude","text":"A synthesis"}' ;;
 reveal)
     echo '{"ok":true,"id":"1234567890abcdef","participants":[{"label":"A","participant":"agy","served_model":"unverified"},{"label":"B","participant":"codex"},{"label":"C","participant":"claude"}]}' ;;
@@ -152,6 +179,33 @@ impl Fixture {
 
     fn read(&self, file: &str) -> String {
         fs::read_to_string(self.dir.path().join(file)).unwrap_or_default()
+    }
+
+    fn json(&self, file: &str) -> Value {
+        serde_json::from_str(&self.read(file)).unwrap()
+    }
+
+    fn buttons(&self) -> Vec<String> {
+        let requests = self.telegram.requests();
+        let panel = requests
+            .iter()
+            .rfind(|r| r.path.ends_with("/sendMessage"))
+            .unwrap();
+        panel.json_body()["reply_markup"]["inline_keyboard"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r[0]["text"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    async fn select(&self, prefix: &str) {
+        let buttons = self.buttons();
+        let index = buttons
+            .iter()
+            .position(|b| b.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no {prefix} in {buttons:?}"));
+        self.tap(index).await;
     }
 
     async fn wait(&self) {
@@ -780,4 +834,451 @@ async fn only_selected_text_files_can_be_sent_and_file_names_are_data() {
     f.send(request).await;
     assert_eq!(f.read("calls").matches("compare").count(), 1);
     assert!(f.sent().contains("4 MiB"));
+}
+
+// Mirror the public --json views, including the distinction between an
+// incomplete stage, a skipped stage and a completed subset of reviewers.
+fn next_step(action: &str, calls: usize, finish: Option<usize>) -> Value {
+    let by = action == "synthesize";
+    let args = if by { " --by NAME" } else { "" };
+    json!({
+        "action":action, "reason":format!("Reason for {action}."),
+        "question":format!("Proceed with {action}? {calls} model calls."),
+        "calls":calls, "calls_max":null, "needs":if by { vec!["by"] } else { vec![] },
+        "command":format!("council {action} 1234567890abcdef{args}"),
+        "finish":finish.map(|n| json!({"command":"council run --from 1234567890abcdef --flow deep --by NAME",
+                                       "calls_max":n,"needs":["by"]})),
+    })
+}
+
+impl Fixture {
+    fn workflow(&self, n: usize) {
+        self.answers(n);
+        self.write("estimate", json!(4 * n + 1));
+        let mut view = self.json("show");
+        view["next_step"] = next_step("discuss", n, Some(3 * n + 1));
+        view["defense"] = json!({"status":"none"});
+        view["reassessment"] = json!({"status":"none"});
+        self.write("show", view.clone());
+        view["discussion"] = self.json("discussion")["discussion"].take();
+        view["discussion"]["tally"] = json!([
+            {"claim":"A1","dispute":1,"unsure":0}, {"claim":"B1","dispute":0,"unsure":1}
+        ]);
+        view["coverage"] = json!({"warnings":[{"kind":"self_reported_truncation",
+            "message":"Reviewer X reported truncated input."}],"discussion":{"missing_positions":2}});
+        view["next_step"] = next_step("defend", n, Some(n + 2));
+        self.write("discussion", view.clone());
+        let replies: Vec<_> = "ABC"
+            .chars()
+            .take(n)
+            .map(|c| json!({"label":c,"text":format!("Defense from {c}")}))
+            .collect();
+        view["defense"] = json!({"status":"complete","replies":replies});
+        view["next_step"] = next_step("reassess", 1, Some(2));
+        self.write("defense", view.clone());
+        view["reassessment"] = json!({"status":"complete",
+            "replies":[{"label":"Y","text":"Follow-up from Y"}],
+            "evolution":[{"reviewer":"Y","claim":"A1","unresolved":false},
+                         {"reviewer":"Y","claim":"B1","unresolved":true}]});
+        view["next_step"] = next_step("synthesize", 1, None);
+        self.write("reassessment", view.clone());
+        view["syntheses"] = json!([{"by":"claude","text":"A synthesis","stage":"reassessment"}]);
+        view["next_step"] = json!({"action":"decide","calls":0,"reason":"Choose what to accept. To draft a change: council propose SECRET",
+                                  "command":null,"needs":[],"finish":null});
+        self.write("synthesized", view.clone());
+        view["flow"] = json!("deep");
+        view["stages"] = json!([{"stage":"synthesize","calls":1,"status":"ran"}]);
+        self.write("workflow", view);
+    }
+}
+
+#[tokio::test]
+async fn council_guides_each_stage_and_only_challengers_reassess() {
+    let f = Fixture::new().await;
+    f.workflow(3);
+    f.ask("/council how?").await;
+    assert!(f.panel().contains("Reason for discuss."));
+    assert!(f.panel().contains("Proceed with discuss?"));
+    assert!(f.panel().contains("up to 10 calls"));
+    f.select("Yes · Discuss · 3 calls").await;
+    assert!(f.panel().contains("2 missing reviewer positions"));
+    assert!(f.panel().contains("truncated input"));
+    assert!(
+        f.panel()
+            .contains("Disputed or uncertain points · 2 (A1, B1)")
+    );
+    f.select("Yes · Defend · 3 calls").await;
+    assert!(f.sent().contains("Defense from C"));
+    assert!(f.panel().contains("Reason for reassess."));
+    f.select("Yes · Reassess · 1 call").await;
+    assert!(f.sent().contains("Reassessment Y"));
+    assert!(f.panel().contains("Unresolved objections · 1 (B1)"));
+    assert!(!f.panel().contains("A1"));
+    f.select("Yes · Synthesize · Claude").await;
+    assert!(f.panel().contains("Choose what to accept."));
+    assert!(
+        f.buttons()
+            .contains(&"Synthesize · Claude · 0 calls".into())
+    );
+    assert!(!f.buttons().iter().any(|b| b.starts_with("Yes")));
+    for message in [
+        "Text A",
+        "Text X",
+        "Defense from C",
+        "Follow-up from Y",
+        "A synthesis",
+    ] {
+        assert_eq!(f.sent().matches(message).count(), 1, "{message}");
+    }
+    for op in ["discuss", "defend", "reassess", "synthesize"] {
+        assert_eq!(
+            f.read("calls")
+                .matches(&format!("--json {op} 1234567890abcdef"))
+                .count(),
+            1
+        );
+    }
+    assert!(!f.read("calls").contains("reveal"));
+    assert!(!f.sent().contains("SECRET"));
+}
+
+#[tokio::test]
+async fn full_review_uses_one_approval_and_never_asks_the_original_author() {
+    let f = Fixture::new().await;
+    f.workflow(2);
+    let mut request = f.review("alpha");
+    request.text = Some("/council full check the arithmetic".into());
+    f.send(request).await;
+    assert!(f.panel().contains("Codex wrote the answer"));
+    assert!(f.panel().contains("up to 9 calls"));
+    assert!(!f.buttons().iter().any(|b| b.contains("Codex")));
+    assert_eq!(f.read("calls").matches("--json run -").count(), 1);
+    assert!(
+        f.read("calls")
+            .contains("--dry-run --participants claude,agy --file")
+    );
+    let old = f.panel_id();
+    f.select("Full review · Claude").await;
+    f.send(f.press(old, 0)).await;
+    assert_eq!(
+        f.read("calls")
+            .matches("run - --flow deep --by claude --participants claude,agy --file")
+            .count(),
+        1
+    );
+    assert_eq!(
+        f.read("question").lines().last().unwrap(),
+        "check the arithmetic"
+    );
+    assert_eq!(f.read("source"), "Earlier answer");
+    assert!(!std::path::Path::new(f.read("path").trim()).exists());
+    assert!(!f.read("calls").contains("compare"));
+    assert!(f.sent().contains("A synthesis"));
+    assert!(f.sent().contains("Follow-up from Y"));
+    assert!(f.panel().contains("Unresolved objections"));
+    assert!(f.provider.requests().is_empty());
+}
+
+#[tokio::test]
+async fn finish_reuses_the_scoped_session_and_does_not_repeat_completed_replies() {
+    let f = Fixture::new().await;
+    f.workflow(3);
+    f.ask("/council how?").await;
+    f.select("Yes · Discuss").await;
+    f.ask("/council full").await;
+    assert!(f.panel().contains("up to 5 calls"));
+    f.select("Full review · Claude").await;
+    assert_eq!(f.read("calls").matches("compare").count(), 1);
+    assert_eq!(
+        f.read("calls")
+            .matches("run --from 1234567890abcdef --flow deep --by claude\n")
+            .count(),
+        1
+    );
+    assert_eq!(f.sent().matches("Text A").count(), 1);
+    assert_eq!(f.sent().matches("Text X").count(), 1);
+    assert!(f.sent().contains("Defense from B"));
+    f.ask("/council show").await;
+    assert_eq!(f.sent().matches("Follow-up from Y").count(), 2);
+    assert_eq!(f.sent().matches("A synthesis").count(), 2);
+    f.command("/new").await;
+    f.ask("/council full").await;
+    assert!(f.sent().contains("No such Council session"));
+    assert_eq!(f.read("calls").matches("run --from").count(), 1);
+}
+
+#[tokio::test]
+async fn changing_the_quote_or_original_settings_invalidates_the_button() {
+    let f = Fixture::new().await;
+    f.workflow(3);
+    f.ask("/council full evaluate this").await;
+    f.write("estimate", json!(14));
+    f.select("Full review · Claude").await;
+    assert!(f.panel().contains("up to 14 calls"));
+    assert!(f.panel().contains("changed"));
+    assert!(
+        !f.read("calls")
+            .lines()
+            .any(|c| c.contains("run -") && !c.contains("--dry-run"))
+    );
+    f.ask("/council how?").await;
+    let mut view = f.json("show");
+    view["next_step"]["finish"]["calls_max"] = json!(11);
+    f.write("show", view);
+    f.select("Full review · Claude").await;
+    assert!(f.panel().contains("estimate changed"));
+    assert!(!f.read("calls").contains("run --from"));
+    let mut doctor = f.json("doctor");
+    doctor["participants"]["codex"]["effort"] = json!("different");
+    f.write("doctor", doctor);
+    f.select("Yes · Discuss").await;
+    assert!(f.panel().contains("original members"));
+    assert!(!f.read("calls").contains("discuss"));
+}
+
+#[tokio::test]
+async fn incomplete_deep_rounds_hide_partial_replies_and_resume_only_on_request() {
+    for stage in ["defense", "reassessment"] {
+        let f = Fixture::new().await;
+        f.workflow(3);
+        let mut partial = f.json(if stage == "defense" {
+            "discussion"
+        } else {
+            "defense"
+        });
+        partial[stage] =
+            json!({"status":"incomplete","replies":[{"text":"SECRET"}],"hint":"SECRET"});
+        partial["next_step"] = next_step("resume", 1, Some(3));
+        f.write("workflow", partial);
+        f.write(
+            "failed",
+            json!({"ok":false,"id":"1234567890abcdef","status":"complete","flow":"deep",
+            "stage":stage,"error":"SECRET","hint":"SECRET"}),
+        );
+        f.write("resumed", f.json(stage));
+        f.ask("/council full check this").await;
+        f.select("Full review · Claude").await;
+        assert!(f.panel().contains(&format!("Incomplete {stage}")));
+        assert!(!f.read("calls").contains("resume"));
+        assert!(!f.sent().contains("SECRET"));
+        assert!(f.sent().contains("Text X"));
+        f.select("Yes · Resume missing replies · 1 call").await;
+        assert_eq!(
+            f.read("calls").matches("resume 1234567890abcdef").count(),
+            1
+        );
+        assert_eq!(f.sent().matches("Text X").count(), 1);
+        assert_eq!(f.sent().matches("Defense from B").count(), 1);
+        assert!(!f.sent().contains("A synthesis"));
+        assert!(!f.read("calls").contains("run --from"));
+    }
+}
+
+#[tokio::test]
+async fn cached_syntheses_are_read_without_spending_even_if_the_stage_changes() {
+    let f = Fixture::new().await;
+    f.workflow(3);
+    f.write("show", f.json("synthesized"));
+    f.ask("/council hi").await;
+    assert!(!f.panel().contains("propose"));
+    f.select("Synthesize · Claude · 0 calls").await;
+    assert_eq!(f.sent().matches("A synthesis").count(), 2);
+    f.write("show", f.json("reassessment"));
+    f.select("Synthesize · Claude · 0 calls").await;
+    assert!(f.panel().contains("estimate changed"));
+    assert!(!f.read("calls").contains("--json synthesize"));
+    assert_eq!(f.read("calls").matches("--json doctor").count(), 1);
+}
+
+#[tokio::test]
+async fn the_cli_can_skip_defense_and_reuse_a_named_synthesizer() {
+    let f = Fixture::new().await;
+    f.workflow(3);
+    let mut view = f.json("discussion");
+    view["discussion"]["tally"] = json!([]);
+    view["syntheses"] = json!([{"by":"claude","text":"Earlier synthesis","stage":"answers"}]);
+    let mut step = next_step("synthesize", 1, None);
+    step["needs"] = json!([]);
+    step["command"] = json!("council synthesize 1234567890abcdef --by claude");
+    view["next_step"] = step;
+    f.write("show", view);
+    f.ask("/council hi").await;
+    assert!(f.sent().contains("Synthesis by Claude after answers"));
+    assert!(f.buttons()[0].starts_with("Yes · Synthesize · Claude · 1 call"));
+    assert!(
+        !f.buttons()
+            .iter()
+            .any(|b| b.contains("Defend") || b.contains("Full review"))
+    );
+    f.select("Yes · Synthesize").await;
+    assert!(
+        f.read("calls")
+            .contains("synthesize 1234567890abcdef --by claude")
+    );
+}
+
+#[tokio::test]
+async fn cli_hints_never_select_another_session_an_excluded_author_or_a_write_operation() {
+    let f = Fixture::new().await;
+    f.workflow(2);
+    let mut view = f.json("show");
+    view["next_step"]["command"] = json!("council delete 1111111111111111 --yes SECRET");
+    view["next_step"]["finish"] = json!({"calls_max":7,"needs":[],
+        "command":"council run --from 1234567890abcdef --flow deep --by codex"});
+    f.write("show", view);
+    f.send(f.review("alpha")).await;
+    assert!(
+        !f.buttons()
+            .iter()
+            .any(|b| b.contains("Full review") || b.contains("Codex"))
+    );
+    assert!(!f.panel().contains("SECRET"));
+    f.select("Yes · Discuss").await;
+    assert!(f.read("calls").contains("discuss 1234567890abcdef"));
+    assert!(!f.read("calls").contains("delete"));
+    for action in ["apply", "propose_again", "start_over", "unknown"] {
+        let mut view = f.json("discussion");
+        view["next_step"] = next_step(action, 1, Some(3));
+        f.write("show", view);
+        f.ask("/council full").await;
+        assert!(
+            !f.buttons()
+                .iter()
+                .any(|b| b.contains("Yes") || b.contains("Full review"))
+        );
+    }
+    assert!(!f.read("calls").contains("apply"));
+    assert!(!f.read("calls").contains("propose"));
+}
+
+#[tokio::test]
+async fn a_full_review_rechecks_reduced_lineups_and_keeps_single_reviews_separate() {
+    let f = Fixture::new().await;
+    f.ready(&["agy"]);
+    f.workflow(2);
+    f.ask("/council full compare").await;
+    assert!(f.panel().contains("Gemini unavailable"));
+    f.ready(&[]);
+    f.workflow(3);
+    f.select("Full review · Claude").await;
+    assert!(f.panel().contains("Availability changed"));
+    assert!(f.panel().contains("up to 13 calls"));
+    assert!(
+        !f.read("calls")
+            .lines()
+            .any(|c| c.contains("--json run") && !c.contains("--dry-run"))
+    );
+    let mut request = f.review("alpha");
+    request.message_id = 450;
+    request.text = Some("/council full".into());
+    f.ready(&["agy"]);
+    f.send(request).await;
+    assert!(f.panel().contains("Only Claude"));
+    assert!(!f.buttons().iter().any(|b| b.contains("Full review")));
+    assert!(!f.read("calls").contains("propose"));
+    f.select("Request one review").await;
+    assert!(f.sent().contains("Single review by Claude"));
+}
+
+#[tokio::test]
+async fn expanded_json_and_long_replies_are_delivered_with_a_bounded_keyboard() {
+    let f = Fixture::new().await;
+    f.workflow(3);
+    let mut view = f.json("discussion");
+    // More than the old limit in an unused part of the structured report.
+    view["claims"] = json!([{"id":"A1","text":"x".repeat(16 * 1024 * 1024)}]);
+    view["answers"][0]["text"] = json!(format!(
+        "Start of answer\n{}\nEnd of answer",
+        "w".repeat(40_000)
+    ));
+    view["next_step"]["reason"] = json!("🌐".repeat(3000));
+    view["next_step"]["question"] = json!("🌐".repeat(3000));
+    view["next_step"]["calls"] = Value::Null;
+    view["next_step"]["calls_max"] = json!(3);
+    view["coverage"]["warnings"] = json!(vec![json!({"message":"🌐".repeat(3000)}); 10]);
+    f.write("show", view);
+    f.ask("/council hi").await;
+    assert!(f.sent().contains("Start of answer"));
+    assert!(f.sent().contains("End of answer"));
+    assert!(f.sent().contains("Text Z"));
+    assert!(f.panel().contains("7 more coverage warnings"));
+    assert!(f.panel().encode_utf16().count() < tellm_telegram::TEXT_CHUNK_SIZE);
+    assert!(f.buttons()[0].contains("up to 3 calls"));
+}
+
+#[tokio::test]
+async fn a_failed_final_synthesis_is_not_an_invitation_to_repeat_the_whole_review() {
+    let f = Fixture::new().await;
+    f.workflow(3);
+    f.write("workflow", f.json("reassessment"));
+    f.write(
+        "failed",
+        json!({"ok":false,"id":"1234567890abcdef","flow":"deep",
+        "stage":"synthesize","error":"quota SECRET","hint":"SECRET"}),
+    );
+    f.ask("/council full decide").await;
+    f.select("Full review · Claude").await;
+    assert!(f.panel().contains("Synthesis unavailable"));
+    assert!(
+        f.handles
+            .council
+            .state()
+            .limited
+            .contains_key(&Member::Claude)
+    );
+    assert!(!f.panel().contains("SECRET"));
+    assert!(f.buttons()[0].contains("Yes · Synthesize"));
+    assert!(
+        !f.buttons()
+            .iter()
+            .any(|b| b.contains("Resume") || b.contains("Full review"))
+    );
+    assert_eq!(f.sent().matches("Follow-up from Y").count(), 1);
+    assert!(!f.read("calls").contains("--json synthesize"));
+}
+
+#[tokio::test]
+async fn an_interrupted_full_run_recovers_the_early_id_and_waits_for_consent() {
+    let f = Fixture::new().await;
+    f.workflow(3);
+    f.write("resumed", f.json("show"));
+    f.write(
+        "workflow",
+        json!({
+            "ok":true,"id":"1234567890abcdef","status":"incomplete","stage":"answers",
+            "participants":[{"name":"codex","state":"saved"},
+                            {"name":"claude","state":"failed","error":"quota SECRET"},
+                            {"name":"agy","state":"saved"}],
+            "next_step":next_step("resume",1,Some(11))
+        }),
+    );
+    // No JSON on stdout. Only the early session line survives on stderr.
+    fs::write(f.dir.path().join("failed"), "").unwrap();
+    f.ask("/council full check this").await;
+    f.select("Full review · Claude").await;
+    assert!(f.panel().contains("1234567890abcdef"));
+    assert!(f.panel().contains("quota or rate limit"));
+    assert!(!f.panel().contains("SECRET"));
+    assert!(!f.sent().contains("Text A"));
+    assert!(!f.read("calls").contains("--json resume"));
+    f.select("Yes · Resume").await;
+    assert!(f.sent().contains("Text A"));
+    assert_eq!(f.read("calls").matches("--json resume").count(), 1);
+    assert!(!f.read("calls").contains("--json discuss"));
+}
+
+#[tokio::test]
+async fn stale_or_invalid_reassessment_labels_cannot_unblind_or_continue_a_session() {
+    let f = Fixture::new().await;
+    f.workflow(2);
+    f.write("show", f.json("defense"));
+    f.send(f.review("alpha")).await;
+    let mut invalid = f.json("reassessment");
+    invalid["reassessment"]["replies"] = json!([{"label":"Z","text":"SECRET"}]);
+    f.write("show", invalid);
+    f.select("Yes · Reassess").await;
+    assert!(f.sent().contains(round::BAD));
+    assert!(!f.sent().contains("SECRET"));
+    assert!(!f.read("calls").contains("--json reassess"));
+    assert!(!f.read("calls").contains("--json reveal"));
 }

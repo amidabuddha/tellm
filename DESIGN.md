@@ -1568,16 +1568,44 @@ output never trigger Council.
   receives a temporary copy and a request for notes only. Accept only
   an unchanged result with no edits or diff. No application, deletion,
   arbitrary local files or Git operations are exposed.
-- Send each blind answer separately. Buttons request discussion, a
-  named member's synthesis or explicit reveal. A discussion labels its
-  reviewers anew, so it can be revealed again. A failure during a round
-  can leave successful replies saved but hidden by Council. Show the
-  session id and offer `resume` for missing calls only. No automatic
-  repeat or API fallback. `/council show [ID]` reads a saved session of
-  this room and topic since the last `/new`, defaulting to the latest.
-  Only the last 32 session references are held in memory. Council
-  independently retains plaintext sessions and single-review records on
-  the Mac.
+- `/council full QUESTION`, a reply with `/council full [FOCUS]` or the
+  full review button for the latest answer previews Council's deep
+  workflow. Apply the same source, author and availability checks.
+  Get the call estimate from `run - --flow deep --by MEMBER --dry-run`
+  with the selected participants. Choosing one to write the synthesis
+  approves the whole run, including discussion, defense and reassessment
+  where applicable. Check the estimate again with the chosen member.
+  A changed estimate or lineup needs fresh approval. With one reviewer
+  only the separate notes-only option is available.
+- Council's `next_step` supplies the recommendation, reason, question
+  and call count or upper bound. A **Yes** button can discuss, defend,
+  reassess, resume or request synthesis. A `finish` offer gives a separate
+  **Full review** choice for the remaining stages using
+  `run --from ID --flow deep --by MEMBER`. Only original participants
+  can synthesize. Match a previously selected name against a fixed
+  command template. Never execute a returned command or hint. Terminal
+  advice, unknown actions and proposals cannot trigger a new operation.
+  Older views without advice retain the original discussion, synthesis,
+  reveal and resume controls.
+- `/council full` alone reopens the latest session's choices without
+  spending quota. `/council show [ID]` also sends all completed rounds,
+  defaulting to the latest session. Both use only sessions of this room
+  and topic since the last `/new`. Follow-ups reuse the selected session
+  without resending the question or files. Recheck the public view and
+  original model settings before spending. A changed offer needs a fresh
+  decision. Read cached syntheses directly from the view for zero calls.
+- Send each new blind reply separately. Defenses keep the answer labels.
+  Discussion has its own reviewer labels, so it can be revealed again.
+  Reassessment can include just a subset of those labels. Never identify
+  challengers from failures. Highlight coverage warnings, missing reviewer
+  positions and disputed points. After reassessment use Council's
+  unresolved flags, since the original tallies never change.
+- A failed stage can leave successful replies saved but hidden by Council.
+  Show completed stages and the session id. Offer `resume` for missing
+  calls only. A failed synthesis leaves the rounds intact. No automatic
+  retry or API fallback. Only the last 32 session references are held in
+  memory. Council independently retains plaintext sessions and
+  single-review records on the Mac.
 
 One background job at a time leaves the room worker free. Each keyboard
 is single use, bound to its message, room and topic, and expires after 30
@@ -1588,8 +1616,11 @@ retires pending work and says when that stopped a request. A terminal
 reset, revocation, migration, switching a group to shared and shutdown
 retire it silently. The CLI runs directly with fixed operations, typed
 participants, validated session ids, questions on stdin and generated
-private temporary source files. Its JSON views supply results. Never read Council's private state or relay raw process
-diagnostics to Telegram or logs.
+private temporary source files. JSON reports from `show`, deep runs
+and continuation steps are limited to 64 MiB, other responses to 16 MiB. Allow up
+to 30 minutes per standalone round and 150 minutes per deep workflow.
+Never read Council's private state or relay raw process diagnostics to
+Telegram or logs.
 
 ## Access control (ported + hardened)
 

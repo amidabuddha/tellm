@@ -37,6 +37,7 @@ impl Context {
             source: Some(text.to_string()),
             author: Author::Model(model.clone()),
             draft: false,
+            full: false,
         }))
     }
 
@@ -60,7 +61,14 @@ impl Context {
             if let Some(assignment) = self.latest(&state) {
                 let text = assignment.source.as_deref().unwrap_or_default();
                 let snippet = crate::buttons::cut(text, 34).replace(['\n', '\r'], " ");
-                actions.push((format!("Review “{snippet}”"), Action::Review(assignment)));
+                actions.push((
+                    format!("Review “{snippet}”"),
+                    Action::Review(assignment.clone()),
+                ));
+                actions.push((
+                    format!("Full review “{snippet}”"),
+                    Action::FullReview(assignment),
+                ));
             }
             actions.push(("Check availability".into(), Action::Status));
             if let Some((_, session)) = state
@@ -104,8 +112,12 @@ impl Context {
             }
             return self.draft(task).await;
         }
+        let full = subcommand(args, "full");
         let review = reply.and_then(|_| subcommand(args, "review"));
-        let focus = review.or_else(|| subcommand(args, "ask")).unwrap_or(args);
+        let focus = full
+            .or(review)
+            .or_else(|| subcommand(args, "ask"))
+            .unwrap_or(args);
         let (source, author) = if let Some(reply) = reply {
             self.quoted(message, reply).await?
         } else {
@@ -128,6 +140,7 @@ impl Context {
             source,
             author,
             draft: false,
+            full: full.is_some(),
         });
         if matches!(assignment.author, Author::Unknown) {
             let mut choices: Vec<_> = ALL
@@ -313,6 +326,7 @@ impl Context {
                 source: None,
                 author: Author::Question,
                 draft: true,
+                full: false,
             }),
             Consent::Preview,
         )
