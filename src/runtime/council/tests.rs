@@ -1090,6 +1090,56 @@ async fn failed_preflight_keeps_the_question_but_requires_another_approval() {
     assert!(f.panel().starts_with("A synthesis"));
 }
 
+#[test]
+fn stage_errors_do_not_confuse_author_or_quotation_with_sign_in_or_quota() {
+    assert_eq!(client::reason("author response missing"), None);
+    assert_eq!(client::reason("invalid quotation"), None);
+    assert_eq!(client::reason("request timed out"), Some("timed out"));
+    assert_eq!(client::reason("not authenticated"), Some("sign-in needed"));
+}
+
+#[tokio::test]
+async fn mid_round_failures_report_only_current_public_diagnostics() {
+    for (stage, before) in [
+        ("discussion", "show"),
+        ("defense", "discussion"),
+        ("reassessment", "defense"),
+    ] {
+        let f = Fixture::new().await;
+        let mut partial = f.json(before);
+        partial[stage] = json!({"status":"incomplete"});
+        partial["next_step"] = next_step("resume", 1, Some(4));
+        // Stale answer diagnostics are unrelated to the interrupted round.
+        partial["participants"] = json!([{"name":"codex","state":"failed","error":"quota SECRET"}]);
+        f.write("workflow", partial);
+        match stage {
+            "discussion" => f.write(
+                "failed",
+                json!({
+                    "ok":false, "stage":stage, "error":"quota exceeded SECRET"
+                }),
+            ),
+            "defense" => fs::write(f.dir.path().join("failed"), "").unwrap(),
+            _ => f.write(
+                "failed",
+                json!({
+                    "ok":false, "stage":stage, "error":"quota SECRET",
+                    "participants":[{"name":"agy","state":"failed","error":"quota SECRET"}]
+                }),
+            ),
+        }
+        f.ask("/council check").await;
+        f.select("Claude").await;
+        let panel = f.panel();
+        assert!(panel.contains(&format!("stopped during {stage}")));
+        assert_eq!(panel.contains("quota or rate limit"), stage == "discussion");
+        assert!(!panel.contains("Codex") && !panel.contains("Gemini"));
+        assert!(!f.sent().contains("SECRET"));
+        assert!(f.handles.council.state().limited.is_empty());
+        assert!(!f.read("calls").contains("run --from"));
+    }
+}
+
 #[tokio::test]
 async fn partial_reviews_hide_all_replies_and_finish_in_one_approved_continuation() {
     for (stage, before) in [("defense", "discussion"), ("reassessment", "defense")] {

@@ -75,17 +75,28 @@ impl Check {
 // details and provider output that must never go to logs or Telegram.
 pub(super) fn reason(error: &str) -> Option<&'static str> {
     let lower = error.to_ascii_lowercase();
-    ["quota", "rate limit", "usage limit"]
-        .iter()
-        .any(|s| lower.contains(s))
-        .then_some(QUOTA)
-        .or_else(|| lower.contains("auth").then_some("sign-in needed"))
-        .or_else(|| {
-            lower
-                .contains("isolation")
-                .then_some("isolation check needed")
-        })
-        .or_else(|| lower.contains("unavailable").then_some("unavailable"))
+    // An author or a quotation in a stage error says nothing about sign-in
+    // or quota. Match diagnostic words, not fragments of those nouns.
+    let words = || lower.split(|c: char| !c.is_ascii_alphabetic());
+    if words().any(|w| w == "quota")
+        || lower.contains("rate limit")
+        || lower.contains("usage limit")
+    {
+        Some(QUOTA)
+    } else if words().any(|w| {
+        matches!(
+            w,
+            "auth" | "authenticated" | "unauthenticated" | "authentication" | "unauthorized"
+        )
+    }) {
+        Some("sign-in needed")
+    } else if lower.contains("isolation") {
+        Some("isolation check needed")
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        Some("timed out")
+    } else {
+        lower.contains("unavailable").then_some("unavailable")
+    }
 }
 
 pub(super) type Checks = BTreeMap<Member, Check>;

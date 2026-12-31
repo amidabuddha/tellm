@@ -205,6 +205,10 @@ impl<'a> View<'a> {
         Ok(())
     }
 
+    pub fn incomplete_stage(&self) -> Option<&'static str> {
+        self.incomplete.map(Stage::key)
+    }
+
     // Follow only an explicit offer to finish this review. A failed
     // synthesis can also be the only remaining call. Never run CLI hints.
     pub fn offer(&self, writer: Member) -> Option<Offer> {

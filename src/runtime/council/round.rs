@@ -248,7 +248,7 @@ impl Context {
 
     pub(super) async fn show(&self, session: &Session) -> Result<()> {
         let result = self.call(Call::Show(session)).await?;
-        self.present(session, &result.json, "").await
+        self.present(session, &result.json).await
     }
 
     pub(super) async fn finish(&self, mut session: Session, offer: Offer) -> Result<()> {
@@ -293,14 +293,14 @@ impl Context {
 
     async fn deliver(&self, session: &Session, result: &Value) -> Result<()> {
         if result["ok"] == true {
-            self.present(session, result, "").await
+            self.present(session, result).await
         } else {
             self.interrupted(session, result).await
         }
     }
 
-    async fn present(&self, session: &Session, value: &Value, note: &str) -> Result<()> {
-        let (text, choices) = View::read(session, value)?.panel(note);
+    async fn present(&self, session: &Session, value: &Value) -> Result<()> {
+        let (text, choices) = View::read(session, value)?.panel("");
         self.panel(&text, choices).await
     }
 
@@ -352,19 +352,37 @@ impl Context {
             Ok(_) => return self.retry(session, BAD).await,
             Err(error) => return self.retry(session, error).await,
         };
-        let mut note = String::from("⚠ Council stopped before finishing. No automatic retry.");
-        if value["stage"] == "synthesize" {
-            let reason = self
-                .failure(session.writer, &value["error"])
-                .map(|r| format!(" ({r})"))
-                .unwrap_or_default();
-            note.push_str(&format!(" Synthesis unavailable{reason}."));
-        } else if value["stage"] != "reassessment"
-            && saved["reassessment"]["status"] != "incomplete"
-            && let Some(rows) = value["participants"]
+        let view = View::read(session, &saved)?;
+        let reported = value["stage"].as_str();
+        let stage = view.incomplete_stage().or(reported);
+        let mut note = match stage {
+            Some("synthesize") => "⚠ Synthesis unavailable".to_owned(),
+            Some(s @ ("answers" | "discussion" | "defense" | "reassessment")) => {
+                format!("⚠ Council stopped during {s}")
+            }
+            _ => "⚠ Council stopped before finishing".to_owned(),
+        };
+        // Only incomplete initial answers have participant errors in show.
+        // A stage-wide diagnostic is never grounds to rest a specific seat.
+        let rows = match stage {
+            Some("answers") if reported.is_none() || stage == reported => value["participants"]
                 .as_array()
-                .or_else(|| saved["participants"].as_array())
-        {
+                .or_else(|| saved["participants"].as_array()),
+            Some("discussion" | "defense") if stage == reported => value["participants"].as_array(),
+            _ => None,
+        };
+        let reason = match stage {
+            Some("synthesize") => self.failure(session.writer, &value["error"]),
+            Some("answers" | "discussion" | "defense") if stage == reported && rows.is_none() => {
+                value["error"].as_str().and_then(client::reason)
+            }
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            note.push_str(&format!(" ({reason})"));
+        }
+        note.push_str(". No automatic retry.");
+        if let Some(rows) = rows {
             for member in &session.members {
                 if let Some(row) = rows
                     .iter()
@@ -375,7 +393,8 @@ impl Context {
                 }
             }
         }
-        self.present(session, &saved, &note).await
+        let (text, choices) = view.panel(&note);
+        self.panel(&text, choices).await
     }
 }
 

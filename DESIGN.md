@@ -1597,8 +1597,12 @@ output never trigger Council.
   result without a diff or edits. Deliver the notes in one plain-text
   message and offer a download if clipped. No application, deletion,
   arbitrary local files or Git operations are exposed.
-- A failed review reports its session id and keeps unfinished replies
-  hidden. Offer **Finish review** only for a supported `next_step` with
+- A failed review reports its session id, the interrupted round when
+  known and only recognized error categories. Keep unfinished replies
+  hidden. Only a quota error attributable to a specific participant can
+  exclude that participant from a later review. Never infer the affected
+  member from an earlier round or disclose which reviewers reassessed.
+  Offer **Finish review** only for a supported `next_step` with
   a `finish` estimate. Keep the original writer while review rounds
   remain. If just one synthesis call remains and Council asks for a
   writer, the owner can explicitly choose any original reviewer for
