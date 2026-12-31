@@ -1570,16 +1570,17 @@ highest number of calls, how long the latest reviews took and what is left
 of each plan. Only **Start review** spends anything. The writer is
 preselected, the last one used if available, and choosing another only
 changes the plan. Start checks availability, model, effort and the estimate
-again. Any change needs a new approval, and a late tap on the replaced plan
-does nothing.
+again. Any change needs a new approval. Each version of the message has its
+own buttons, so a late tap on the replaced plan only says that it changed.
 
 **Usage limits.** Show the tightest window of each reviewer with its reset
 in the computer's local time. Those numbers change all the time, so an
 approval doesn't depend on them, and nobody publishes how much a review
 uses. A member whose included usage is spent sits out until it resets, even
 if paid credits could cover more. Without a report from the provider, a
-limit that stopped a call is remembered for 30 minutes. A report always
-takes precedence over what tellm remembers.
+limit that stopped a call is remembered for 30 minutes. The same goes for a
+reached limit whose reported reset has already passed. A report always takes
+precedence over what tellm remembers.
 
 **Running.** The review runs in a process of its own session, so neither a
 restart of tellm nor Ctrl-C in its terminal ends it. `council-run` in the
@@ -1589,7 +1590,8 @@ a kernel lock on its result file. The lock, not the saved process id, says
 whether it still runs, so tellm never signals an unrelated process.
 `council-state.json` holds the running review, up to 32 session references
 with their titles, what they wait for, the last writer, usage limits and
-recent durations.
+recent durations. Nothing starts while that file can't be written. If a later
+write fails, tellm tries again every 15 seconds and when it ends.
 
 - Follow only Council's public progress lines on stderr: the session id, the
   stage and the count of saved replies. Never show other diagnostics.
@@ -1610,7 +1612,10 @@ recent durations.
 
 **Result.** The end of a review is always a new message, because an edit
 notifies nobody. The review counts as running until Telegram accepts that
-message. tellm retries, also after a restart, without new model calls.
+message. tellm retries, also after a restart, without new model calls. Only
+an answer that rules out this chat (400 or 403) ends that, because one closed
+chat would keep every other from a review. The progress message then points
+to `/council`, which still has the result.
 
 - Send one plain-text message with the `summary` of the chosen writer's
   current synthesis, plus concise coverage and dispute warnings. Use
@@ -1628,7 +1633,8 @@ message. tellm retries, also after a restart, without new model calls.
 - An unfinished review says where it stopped and gives recognized reasons
   only. Name the affected member when Council names them for that stage. A
   failed reassessment gives the reason without a name, because the name would
-  say who objected. After a usage limit, run `doctor` to learn when it resets.
+  say who objected. A continued review that failed before it asked anyone
+  never repeats the reasons of an earlier run. After a usage limit, run `doctor` to learn when it resets.
 - **Continue** shows its highest number of calls and appears only for a
   supported `next_step`. It runs `run --from ID --flow deep --by MEMBER`,
   which reuses completed work. Keep the original writer while review rounds
@@ -1651,6 +1657,12 @@ message. tellm retries, also after a restart, without new model calls.
   wait that ends without a review says so in a new message and spends
   nothing. If the limit is over by the time of the tap, the review continues
   right away.
+- An approval counts once. It is used up in `council-state.json` before the
+  process starts, and as soon as a wait ends. From then on only its message
+  is owed, which is tried again until Telegram takes it, whatever the limits
+  say by then. After a crash in between, tellm says that the review may have
+  continued instead of starting it again. If calling off a wait can't be
+  saved, the message says that a restart could bring it back.
 
 Buttons under progress and results carry a fixed operation with typed
 arguments, so they work after a restart for as long as the message exists.

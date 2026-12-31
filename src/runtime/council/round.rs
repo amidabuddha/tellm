@@ -18,7 +18,10 @@ use crate::console::local_moment;
 pub(super) const BAD: &str =
     "Council didn’t return a complete result. Check the saved session on the Mac.";
 const CHECKING: &str = "Checking the reviewers…";
+const INTERRUPTED: &str = "tellm was interrupted just as this review was about to continue, so it may have done so. It won’t try again by itself.";
 const GONE: &str = "tellm no longer knows this review. Council still has it on the Mac.";
+pub(super) const UNSAVED: &str =
+    "tellm can’t save its state on the Mac, so nothing was started. Check its free disk space.";
 pub(super) const CHANGED: &str = "Something changed since you saw the plan. Please check it again.";
 
 /// Freeze the selected model and effort as well as the seat names. A
@@ -239,7 +242,7 @@ impl Context {
         session: Session,
         args: &[String],
         assignment: Option<&Assignment>,
-        waited: Option<Later>,
+        waited: Option<&Later>,
     ) -> Result<()> {
         let bridge = self.bridge();
         let settings = bridge.settings.as_ref().ok_or(DROPPED)?;
@@ -253,16 +256,37 @@ impl Context {
         if waited.is_some() && state.saved.waits(&session.id) != waited {
             return Err(DROPPED);
         }
+        // An approval is used up before anything starts. If that can't be
+        // saved, a restart could find it and start the same calls again.
+        let waiting = state.saved.waits(&session.id).cloned();
+        if let Some(later) = &waiting {
+            let ended = Later {
+                ended: Some(INTERRUPTED.into()),
+                ..later.clone()
+            };
+            state.saved.wait(&session.id, Some(ended));
+        }
+        if !state.saved.store(&bridge.dir) {
+            state.saved.wait(&session.id, waiting);
+            return Err(UNSAVED);
+        }
         let started = now();
         let question = assignment.map_or("", |a| &a.question);
         let source = assignment.and_then(|a| a.source.as_deref());
-        let pid = bridge
+        let pid = match bridge
             .files()
             .launch(&settings.binary, args, question, source)
-            .map_err(|error| {
+        {
+            Ok(pid) => pid,
+            Err(error) => {
                 log::error!(target: "tellm::council", "starting Council failed error=\"{error}\"");
-                "Council couldn’t start, so nothing was spent. Check its setup on the Mac."
-            })?;
+                state.saved.wait(&session.id, waiting);
+                state.saved.store(&bridge.dir);
+                return Err(
+                    "Council couldn’t start, so nothing was spent. Check its setup on the Mac.",
+                );
+            }
+        };
         state.saved.writer = Some(session.writer);
         state.saved.wait(&session.id, None);
         state.asking = false;
@@ -342,24 +366,26 @@ impl Context {
             Next::Wait(_) => Some(""),
             Next::NotReady(note) | Next::No(note) => Some(note),
         };
-        if let Some(note) = note {
-            if waiting.is_some() {
-                self.bridge().change(|state| state.saved.wait(id, waiting));
+        if let Some(later) = &waiting {
+            {
+                let mut state = self.bridge().state();
+                let before = state.saved.waits(id).cloned();
+                state.saved.wait(id, waiting.clone());
+                if !state.saved.store(&self.bridge().dir) {
+                    state.saved.wait(id, before);
+                    return Err(UNSAVED);
+                }
             }
-            let shown = self.panel(&session, &current, note).await;
-            if let Some(later) = waiting {
-                let kept = shown.is_ok().then_some(Later {
-                    message: self.message,
-                    ..later
-                });
-                self.bridge().change(|state| {
-                    // Unless it began to continue already.
-                    if state.saved.waits(id) == waiting {
-                        state.saved.wait(id, kept);
-                    }
-                });
-            }
+            let shown = self.panel(&session, &current, "").await;
+            // Without its message nobody could call it off.
+            let kept = shown.is_ok().then(|| Later {
+                message: self.message,
+                ..later.clone()
+            });
+            self.bridge().replace(id, later, kept);
             shown?;
+        } else if let Some(note) = note {
+            self.panel(&session, &current, note).await?;
         }
         self.retire(pressed).await;
         if earlier != self.message {

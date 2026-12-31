@@ -157,6 +157,8 @@ pub(super) fn reason(error: &str) -> Option<&'static str> {
         Some("sign-in needed on the Mac")
     } else if lower.contains("isolation") {
         Some("isolation check needed on the Mac")
+    } else if lower.contains("preflight failed") {
+        Some("a reviewer wasn’t ready")
     } else if lower.contains("timed out") || lower.contains("timeout") {
         Some("took too long")
     } else {

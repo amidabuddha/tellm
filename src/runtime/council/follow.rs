@@ -243,7 +243,6 @@ impl Context {
             conversation: 0,
             message,
             reply_to: message,
-            nonce: None,
             stop,
         }
     }
@@ -324,6 +323,7 @@ impl Context {
         }
         let (rows, _) = keyboard(rows, 0);
         let mut wait = RETRY;
+        let mut refused = false;
         loop {
             let quiet = bridge.state().saved.run.as_ref().is_none_or(|r| r.quiet);
             if quiet || !self.permitted().await {
@@ -337,12 +337,15 @@ impl Context {
             }
             match self.send(&text, &rows).await {
                 Ok(_) => break,
+                // The chat is gone or blocked the bot. Trying on would keep
+                // every other chat from a review, and the menu has the result.
                 Err(
                     error @ TelegramError::Api {
-                        code: 400..=403, ..
+                        code: 400 | 403, ..
                     },
                 ) => {
                     log::error!(target: "tellm::council", "Telegram refused the result error=\"{error}\"");
+                    refused = true;
                     break;
                 }
                 Err(error) => {
@@ -371,7 +374,10 @@ impl Context {
             _ => "interrupted",
         };
         if let Some(id) = self.message {
-            let text = format!("Council review · {end} after {minutes} min\n{}", run.title);
+            let mut text = format!("Council review · {end} after {minutes} min\n{}", run.title);
+            if refused {
+                text.push_str("\n\nTelegram didn’t take the result. Send /council to open it.");
+            }
             let _ = self
                 .handles
                 .telegram
@@ -437,10 +443,12 @@ impl Context {
         let here = stage == reported;
         let rows = match stage {
             _ if run.stopped.is_some() => None,
-            Some("answers") if reported.is_none() || here => value["participants"]
-                .as_array()
-                .or_else(|| saved["participants"].as_array()),
-            Some("discussion" | "defense") if here => value["participants"].as_array(),
+            Some("answers" | "discussion" | "defense") if here => value["participants"].as_array(),
+            // After a crash only the saved errors are left. Those of a review
+            // that was continued can be from before.
+            Some("answers") if value.is_null() && run.kind == Kind::Full => {
+                saved["participants"].as_array()
+            }
             _ => None,
         };
         let reason = match stage {

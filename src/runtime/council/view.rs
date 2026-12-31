@@ -407,6 +407,7 @@ impl<'a> View<'a> {
             let now = now();
             let waits = saved
                 .waits(id)
+                .filter(|later| later.ended.is_none())
                 .and_then(|l| Some((l, self.offer(l.writer)?)));
             let mut offers: Vec<_> = saved
                 .order(&self.session.members)

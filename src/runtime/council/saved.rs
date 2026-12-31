@@ -25,6 +25,13 @@ pub(super) struct Saved {
     pub reviews: VecDeque<Review>,
     /// The one review that runs or whose result is not delivered yet.
     pub run: Option<Run>,
+    /// Whether the file is behind, because writing it failed.
+    #[serde(skip)]
+    pub unsaved: bool,
+    /// Every version of the file, to see what a crash in between would leave.
+    #[cfg(test)]
+    #[serde(skip)]
+    pub versions: Vec<String>,
 }
 
 /// Times are Unix seconds.
@@ -45,7 +52,7 @@ pub(super) struct Review {
 }
 
 /// Approved calls that wait for a usage limit to reset.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct Later {
     pub writer: Member,
     pub calls: u64,
@@ -56,6 +63,10 @@ pub(super) struct Later {
     pub tries: u8,
     /// The message that shows it is waiting.
     pub message: Option<i64>,
+    /// Why the wait is over. The approval is used up from then on, and all
+    /// that is left to do is to say this.
+    #[serde(default)]
+    pub ended: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -100,13 +111,21 @@ impl Saved {
         })
     }
 
-    pub fn store(&self, dir: &Path) {
+    /// Returns whether a restart would find it. If not, `later` keeps trying.
+    pub fn store(&mut self, dir: &Path) -> bool {
         let written = serde_json::to_string(self)
             .map_err(std::io::Error::from)
-            .and_then(|text| tellm_config::write_atomic_private(&dir.join(FILE), &text));
+            .and_then(|text| {
+                tellm_config::write_atomic_private(&dir.join(FILE), &text)?;
+                #[cfg(test)]
+                self.versions.push(text);
+                Ok(())
+            });
+        self.unsaved = written.is_err();
         if let Err(error) = written {
             log::error!(target: "tellm::council", "saving {FILE} failed error=\"{error}\"");
         }
+        !self.unsaved
     }
 
     /// Takes over what the providers say about their limits now.
@@ -114,8 +133,11 @@ impl Saved {
         for (&member, check) in checks {
             match &check.quota {
                 Some(quota) if quota.reached => {
-                    let resets = quota.resets();
-                    self.limits.insert(member, Limit { hit: now(), resets });
+                    // A reset that has passed without effect says nothing
+                    // about when the limit is over.
+                    let hit = now();
+                    let resets = quota.resets().filter(|at| *at > hit);
+                    self.limits.insert(member, Limit { hit, resets });
                 }
                 Some(_) => drop(self.limits.remove(&member)),
                 None => {}
@@ -151,9 +173,10 @@ impl Saved {
             .find(|r| r.scope == scope && r.session.id == id)
     }
 
-    /// What a review waits for.
-    pub fn waits(&self, id: &str) -> Option<Later> {
-        self.reviews.iter().find(|r| r.session.id == id)?.later
+    /// What a review waits for, or why it no longer does.
+    pub fn waits(&self, id: &str) -> Option<&Later> {
+        let review = self.reviews.iter().find(|r| r.session.id == id)?;
+        review.later.as_ref()
     }
 
     pub fn wait(&mut self, id: &str, later: Option<Later>) {

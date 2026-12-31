@@ -29,6 +29,7 @@ use super::{CommandAction, RuntimeHandles, chat_is_allowed, forum_topic, remove_
 use crate::{buttons, commands, groups, model_turn};
 
 const EXPIRED: &str = "This choice has expired. Send /council again.";
+const REPLACED: &str = "This just changed. Look at it again, then tap.";
 const DROPPED: &str = "This request was dropped. Send /council again.";
 const BUSY: &str = "Council is still working on the last request. Try again in a moment.";
 const RUNNING: &str =
@@ -317,7 +318,8 @@ impl Bridge {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Changes what has to survive a restart.
+    /// Changes what has to survive a restart. If it can't be saved now, that
+    /// is tried again.
     fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
         let mut state = self.state();
         let result = change(&mut state);
@@ -378,6 +380,9 @@ impl Bridge {
         self.closing.send_replace(true);
         let tasks = {
             let mut state = self.state();
+            if state.saved.unsaved {
+                state.saved.store(&self.dir);
+            }
             if state.saved.run.is_some() {
                 log::info!(target: "tellm::council", "the review keeps running without tellm");
             }
@@ -471,8 +476,6 @@ struct Context {
     /// instead of leaving a trail of messages.
     message: Option<i64>,
     reply_to: Option<i64>,
-    /// Set when the same choices are shown again with another writer.
-    nonce: Option<u64>,
     stop: watch::Receiver<bool>,
 }
 
@@ -531,11 +534,11 @@ impl Context {
         if !self.current().await {
             return Err(DROPPED);
         }
-        let nonce = self.nonce.take().unwrap_or_else(|| {
+        let nonce = {
             let mut state = self.bridge().state();
             state.nonce += 1;
             state.nonce
-        });
+        };
         let (rows, actions) = keyboard(rows, nonce);
         let mut shown = None;
         if let Some(id) = self.message {
@@ -627,20 +630,19 @@ impl Context {
         let index = state
             .panels
             .iter()
-            .position(|p| {
-                (p.scope, p.message_id, p.nonce) == (self.scope, message.message_id, nonce)
-            })
+            .position(|p| (p.scope, p.message_id) == (self.scope, message.message_id))
             .ok_or(EXPIRED)?;
-        let action = state.panels[index]
-            .actions
-            .get(choice)
-            .cloned()
-            .ok_or(EXPIRED)?;
-        if matches!(action, Action::Writer(..)) {
-            self.nonce = Some(nonce);
-        } else {
-            state.panels.remove(index);
+        // A tap counts for what its message showed, and only once.
+        match state.panels[index].nonce {
+            shown if nonce < shown => return Err(REPLACED),
+            shown if nonce > shown => return Err(EXPIRED),
+            _ => {}
         }
+        let mut panel = state.panels.remove(index).ok_or(EXPIRED)?;
+        if choice >= panel.actions.len() {
+            return Err(EXPIRED);
+        }
+        let action = panel.actions.swap_remove(choice);
         self.message = Some(message.message_id);
         Ok(action)
     }
@@ -775,7 +777,6 @@ pub(super) async fn handle(message: &IncomingMessage, handles: &RuntimeHandles) 
             conversation,
             message: None,
             reply_to: Some(message.message_id),
-            nonce: None,
             stop: rx,
         };
         let mut state = bridge.state();

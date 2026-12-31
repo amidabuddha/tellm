@@ -21,6 +21,7 @@ const MARGIN: u64 = if cfg!(test) { 0 } else { 60 };
 /// Limits can clear late, and there may be no network after a sleep.
 const RETRY: u64 = if cfg!(test) { 0 } else { 5 * 60 };
 const TRIES: u8 = 12;
+const COMES_BACK: &str = "tellm couldn’t save this on the Mac and keeps trying. A restart before that would bring the wait back, so check the free disk space first.";
 
 impl Later {
     pub fn new(writer: super::Member, calls: u64, at: u64, message: Option<i64>) -> Self {
@@ -31,20 +32,32 @@ impl Later {
             check: at + MARGIN,
             tries: 0,
             message,
+            ended: None,
         }
     }
 }
 
 impl Bridge {
-    /// A review whose wait is over, unless another one runs.
+    /// A review whose time has come, or that has to say why it won't. Only
+    /// one runs at a time.
     fn due(&self) -> Option<(Review, Later)> {
         let state = self.state();
-        if state.saved.run.is_some() {
-            return None;
-        }
+        let busy = state.saved.run.is_some();
         state.saved.reviews.iter().find_map(|review| {
-            let later = review.later.filter(|later| now() >= later.check)?;
-            Some((review.clone(), later))
+            let later = review.later.as_ref()?;
+            let due = now() >= later.check && (!busy || later.ended.is_some());
+            due.then(|| (review.clone(), later.clone()))
+        })
+    }
+
+    /// Changes a wait, unless it was called off or changed meanwhile.
+    pub(super) fn replace(&self, id: &str, old: &Later, new: Option<Later>) -> bool {
+        self.change(|state| {
+            let same = state.saved.waits(id) == Some(old);
+            if same {
+                state.saved.wait(id, new);
+            }
+            same
         })
     }
 }
@@ -55,6 +68,12 @@ pub(super) async fn watch(handles: RuntimeHandles) {
     let bridge = Arc::clone(&handles.council);
     let mut closing = bridge.closing.subscribe();
     while !*closing.borrow() {
+        {
+            let mut state = bridge.state();
+            if state.saved.unsaved {
+                state.saved.store(&bridge.dir);
+            }
+        }
         if let Some((review, later)) = bridge.due() {
             let mut ctx = Context::of(review.scope, later.message, &handles, closing.clone());
             if ctx.permitted().await {
@@ -75,7 +94,7 @@ impl Context {
     async fn look(
         &self,
         session: &Session,
-        later: Later,
+        later: &Later,
         found: &mut Option<Value>,
     ) -> Result<Next> {
         let checks = self.check().await?;
@@ -94,86 +113,116 @@ impl Context {
         }
     }
 
-    async fn wake_up(&mut self, review: &Review, later: Later) {
-        let bridge = Arc::clone(&self.handles.council);
+    /// Continues the review if that is what was approved. Returns why not,
+    /// once another look is of no use.
+    async fn go_on(
+        &mut self,
+        review: &Review,
+        later: &Later,
+        found: &mut Option<Value>,
+    ) -> Option<&'static str> {
         let id = &review.session.id;
         let mut session = review.session.clone();
-        // Changes the wait only if nobody called it off meanwhile.
-        let update = |new: Option<Later>| {
-            bridge.change(|state| {
-                if state.saved.waits(id) == Some(later) {
-                    state.saved.wait(id, new);
-                }
-            });
-        };
-        let mut found = None;
-        let note = match self.look(&session, later, &mut found).await {
-            _ if *self.stop.borrow() => return,
+        match self.look(&session, later, found).await {
+            _ if *self.stop.borrow() => None,
             Ok(Next::Go) => {
                 session.writer = later.writer;
                 let args = continue_args(id, later.writer);
                 match self.launch(review.title.clone(), session, &args, None, Some(later)) {
-                    Ok(()) | Err(DROPPED | RUNNING) => return,
-                    Err(note) => note,
+                    Ok(()) | Err(DROPPED | RUNNING) => None,
+                    Err(note) => Some(note),
                 }
             }
             Ok(Next::Wait(_)) => {
-                "The usage limit resets later than you approved. Nothing was spent."
+                Some("The usage limit resets later than you approved. Nothing was spent.")
             }
-            Ok(Next::NotReady(note) | Next::No(note)) => note,
+            Ok(Next::NotReady(note) | Next::No(note)) => Some(note),
             Err(_) if later.tries < TRIES => {
-                // The time it showed has passed, so say what it waits for.
-                let waiting = bridge.state().saved.waits(id) == Some(later);
-                if waiting
-                    && later.tries == 0
-                    && let Some(value) = &found
-                {
-                    let _ = self.panel(&session, value, "").await;
-                }
-                return update(Some(Later {
+                let mut next = Later {
                     check: now() + RETRY,
                     tries: later.tries + 1,
-                    message: self.message,
-                    ..later
-                }));
+                    ..later.clone()
+                };
+                if !self.handles.council.replace(id, later, Some(next.clone())) {
+                    return None;
+                }
+                // The time it showed has passed, so say what it waits for.
+                if later.tries == 0
+                    && let Some(value) = found
+                    && self.panel(&session, value, "").await.is_ok()
+                    && self.message != later.message
+                {
+                    let shown = next.clone();
+                    next.message = self.message;
+                    self.handles.council.replace(id, &shown, Some(next));
+                }
+                None
             }
-            Err(note) => note,
+            Err(note) => Some(note),
+        }
+    }
+
+    async fn wake_up(&mut self, review: &Review, later: Later) {
+        let bridge = Arc::clone(&self.handles.council);
+        let id = &review.session.id;
+        let mut found = None;
+        let note = match &later.ended {
+            Some(note) => note.clone(),
+            None => match self.go_on(review, &later, &mut found).await {
+                Some(note) => note.to_owned(),
+                None => return,
+            },
         };
-        if bridge.state().saved.waits(id) != Some(later) {
+        // From here the approval is used up, whether the message arrives or
+        // not. Only the message is worth another try.
+        let ended = Later {
+            check: now() + RETRY,
+            ended: Some(note.clone()),
+            ..later.clone()
+        };
+        if !bridge.replace(id, &later, Some(ended.clone())) {
             return;
         }
-        // It won't happen now. That deserves a message that notifies.
-        update(None);
-        self.message = None;
-        let (text, rows) = match found
-            .as_ref()
-            .map(|value| View::read(&review.session, value))
-        {
-            Some(Ok(view)) => view.panel(note, &bridge.state().saved),
-            _ => unreadable(note, id),
-        };
-        if self.show(&text, rows).await.is_ok() {
-            self.retire(later.message).await;
+        let note = if bridge.state().saved.unsaved {
+            format!("{note} {COMES_BACK}")
         } else {
-            // Nobody knows yet, so it has to come up again.
-            let check = now() + RETRY;
-            bridge.change(|state| state.saved.wait(id, Some(Later { check, ..later })));
+            note
+        };
+        if found.is_none() {
+            found = self.call(Call::Show(&review.session)).await.ok();
+        }
+        let view = found.as_ref().map(|v| View::read(&review.session, v));
+        let (text, rows) = match view {
+            Some(Ok(view)) => view.panel(&note, &bridge.state().saved),
+            _ => unreadable(&note, id),
+        };
+        // It won't happen, which deserves a message that notifies.
+        self.message = None;
+        if self.show(&text, rows).await.is_ok() {
+            bridge.replace(id, &ended, None);
+            self.retire(later.message).await;
         }
     }
 
     /// Calls off a review that waits for a limit.
     pub(super) async fn call_off(&mut self, id: &str) -> Result<()> {
         self.known(id)?;
-        let runs = self.bridge().change(|state| {
+        let (runs, saved) = {
+            let mut state = self.bridge().state();
             state.saved.wait(id, None);
+            let saved = state.saved.store(&self.bridge().dir);
             let run = state.saved.run.as_ref();
-            run.is_some_and(|run| run.session.id == id)
-        });
+            (run.is_some_and(|run| run.session.id == id), saved)
+        };
         if runs {
             // Its own message shows the progress by now.
             self.message = None;
             return Err("This review already continues.");
         }
-        self.open(id, "It won’t continue by itself.").await
+        if saved {
+            return self.open(id, "It won’t continue by itself.").await;
+        }
+        let note = format!("It won’t continue as long as tellm runs. {COMES_BACK}");
+        self.open(id, &note).await
     }
 }

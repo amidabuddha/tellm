@@ -278,13 +278,13 @@ impl Fixture {
     }
 
     fn waits(&self) -> Option<saved::Later> {
-        self.handles.council.state().saved.waits(ID)
+        self.handles.council.state().saved.waits(ID).cloned()
     }
 
     /// Lets the time come that a review waits for.
     fn due(&self) {
         self.handles.council.change(|state| {
-            let mut later = state.saved.waits(ID).unwrap();
+            let mut later = state.saved.waits(ID).cloned().unwrap();
             (later.at, later.check) = (saved::now(), 0);
             state.saved.wait(ID, Some(later));
         });
@@ -1087,6 +1087,53 @@ async fn a_result_is_kept_until_telegram_takes_it_and_a_lost_status_comes_back()
 }
 
 #[tokio::test]
+async fn a_refused_result_is_tried_again_unless_the_chat_is_closed() {
+    let mut f = Fixture::new().await;
+    f.start_stalled().await;
+    // A revoked token says nothing about the chat.
+    f.chat.lock().unwrap().refuse = Some(("sendMessage", 401, 2));
+    f.mark("go", true);
+    f.done().await;
+    assert!(f.text().starts_with("Use the first option"));
+
+    fs::remove_file(f.path("go")).unwrap();
+    f.start_stalled().await;
+    f.chat.lock().unwrap().refuse = Some(("sendMessage", 403, usize::MAX));
+    f.mark("go", true);
+    f.done().await;
+    assert!(
+        f.text()
+            .ends_with("Telegram didn’t take the result. Send /council to open it.")
+    );
+    f.chat.lock().unwrap().refuse = None;
+    f.stop_tellm().await;
+    f.ask("/council").await;
+    f.tap("Result: decide").await;
+    assert!(f.text().starts_with("Use the first option"));
+    assert_eq!(f.runs().len(), 2);
+}
+
+#[tokio::test]
+async fn a_retry_that_asked_nobody_does_not_repeat_an_old_reason() {
+    let f = Fixture::new().await;
+    f.ends("answers");
+    f.review("/council check").await;
+    assert!(f.text().contains("Claude: usage limit reached"));
+    f.write(
+        "result",
+        json!({"ok":false,"id":ID,"stage":"answers","status":"incomplete",
+            "error":"preflight failed: claude: no binary"}),
+    );
+    f.ready(&[]);
+    f.tap("Continue").await;
+    f.done().await;
+    assert_eq!(f.runs().len(), 2);
+    let text = f.text();
+    assert!(text.contains("a reviewer wasn’t ready"), "{text}");
+    assert!(!text.contains("usage limit"), "{text}");
+}
+
+#[tokio::test]
 async fn a_failure_says_where_and_why_and_one_tap_continues() {
     for (stage, place, calls) in [
         ("answers", "were answering", 11),
@@ -1347,6 +1394,23 @@ async fn a_changed_plan_needs_its_own_approval_and_cancel_spends_nothing() {
 }
 
 #[tokio::test]
+async fn a_start_button_counts_for_the_writer_it_was_shown_with() {
+    let f = Fixture::new().await;
+    f.ask("/council verify the plan").await;
+    assert!(f.text().contains("Claude writes the conclusion"));
+    let old = f.press("Start review");
+    f.tap("Codex").await;
+    assert!(f.text().contains("Codex writes the conclusion"));
+    f.send(old).await;
+    assert_eq!(f.notices(), [REPLACED]);
+    assert!(f.runs().is_empty());
+    // The plan itself is still there.
+    f.tap("Start review").await;
+    f.done().await;
+    assert!(f.runs()[0].contains("--by codex"));
+}
+
+#[tokio::test]
 async fn a_review_excludes_the_actual_author_even_when_the_room_has_changed() {
     for (model, expected, writer) in [
         ("alpha", "claude,agy", "claude"),
@@ -1408,9 +1472,13 @@ async fn the_plan_shows_what_is_left_and_who_is_out_of_quota_until_when() {
     let out = "⚠ Gemini can’t take part (usage limit reached, resets on ";
     assert!(f.text().contains(out), "{}", f.text());
     assert!(!f.text().contains("Gemini: "));
-    f.limit("agy", None);
-    f.tap("Check again").await;
-    assert!(f.text().contains("(usage limit reached recently)"));
+    // A reset that has passed without effect says no more than none.
+    for resets in [None, Some(saved::now() - 60)] {
+        f.limit("agy", resets);
+        f.tap("Check again").await;
+        assert!(f.text().contains("(usage limit reached recently)"));
+        assert_eq!(f.labels()[1].len(), 2);
+    }
     // As soon as the provider says so, the member is back.
     f.ready(&[]);
     f.tap("Check again").await;
@@ -1557,7 +1625,7 @@ async fn nothing_but_what_was_approved_continues_by_itself() {
         (
             |f| f.write("doctor", json!({})),
             "Council returned an unexpected response.",
-            "Check the saved review",
+            "Continue at ",
         ),
     ];
     for (change, note, button) in cases {
@@ -1580,6 +1648,123 @@ async fn nothing_but_what_was_approved_continues_by_itself() {
         })
         .await;
     }
+}
+
+#[tokio::test]
+async fn an_approval_is_used_up_on_disk_before_anything_starts() {
+    let mut f = Fixture::limited().await;
+    f.tap("Continue").await;
+    f.ready(&[]);
+    f.ends("complete");
+    f.write("show", sample("show-defense.json"));
+    f.due();
+    f.until("it did not continue", || f.runs().len() == 2).await;
+    f.done().await;
+
+    // What a crash would leave right before the running review is saved.
+    let versions = f.handles.council.state().saved.versions.clone();
+    let runs = |text: &String| !serde_json::from_str::<Value>(text).unwrap()["run"].is_null();
+    let started = versions.iter().rposition(|v| !runs(v)).unwrap();
+    let first = versions[..started].iter().rposition(runs).unwrap();
+    let before = versions[..first].iter().rposition(|v| !runs(v)).unwrap();
+    f.stop_tellm().await;
+    fs::write(
+        f.path("state").join("council-state.json"),
+        &versions[before],
+    )
+    .unwrap();
+    f.handles.council = f.bridge();
+    assert!(f.waits().unwrap().ended.is_some());
+    resume(&f.handles);
+    f.until("no word about it", || {
+        f.text().starts_with("tellm was interrupted")
+    })
+    .await;
+    f.until("still waiting", || f.waits().is_none()).await;
+    f.done().await;
+    assert_eq!(f.runs().len(), 2);
+}
+
+#[tokio::test]
+async fn an_ended_wait_only_has_its_message_left_to_send() {
+    for restart in [false, true] {
+        let mut f = Fixture::limited().await;
+        f.tap("Continue").await;
+        let waiting = f.last().id;
+        f.limit("claude", Some(saved::now() + 2 * 86_400));
+        f.chat.lock().unwrap().refuse = Some(("sendMessage", 500, usize::MAX));
+        f.due();
+        f.until("the wait goes on", || {
+            f.waits().is_some_and(|later| later.ended.is_some())
+        })
+        .await;
+        if restart {
+            f.stop_tellm().await;
+            resume(&f.handles);
+        }
+        // By now it could continue, but that isn't what was approved.
+        f.ready(&[]);
+        f.chat.lock().unwrap().refuse = None;
+        f.until("no word about it", || f.last().id != waiting).await;
+        f.until("still waiting", || f.waits().is_none()).await;
+        f.done().await;
+        assert!(f.text().contains("later than you approved"));
+        assert_eq!(f.runs().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn nothing_starts_or_is_called_off_unnoticed_if_it_cannot_be_saved() {
+    let mut f = Fixture::limited().await;
+    let state = f.path("state");
+    let writable = |yes| {
+        let mode = if yes { 0o700 } else { 0o500 };
+        fs::set_permissions(&state, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    writable(false);
+    f.tap("Continue").await;
+    assert!(f.text().contains("can’t save its state"), "{}", f.text());
+    assert!(f.waits().is_none());
+    f.ask("/council another question").await;
+    f.tap("Start review").await;
+    assert!(f.text().contains("can’t save its state"), "{}", f.text());
+    assert_eq!(f.runs().len(), 1);
+
+    writable(true);
+    f.ask("/council").await;
+    f.tap("Result: decide").await;
+    f.tap("Continue").await;
+    assert!(f.waits().is_some());
+    writable(false);
+    f.tap("Don’t continue").await;
+    let text = f.text();
+    assert!(text.starts_with("It won’t continue as long as tellm runs."));
+    assert!(text.contains("A restart before that would bring the wait back"));
+    assert!(f.waits().is_none());
+    // It is saved as soon as that works, here at the latest when tellm ends.
+    writable(true);
+    f.stop_tellm().await;
+    assert!(f.waits().is_none());
+
+    // The same goes for a wait that ends by itself.
+    resume(&f.handles);
+    f.ask("/council").await;
+    f.tap("Result: decide").await;
+    f.tap("Continue").await;
+    let waiting = f.last().id;
+    f.limit("claude", Some(saved::now() + 2 * 86_400));
+    f.due();
+    writable(false);
+    f.until("no word about it", || f.last().id != waiting).await;
+    f.until("still waiting", || f.waits().is_none()).await;
+    f.until("never saved", || {
+        writable(true);
+        !f.handles.council.state().saved.unsaved
+    })
+    .await;
+    f.stop_tellm().await;
+    assert!(f.waits().is_none());
+    assert_eq!(f.runs().len(), 1);
 }
 
 #[tokio::test]
@@ -1674,7 +1859,7 @@ async fn an_unknown_author_is_asked_for_and_a_forged_choice_does_nothing() {
     let start = f.press("Start review");
     f.stop_tellm().await;
     f.send(start).await;
-    assert_eq!(f.notices(), [EXPIRED, EXPIRED, EXPIRED]);
+    assert_eq!(f.notices(), [EXPIRED, REPLACED, EXPIRED]);
     assert!(f.runs().is_empty());
 }
 
