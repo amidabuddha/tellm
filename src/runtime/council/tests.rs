@@ -578,8 +578,11 @@ async fn one_remaining_reviewer_only_writes_notes_on_a_temporary_copy_after_cons
     assert!(!f.read("calls").contains("propose"));
     f.tap(0).await;
     assert!(f.read("calls").contains("propose - --by claude --file"));
-    assert!(f.sent().contains("Single review by Claude"));
-    assert!(f.sent().contains("Review only"));
+    assert_eq!(f.panel(), "Review only\n\nSingle review by Claude");
+    assert!(sent_texts(&f.telegram).is_empty());
+    let delivery = f.telegram.requests().pop().unwrap().json_body();
+    assert!(delivery.get("parse_mode").is_none());
+    assert!(delivery.get("reply_markup").is_none());
     assert!(!f.read("calls").contains("apply"));
     assert_eq!(f.read("source"), "Earlier answer");
 }
@@ -1245,6 +1248,54 @@ async fn skipped_stages_use_the_chosen_writers_latest_synthesis_only() {
     assert!(f.documents().is_empty());
     assert!(f.sent().contains(round::BAD));
     assert_eq!(f.starts(), 1);
+}
+
+#[tokio::test]
+async fn formatted_details_stay_in_the_download_even_when_the_conclusion_is_empty() {
+    let f = Fixture::new().await;
+    for (answer, marker) in [
+        ("Кратък отговор.", "--- Details ---"),
+        ("Кратък отговор.", "**--- DETAILS ---**"),
+        ("Кратък отговор.", "## ---  details  ---"),
+        ("Кратък отговор.", "  _`--- DETAILS ---`_  "),
+        ("  ", "--- DETAILS ---"),
+    ] {
+        let mut view = f.json("workflow");
+        let synthesis = format!("{answer}\r\n{marker}\r\nPrivate detail");
+        view["syntheses"][0]["text"] = json!(synthesis);
+        view["coverage"]["discussion"]["missing_positions"] = json!(1);
+        f.write("workflow", view);
+        f.ask("/council test").await;
+        f.select("Claude").await;
+        let panel = f.panel();
+        if answer.trim().is_empty() {
+            assert!(panel.contains("No short conclusion"));
+        } else {
+            assert!(panel.starts_with("Кратък отговор.\n\nCouncil"));
+        }
+        assert!(panel.contains("1 missing reviewer position."));
+        assert!(!panel.contains("Private detail"));
+        f.select("Full synthesis").await;
+        assert!(f.documents().last().unwrap().contains(&synthesis));
+    }
+}
+
+#[tokio::test]
+async fn details_must_be_a_standalone_marker_and_long_details_never_supply_the_excerpt_tail() {
+    let f = Fixture::new().await;
+    let mut view = f.json("workflow");
+    let answer = "Discuss --- DETAILS --- inline.\n## Details\nFinal recommendation.";
+    let synthesis = format!(
+        "{answer}\n## --- Details ---\n{}\nHidden evidence.",
+        "word ".repeat(600)
+    );
+    view["syntheses"][0]["text"] = json!(synthesis);
+    f.write("workflow", view);
+    f.ask("/council test").await;
+    f.select("Claude").await;
+    assert!(f.panel().starts_with(answer));
+    assert!(!f.panel().contains("excerpt"));
+    assert!(!f.panel().contains("Hidden evidence"));
 }
 
 #[tokio::test]

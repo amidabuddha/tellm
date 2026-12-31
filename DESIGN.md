@@ -1572,10 +1572,13 @@ output never trigger Council.
   writer for a self-contained conclusion and recommendation in the user's
   language, with reasons, agreement, disagreement and uncertainty. The
   same call supplies a detailed synthesis after a separate `--- DETAILS ---`
-  line. Return one plain-text message with the chosen writer's current
-  synthesis above the separator, plus concise coverage and dispute
-  warnings. Use unresolved flags after reassessment. Keep the message
-  within 500 words and reserve room for Telegram's keyboard fallback.
+  line. Recognize case, spacing and Markdown decorations around that
+  marker on its own line. If the short answer is empty, offer the file
+  without posting the details. Return one plain-text message with the
+  chosen writer's current synthesis above the separator, plus concise
+  coverage and dispute warnings. Use unresolved flags after reassessment.
+  Keep the message within 500 words and reserve room for Telegram's
+  keyboard fallback.
   If the model exceeds the limits, label the excerpt and retain both
   ends. Never send the rounds or the next-step advice automatically.
 - The result offers the full synthesis, individual answers and full
@@ -1588,9 +1591,9 @@ output never trigger Council.
 - With only one available reviewer and selected source text, offer a
   separately confirmed, named review. Council's `propose` mode receives a
   temporary copy and a request for notes only. Accept only an unchanged
-  result without a diff or edits. Oversized notes are available from the
-  result's download button. No application, deletion, arbitrary local
-  files or Git operations are exposed.
+  result without a diff or edits. Deliver the notes in one plain-text
+  message and offer a download if clipped. No application, deletion,
+  arbitrary local files or Git operations are exposed.
 - A failed review reports its session id and keeps unfinished replies
   hidden. Offer **Finish review** only for a supported `next_step` with
   a `finish` estimate or one remaining synthesis call. Recheck the public

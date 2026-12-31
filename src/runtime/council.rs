@@ -317,7 +317,7 @@ impl Context {
         tokio::select! {
             biased;
             _ = stop.changed() => Err(EXPIRED),
-            result = self.handles.telegram.send_message(self.target(), text) =>
+            result = self.handles.telegram.send_plain_message(self.target(), text) =>
                 result.map_err(|_| "Council delivery failed. Open /council to recover a saved review."),
         }
     }

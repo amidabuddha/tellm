@@ -347,8 +347,21 @@ fn body(row: &Value) -> Result<&str> {
 fn short_part(text: &str) -> &str {
     let mut end = 0;
     for line in text.split_inclusive('\n') {
-        if line.trim() == "--- DETAILS ---" && !text[..end].trim().is_empty() {
-            return text[..end].trim();
+        // Models sometimes format the separator as a heading or emphasis.
+        // Require both rules on their own line so prose about details survives.
+        let marker =
+            line.trim_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '#' | '_' | '`'));
+        if let Some(label) = marker
+            .strip_prefix("---")
+            .and_then(|s| s.strip_suffix("---"))
+            && label.trim().eq_ignore_ascii_case("details")
+        {
+            let answer = text[..end].trim();
+            return if answer.is_empty() {
+                "No short conclusion was provided. Open the full synthesis below."
+            } else {
+                answer
+            };
         }
         end += line.len();
     }
@@ -406,9 +419,14 @@ fn warnings(value: &Value, text: &mut String) {
         .as_u64()
         .unwrap_or_default();
     if missing > 0 {
+        let position = if missing == 1 {
+            "position"
+        } else {
+            "positions"
+        };
         let _ = write!(
             text,
-            "\n⚠ {missing} missing reviewer positions. Silence doesn’t imply agreement."
+            "\n⚠ {missing} missing reviewer {position}. Silence doesn’t imply agreement."
         );
     } else if !array(&coverage["warnings"]).is_empty()
         || array(&coverage["answers"])

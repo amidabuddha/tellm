@@ -1045,6 +1045,16 @@ impl Telegram {
         Ok(())
     }
 
+    /// Send one bounded message literally, without Markdown or buttons.
+    /// The caller keeps the text within the single-message limit.
+    pub async fn send_plain_message(
+        &self,
+        target: impl Into<Target>,
+        text: &str,
+    ) -> Result<(), TelegramError> {
+        self.send_plain_part(target.into(), text).await.map(|_| ())
+    }
+
     /// Send text with rows of buttons under it, as a plain `sendMessage` so
     /// normal rich-message delivery keeps its fallback semantics. Returns
     /// `Ok(Some(message_id))` when the inline keyboard message was accepted,
@@ -1442,17 +1452,22 @@ impl Telegram {
         match html_result {
             Ok(message) => Ok(message),
             Err(error) if should_fallback_from_html_message_error(&error) => {
-                let plain_payload = self.payload(
-                    target,
-                    json!({ "text": part, "link_preview_options": no_link_preview() }),
-                );
-                self.retry_on_flood("sendMessage", || {
-                    self.post_json::<Value>("sendMessage", &plain_payload)
-                })
-                .await
+                self.send_plain_part(target, part).await
             }
             Err(error) => Err(error),
         }
+    }
+
+    async fn send_plain_part(&self, target: Target, part: &str) -> Result<Value, TelegramError> {
+        // Checked 2026-12-31 against core.telegram.org/bots/api#sendmessage.
+        let payload = self.payload(
+            target,
+            json!({ "text": part, "link_preview_options": no_link_preview() }),
+        );
+        self.retry_on_flood("sendMessage", || {
+            self.post_json::<Value>("sendMessage", &payload)
+        })
+        .await
     }
 
     fn is_retry_suppressed(&self) -> bool {
