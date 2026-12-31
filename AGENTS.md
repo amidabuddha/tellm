@@ -57,11 +57,13 @@ while a required check is missing, pending, cancelled or failing.
 
 ## Versioning
 
-Every completed change gets a new workspace version automatically. Do
-not wait for a separate bump request. Group related commits in one
-iteration and bump once at completion, before installing or pushing.
-Use the highest-impact change in the iteration to choose the increment
-in `MAJOR.MINOR.PATCH`, including while the project is at `0.x`.
+Every completed change to what tellm builds or does gets a new workspace
+version automatically. A change to documentation alone keeps the current
+version and needs no rebuild or install. Do not wait for a separate bump
+request. Group related commits in one iteration and bump once at
+completion, before installing or pushing. Use the highest-impact change
+in the iteration to choose the increment in `MAJOR.MINOR.PATCH`,
+including while the project is at `0.x`.
 
 - **Patch** for backward-compatible fixes and maintenance.
 - **Minor** for backward-compatible features or new capabilities.
