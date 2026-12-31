@@ -179,7 +179,7 @@ pub fn commands(ctx: &Context) -> Vec<Command> {
             "Get one answer from Council",
             &[
                 "/council QUESTION - ask Council, or reply with /council to review a message",
-                "/council - review the latest answer, draft from chat or reopen the result",
+                "/council - review the latest answer, draft from chat, reopen a result or follow a running review",
             ],
         );
     }

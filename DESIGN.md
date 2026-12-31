@@ -1533,104 +1533,116 @@ commands. The menu and help apply the same user and room restrictions.
 Only a typed command or its buttons can start work. Regular text and model
 output never trigger Council.
 
-- `/council QUESTION` previews a deep review. Reply with `/council` and
+- `/council QUESTION` prepares a deep review. Reply with `/council` and
   an optional focus to use selected text or one Telegram text document.
   The decoded source, including its heading and any caption, must fit in
   4 MiB. No implicit chat context, memory file, filesystem paths or model
-  tools are shared.
-- Bare `/council` spends nothing. It offers the latest complete model
-  answer in this conversation and topic, a draft from a chat with context
-  and the last Council result here, when available. Freeze the answer
-  shown in the menu even if another answer arrives before selection.
-  Retired administrative commands open the menu. A standalone question
-  beginning with `brief` can also be a private drafting instruction. Ask
-  whether to preview the exact question or use the remaining words as
-  the room model's focus when chat context exists. Send nothing until
-  the user chooses. In a reply, `brief` is part of the review focus.
+  tools are shared. Every other word after the command is part of the
+  question. Only a bare `/council` or `/council help` opens the menu.
+- The menu spends nothing. It offers the latest complete model answer in
+  this conversation and topic, a draft from a chat with context and the
+  last three reviews here. Freeze the answer shown in the menu even if
+  another answer arrives before selection.
 - **Draft from chat** asks the room model for a neutral, standalone
   question. This is one metered request on a snapshot of the conversation,
   including its carried summary. It uses no room role, memory block,
   search, research or image tool. Its cost joins the room total. Its
   text stays out of history. Show the complete draft as plain text and
   require approval before sharing it with participants. All three are
-  eligible, including the model that drafted the brief.
+  eligible, including the model that drafted the question.
 - When reviewing a model answer, remove its usage footer. Remember the
   actual configured model name for the last 256 delivered text chunks
   by chat and Telegram message id, across model switches. Ask the owner
   to identify an unknown author. Exclude only the matching Council
   model, allowing for Council's effort suffix. A different model from
   the same provider still gets all three reviewers.
-- Run Council's non-generating `doctor` before selecting participants.
-  It checks readiness and isolation but cannot guarantee remaining quota.
-  A quota or rate limit error excludes the affected member from new
-  reviews for 30 minutes. Show the proposed lineup and any absent members.
-  With two or more participants, preview
-  `run - --flow deep --by MEMBER --dry-run`.
-  Choosing the writer approves the whole review at the displayed call
-  estimate. Recheck availability, model, effort and the estimate with
-  that writer before spending. Any change needs a fresh decision.
-- All review stages run inside Council and share the same assignment.
-  The delivery note tells earlier rounds to ignore it. Only a request
-  for synthesis in Council's instructions above the assignment should
-  trigger the short answer. Ask for a self-contained recommendation in
-  the user's language with reasons, agreement, disagreement and uncertainty.
-  Aim for two to four sentences on simple questions. The same call
-  supplies a detailed synthesis after a separate `--- DETAILS ---` line.
-  Recognize case, spacing, quotation marks and Markdown decorations
-  around that marker on its own line. If the short answer is empty,
-  offer the file without posting the details. Return one plain-text
-  message with the chosen writer's current synthesis above the
-  separator, plus concise coverage and dispute warnings. Use unresolved flags after reassessment.
-  Keep the message within 500 words and reserve room for Telegram's
-  keyboard fallback. If the model exceeds the limits, label the excerpt
-  and retain both ends. Never send the rounds or the next-step advice
-  automatically.
-- The result offers the full synthesis, individual answers and full
-  debate as separate text downloads. Each selection reads the public
-  `show` view without model calls and sends one generated UTF-8 document.
-  Only completed replies with valid blind labels can appear. Defenses
-  retain answer labels. Reviewers have separate labels and only some
-  may reassess. Never identify challengers from failures. No identities,
-  prompts, paths or diagnostics are added to these files.
+
+**Approval.** One message answers the request at once and changes in place
+from the check of the reviewers to the plan and then to the progress. Run
+Council's non-generating `doctor` before selecting participants. It checks
+readiness and isolation but cannot guarantee remaining quota. A usage limit
+excludes the affected member from new reviews for 30 minutes. With two or
+more participants, preview `run - --flow deep --by MEMBER --dry-run`. The
+plan shows the question or an excerpt of the source, the reviewers, who is
+absent and why, the writer, the highest number of calls and how long the
+latest reviews took. Only **Start review** spends anything. The writer is
+preselected, the last one used if available, and choosing another only
+changes the plan. Start checks availability, model, effort and the estimate
+again. Any change needs a new approval, and a late tap on the replaced plan
+does nothing.
+
+**Running.** The review runs in a process of its own session, so neither a
+restart of tellm nor Ctrl-C in its terminal ends it. `council-run` in the
+config directory, readable only by the user's account, holds its question,
+source, progress and result until the result is delivered. The process keeps
+a kernel lock on its result file. The lock, not the saved process id, says
+whether it still runs, so tellm never signals an unrelated process.
+`council-state.json` holds the running review, up to 32 session references
+with their titles, the last writer, usage limits and recent durations.
+
+- Follow only Council's public progress lines on stderr: the session id, the
+  stage and the count of saved replies. Never show other diagnostics.
+- **Stop** asks for confirmation first. Finished replies stay saved. A review
+  is also stopped after 150 minutes, or 30 for one reviewer, not counting
+  time the computer sleeps.
+- `/council` in the same chat and topic brings the progress to the end of the
+  chat. Only one review runs at a time. Another chat learns that one is
+  running, but not where or about what.
+- `/new`, a terminal reset and another model, role or mode leave the review
+  and past results alone, because none of them depend on the conversation.
+  Only a draft still being written is dropped, with a notice.
+- Revocation, migration or switching the group to shared stops the review
+  and forgets the room's results without a word. The follower also checks the
+  room before every message.
+
+**Result.** The end of a review is always a new message, because an edit
+notifies nobody. The review counts as running until Telegram accepts that
+message. tellm retries, also after a restart, without new model calls.
+
+- Send one plain-text message with the `summary` of the chosen writer's
+  current synthesis, plus concise coverage and dispute warnings. Use
+  unresolved flags after reassessment. Council asks for the short answer
+  in its synthesis prompt. If it is missing, show an excerpt of the full
+  synthesis instead of paying for another call. Keep the message within
+  500 words and reserve room for Telegram's keyboard fallback. Never send
+  the rounds or the next-step advice automatically.
+- The full synthesis, individual answers and full debate are separate text
+  downloads. Each reads the public `show` view without model calls and sends
+  one generated UTF-8 document. Only completed replies with valid blind
+  labels can appear. Defenses retain answer labels. Reviewers have separate
+  labels and only some may reassess. No identities, prompts, paths or
+  diagnostics are added to these files.
+- An unfinished review says where it stopped and gives recognized reasons
+  only. Name the affected member when Council names them for that stage, and
+  apply the 30-minute exclusion only then. A failed reassessment gives the
+  reason without a name, because the name would say who objected.
+- **Continue** shows its highest number of calls and appears only for a
+  supported `next_step`. It runs `run --from ID --flow deep --by MEMBER`,
+  which reuses completed work. Keep the original writer while review rounds
+  remain. If only the synthesis is missing and Council asks for a writer,
+  offer every original reviewer, those with a recent usage limit last. Check
+  the public view, the number of calls and the required model settings again
+  before spending. Never execute a returned hint or command, and never
+  continue or retry a model call without a tap.
 - With only one available reviewer and selected source text, offer a
   separately confirmed, named review. Council's `propose` mode receives a
   temporary copy and a request for notes only. Accept only an unchanged
-  result without a diff or edits. Deliver the notes in one plain-text
-  message and offer a download if clipped. No application, deletion,
-  arbitrary local files or Git operations are exposed.
-- A failed review reports its session id, the interrupted round when
-  known and only recognized error categories. Keep unfinished replies
-  hidden. Apply the 30-minute exclusion only when the error identifies
-  a specific participant. Never infer the affected member from an earlier
-  round or disclose which reviewers reassessed.
-  Offer **Finish review** only for a supported `next_step` with
-  a `finish` estimate. Keep the original writer while review rounds
-  remain. If just one synthesis call remains and Council asks for a
-  writer, the owner can explicitly choose any original reviewer for
-  that call. Recheck the public view, offer and required model settings
-  on approval. Only the chosen writer needs to be ready for synthesis
-  alone. Keep that writer for recovery and downloads. Reuse completed
-  work via `run --from ID --flow deep --by MEMBER`. Never execute a
-  returned hint or command. No automatic retry or API fallback.
-  Keep the latest multi-member session reference per room
-  and topic since the last `/new`, up to 32 references in memory. Council
-  independently retains plaintext sessions and single-review records on
-  the Mac.
+  result without a diff or edits. Attach the notes as a file if they don't
+  fit. No application, deletion, arbitrary local files or Git operations are
+  exposed.
 
-One background job at a time leaves the room worker free. Each keyboard
-is bound to its message, room and topic and expires after 30 minutes.
-Choices are single use except for read-only downloads, which reject
-replayed callback ids. Another model, role or mode clears the room's
-history but leaves Council's review, sessions and keyboards alone.
-Only a draft still being written is dropped, with a notice. `/new`
-retires pending work and says when that stopped a request. A terminal
-reset, revocation, migration, switching a group to shared and shutdown
-retire it silently. The CLI runs directly with fixed operations, typed
-participants, validated session ids, questions on stdin and generated
-private temporary source files. JSON reports from `show` and deep runs
-are limited to 64 MiB, other responses to 16 MiB. Allow up to 30 minutes
-for one review and 150 minutes for a deep workflow. Never read Council's
-private state or relay raw process diagnostics to Telegram or logs.
+Buttons under progress and results carry a fixed operation with typed
+arguments, so they work after a restart for as long as the message exists.
+Check the user, room and topic on every press and look up the session among
+this room's reviews. Choices that contain a question stay in memory, bound to
+their message and plan, and are gone after a restart. Each press counts once.
+Short requests run one at a time in the background and leave the room worker
+free. The CLI runs directly with fixed operations, typed participants,
+validated session ids, questions on stdin and generated private source files.
+JSON reports from `show` and reviews are limited to 64 MiB, other responses
+to 16 MiB. Never read Council's private state or relay raw process
+diagnostics to Telegram or logs. Tests use samples in
+`src/runtime/council/contract`, copied from Council's `tests/contract`.
 
 ## Access control (ported + hardened)
 

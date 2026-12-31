@@ -1046,13 +1046,48 @@ impl Telegram {
     }
 
     /// Send one bounded message literally, without Markdown or buttons.
-    /// The caller keeps the text within the single-message limit.
+    /// The caller keeps the text within the single-message limit. Returns
+    /// the message's id, so it can be edited later.
     pub async fn send_plain_message(
         &self,
         target: impl Into<Target>,
         text: &str,
+    ) -> Result<Option<i64>, TelegramError> {
+        let message = self.send_plain_part(target.into(), text).await?;
+        Ok(message.get("message_id").and_then(Value::as_i64))
+    }
+
+    /// Replace the text of one of the bot's messages, sent literally, and
+    /// the buttons under it. No rows removes them. Nobody is notified of an
+    /// edit. One that changes nothing succeeds. Checked 2026-12-31 against
+    /// core.telegram.org/bots/api#editmessagetext.
+    pub async fn edit_plain_message(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        text: &str,
+        rows: &[Vec<Button>],
     ) -> Result<(), TelegramError> {
-        self.send_plain_part(target.into(), text).await.map(|_| ())
+        let payload = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            "link_preview_options": no_link_preview(),
+            "reply_markup": inline_keyboard(rows),
+        });
+        let edited = self
+            .retry_on_flood("editMessageText", || {
+                self.post_json::<Value>("editMessageText", &payload)
+            })
+            .await;
+        match edited {
+            Err(TelegramError::Api {
+                code: 400,
+                description,
+                ..
+            }) if description.contains("message is not modified") => Ok(()),
+            other => other.map(|_| ()),
+        }
     }
 
     /// Send text with rows of buttons under it, as a plain `sendMessage` so

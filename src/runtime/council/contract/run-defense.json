@@ -1,0 +1,42 @@
+{
+  "error": "defense incomplete",
+  "flow": "deep",
+  "hint": "council run --from 1234567890abcdef --flow deep --by claude",
+  "id": "1234567890abcdef",
+  "next_step": {
+    "action": "resume",
+    "calls": 1,
+    "calls_max": null,
+    "command": "council resume 1234567890abcdef",
+    "finish": {
+      "calls_max": 5,
+      "command": "council run --from 1234567890abcdef --flow deep --by NAME",
+      "needs": [
+        "by"
+      ]
+    },
+    "needs": [],
+    "question": "Finish the remaining author responses? 1 participant call (model turns may be higher for large prompts).",
+    "reason": "2 of 3 author defense responses are saved; 1 remaining."
+  },
+  "ok": false,
+  "participants": [
+    {
+      "error": null,
+      "name": "codex",
+      "state": "saved"
+    },
+    {
+      "error": "claude: quota or rate limit exceeded",
+      "name": "claude",
+      "state": "failed"
+    },
+    {
+      "error": null,
+      "name": "agy",
+      "state": "saved"
+    }
+  ],
+  "stage": "defense",
+  "status": "complete"
+}

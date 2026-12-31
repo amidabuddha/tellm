@@ -1,0 +1,40 @@
+{
+  "hint": "council resume 1234567890abcdef",
+  "id": "1234567890abcdef",
+  "next_step": {
+    "action": "resume",
+    "calls": 1,
+    "calls_max": null,
+    "command": "council resume 1234567890abcdef",
+    "finish": {
+      "calls_max": 11,
+      "command": "council run --from 1234567890abcdef --flow deep --by NAME",
+      "needs": [
+        "by"
+      ]
+    },
+    "needs": [],
+    "question": "Finish collecting the remaining initial answers? 1 participant call (model turns may be higher for large prompts).",
+    "reason": "2 of 3 initial answers are saved; 1 remaining."
+  },
+  "ok": true,
+  "participants": [
+    {
+      "error": null,
+      "name": "codex",
+      "state": "saved"
+    },
+    {
+      "error": "claude: quota or rate limit exceeded",
+      "name": "claude",
+      "state": "failed"
+    },
+    {
+      "error": null,
+      "name": "agy",
+      "state": "saved"
+    }
+  ],
+  "stage": "answers",
+  "status": "incomplete"
+}

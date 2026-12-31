@@ -1,0 +1,93 @@
+{
+  "answers": [
+    {
+      "label": "A",
+      "text": "Use the first option.\n\nCLAIMS\n1. The first option costs less."
+    },
+    {
+      "label": "B",
+      "text": "Use the first option.\n\nCLAIMS\n1. The first option costs less."
+    },
+    {
+      "label": "C",
+      "text": "Use the first option.\n\nCLAIMS\n1. The first option costs less."
+    }
+  ],
+  "claims": [
+    {
+      "evidence": null,
+      "id": "A1",
+      "place": null,
+      "quote": null,
+      "severity": null,
+      "text": "The first option costs less."
+    },
+    {
+      "evidence": null,
+      "id": "B1",
+      "place": null,
+      "quote": null,
+      "severity": null,
+      "text": "The first option costs less."
+    },
+    {
+      "evidence": null,
+      "id": "C1",
+      "place": null,
+      "quote": null,
+      "severity": null,
+      "text": "The first option costs less."
+    }
+  ],
+  "coverage": {
+    "answers": [
+      {
+        "label": "A",
+        "parsed": 1,
+        "structure": "valid"
+      },
+      {
+        "label": "B",
+        "parsed": 1,
+        "structure": "valid"
+      },
+      {
+        "label": "C",
+        "parsed": 1,
+        "structure": "valid"
+      }
+    ],
+    "redundant": [],
+    "warnings": []
+  },
+  "defense": {
+    "status": "none"
+  },
+  "discussion": {
+    "status": "incomplete"
+  },
+  "id": "1234567890abcdef",
+  "mode": "claims",
+  "next_step": {
+    "action": "resume",
+    "calls": 1,
+    "calls_max": null,
+    "command": "council resume 1234567890abcdef",
+    "finish": {
+      "calls_max": 8,
+      "command": "council run --from 1234567890abcdef --flow deep --by NAME",
+      "needs": [
+        "by"
+      ]
+    },
+    "needs": [],
+    "question": "Finish the remaining peer-review responses? 1 participant call (model turns may be higher for large prompts).",
+    "reason": "2 of 3 peer-review responses are saved; 1 remaining."
+  },
+  "ok": true,
+  "reassessment": {
+    "status": "none"
+  },
+  "status": "complete",
+  "syntheses": []
+}

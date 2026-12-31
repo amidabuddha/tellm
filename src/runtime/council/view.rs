@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 use super::round::BAD;
-use super::{Action, Member, Result, Session};
+use super::{Action, Member, Result, Rows, Session};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Cost {
@@ -35,6 +35,10 @@ impl Cost {
             upper: value["upper_bound"].as_bool().ok_or(BAD)?,
         })
     }
+
+    pub fn calls(self) -> u64 {
+        self.calls
+    }
 }
 
 impl fmt::Display for Cost {
@@ -46,7 +50,7 @@ impl fmt::Display for Cost {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-enum Stage {
+pub(super) enum Stage {
     Answers,
     Discussion,
     Defense,
@@ -54,6 +58,28 @@ enum Stage {
 }
 
 impl Stage {
+    pub fn parse(key: &str) -> Option<Self> {
+        STAGES.into_iter().find(|stage| stage.key() == key)
+    }
+
+    pub fn doing(self) -> &'static str {
+        match self {
+            Self::Answers => "everyone answers on their own",
+            Self::Discussion => "they check each other’s answers",
+            Self::Defense => "they reply to the objections",
+            Self::Reassessment => "they reconsider what is still disputed",
+        }
+    }
+
+    pub fn while_doing(self) -> &'static str {
+        match self {
+            Self::Answers => " while the reviewers were answering",
+            Self::Discussion => " while the reviewers checked each other’s answers",
+            Self::Defense => " while the reviewers replied to the objections",
+            Self::Reassessment => " while the reviewers reconsidered what was disputed",
+        }
+    }
+
     fn key(self) -> &'static str {
         match self {
             Self::Answers => "answers",
@@ -82,9 +108,7 @@ const STAGES: [Stage; 4] = [
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Offer {
-    latest: Option<Stage>,
-    incomplete: Option<Stage>,
-    cost: Cost,
+    pub cost: Cost,
     pub synthesis_only: bool,
     pub writer: Member,
 }
@@ -97,6 +121,20 @@ pub(super) enum Document {
 }
 
 impl Document {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Synthesis => "synthesis",
+            Self::Answers => "answers",
+            Self::Debate => "debate",
+        }
+    }
+
+    pub fn parse(key: &str) -> Option<Self> {
+        [Self::Synthesis, Self::Answers, Self::Debate]
+            .into_iter()
+            .find(|which| which.key() == key)
+    }
+
     pub fn filename(self) -> &'static str {
         match self {
             Self::Synthesis => "council-synthesis.txt",
@@ -112,7 +150,8 @@ pub(super) struct View<'a> {
     latest: Option<Stage>,
     incomplete: Option<Stage>,
     replies: Vec<(Stage, char, &'a str)>,
-    synthesis: Option<&'a str>,
+    /// The approved writer's conclusion and the short answer it opens with.
+    synthesis: Option<(&'a str, Option<&'a str>)>,
 }
 
 impl<'a> View<'a> {
@@ -198,11 +237,16 @@ impl<'a> View<'a> {
                     if self.synthesis.is_some() {
                         return Err(BAD);
                     }
-                    self.synthesis = Some(body(item)?);
+                    let summary = item["summary"].as_str().filter(|s| !s.trim().is_empty());
+                    self.synthesis = Some((body(item)?, summary));
                 }
             }
         }
         Ok(())
+    }
+
+    pub fn finished(&self) -> bool {
+        self.synthesis.is_some()
     }
 
     pub fn incomplete_stage(&self) -> Option<&'static str> {
@@ -264,84 +308,79 @@ impl<'a> View<'a> {
             return None;
         }
         Some(Offer {
-            latest: self.latest,
-            incomplete: self.incomplete,
             cost,
             synthesis_only,
             writer,
         })
     }
 
-    pub fn panel(&self, note: &str) -> (String, Vec<(String, Action)>) {
-        let mut choices = Vec::new();
-        let writer = self.session.writer.name();
-        let text = if let Some(synthesis) = self.synthesis {
-            let mut footer = format!("\n\nCouncil · {writer}");
+    /// The conclusion or, without one, `note` and the ways to continue.
+    /// `order` lists the reviewers who could write it, the best first.
+    pub fn panel(&self, note: &str, order: &[Member]) -> (String, Rows) {
+        let mut rows: Rows = Vec::new();
+        let writer = self.session.writer;
+        let id = &self.session.id;
+        let file = |label: &str, which| (label.to_owned(), Action::File(which, writer, id.clone()));
+        let text = if let Some((full, summary)) = self.synthesis {
+            let mut footer = format!("\n\nCouncil · {}", writer.name());
             warnings(self.value, &mut footer);
-            let (summary, _) = compact(short_part(synthesis), &footer);
-            choices.push((
-                "Full synthesis · txt".into(),
-                Action::Download(self.session.clone(), Document::Synthesis),
-            ));
-            summary
+            // Without the short answer, an excerpt of the whole is the next
+            // best thing. Another call would cost more than it's worth.
+            let (text, _) = compact(summary.unwrap_or(full), &footer);
+            rows.push(vec![file("Full conclusion · file", Document::Synthesis)]);
+            text
         } else {
             let mut text = if note.is_empty() {
-                "Council hasn’t finished this review.".to_owned()
+                "This review isn’t finished.".to_owned()
             } else {
                 note.to_owned()
             };
-            if let Some(offer) = self.offer(self.session.writer) {
-                if offer.synthesis_only {
-                    text.push_str("\nOnly the conclusion remains. Saved reviews will be reused.");
-                    for &member in &self.session.members {
-                        if let Some(choice) = self.offer(member) {
-                            choices.push((
-                                format!("Finish with {} · {}", member.name(), choice.cost),
-                                Action::Finish(self.session.clone(), choice),
-                            ));
-                        }
-                    }
-                } else {
-                    let _ = write!(
-                        text,
-                        "\nSaved work will be reused. {writer} will write the conclusion."
-                    );
-                    choices.push((
-                        format!("Finish review · {}", offer.cost),
-                        Action::Finish(self.session.clone(), offer),
-                    ));
-                }
+            text.push_str("\n\n");
+            let offers: Vec<_> = order.iter().filter_map(|&by| self.offer(by)).collect();
+            if offers.iter().any(|offer| offer.synthesis_only) {
+                text.push_str("Only the conclusion is missing. Who should write it?");
+            } else if !offers.is_empty() {
+                let _ = write!(
+                    text,
+                    "Finished replies are kept, so continuing asks only for the rest. {} writes the conclusion.",
+                    writer.name()
+                );
             } else if self.value["next_step"]["action"] == "retry_truncated" {
                 text.push_str(
-                    "\nCouncil flagged incomplete input. Repair the saved review on the Mac.",
+                    "A reviewer didn’t see all of the text. Repair the saved review on the Mac.",
                 );
             } else {
-                text.push_str(
-                    "\nNo current synthesis is available. Check the saved review on the Mac.",
-                );
+                text.push_str("It can’t continue from here. Check the saved review on the Mac.");
             }
-            let _ = write!(text, "\nSession {}", self.session.id);
+            for offer in offers {
+                let who = if offer.synthesis_only {
+                    offer.writer.name()
+                } else {
+                    "Continue"
+                };
+                let action = Action::Continue(offer.writer, offer.cost.calls, id.clone());
+                rows.push(vec![(format!("{who} · {}", offer.cost), action)]);
+            }
+            let _ = write!(text, "\nSession {id}");
             warnings(self.value, &mut text);
             text
         };
+        let mut files = Vec::new();
         if self.latest.is_some() {
-            choices.push((
-                "Individual answers · txt".into(),
-                Action::Download(self.session.clone(), Document::Answers),
-            ));
+            files.push(file("Answers · file", Document::Answers));
         }
         if self.latest > Some(Stage::Answers) {
-            choices.push((
-                "Full debate · txt".into(),
-                Action::Download(self.session.clone(), Document::Debate),
-            ));
+            files.push(file("Debate · file", Document::Debate));
         }
-        (text, choices)
+        if !files.is_empty() {
+            rows.push(files);
+        }
+        (text, rows)
     }
 
     pub fn document(&self, which: Document) -> Result<String> {
         if matches!(which, Document::Synthesis) {
-            return self.synthesis.map(str::to_owned).ok_or(BAD);
+            return self.synthesis.map(|(text, _)| text.to_owned()).ok_or(BAD);
         }
         let mut text = String::new();
         for &(stage, label, reply) in &self.replies {
@@ -368,38 +407,7 @@ fn body(row: &Value) -> Result<&str> {
         .ok_or(BAD)
 }
 
-fn short_part(text: &str) -> &str {
-    let mut end = 0;
-    for line in text.split_inclusive('\n') {
-        // Models sometimes format the separator as a heading or emphasis, or
-        // keep the quotes the delivery note puts around it. Require both
-        // rules on their own line so prose about details survives.
-        let marker = line.trim_matches(|c: char| {
-            c.is_whitespace()
-                || matches!(
-                    c,
-                    '*' | '#' | '_' | '`' | '"' | '\'' | '“' | '”' | '„' | '«' | '»'
-                )
-        });
-        if let Some(label) = marker
-            .strip_prefix("---")
-            .and_then(|s| s.strip_suffix("---"))
-            && label.trim().eq_ignore_ascii_case("details")
-        {
-            let answer = text[..end].trim();
-            return if answer.is_empty() {
-                "No short conclusion was provided. Open the full synthesis below."
-            } else {
-                answer
-            };
-        }
-        end += line.len();
-    }
-    text.trim()
-}
-
-// A model may ignore either the requested length or separator. Keep the
-// opening and closing recommendation, mark the omission and retain the whole
+// A model may ignore the requested length or form. Keep the opening and closing recommendation, mark the omission and retain the whole
 // response for download. Reserve room for warnings and keyboard fallback.
 pub(super) fn compact(text: &str, footer: &str) -> (String, bool) {
     let text = text.trim();
@@ -435,7 +443,7 @@ pub(super) fn compact(text: &str, footer: &str) -> (String, bool) {
     let tail = &text[text.len() - bytes(text.chars().rev(), 1100, 150)..];
     (
         format!(
-            "{}\n\n[… excerpt · full text available below …]\n\n{}{footer}",
+            "{}\n\n[… excerpt · full text in the file …]\n\n{}{footer}",
             head.trim_end(),
             tail.trim_start()
         ),

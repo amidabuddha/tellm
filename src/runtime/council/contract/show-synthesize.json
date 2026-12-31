@@ -1,0 +1,290 @@
+{
+  "answers": [
+    {
+      "label": "A",
+      "text": "Use the first option.\n\nCLAIMS\n1. The first option costs less."
+    },
+    {
+      "label": "B",
+      "text": "Use the first option.\n\nCLAIMS\n1. The first option costs less."
+    },
+    {
+      "label": "C",
+      "text": "Use the first option.\n\nCLAIMS\n1. The first option costs less."
+    }
+  ],
+  "claims": [
+    {
+      "evidence": null,
+      "id": "A1",
+      "place": null,
+      "quote": null,
+      "severity": null,
+      "text": "The first option costs less."
+    },
+    {
+      "evidence": null,
+      "id": "B1",
+      "place": null,
+      "quote": null,
+      "severity": null,
+      "text": "The first option costs less."
+    },
+    {
+      "evidence": null,
+      "id": "C1",
+      "place": null,
+      "quote": null,
+      "severity": null,
+      "text": "The first option costs less."
+    }
+  ],
+  "coverage": {
+    "answers": [
+      {
+        "label": "A",
+        "parsed": 1,
+        "structure": "valid"
+      },
+      {
+        "label": "B",
+        "parsed": 1,
+        "structure": "valid"
+      },
+      {
+        "label": "C",
+        "parsed": 1,
+        "structure": "valid"
+      }
+    ],
+    "discussion": {
+      "actual_positions": 9,
+      "expected_positions": 9,
+      "missing_positions": 0,
+      "reviewers": [
+        {
+          "actual": 3,
+          "agree": 2,
+          "dispute": 1,
+          "expected": 3,
+          "missing": [],
+          "reviewer": "X",
+          "same": 0,
+          "unsure": 0
+        },
+        {
+          "actual": 3,
+          "agree": 2,
+          "dispute": 1,
+          "expected": 3,
+          "missing": [],
+          "reviewer": "Y",
+          "same": 0,
+          "unsure": 0
+        },
+        {
+          "actual": 3,
+          "agree": 2,
+          "dispute": 1,
+          "expected": 3,
+          "missing": [],
+          "reviewer": "Z",
+          "same": 0,
+          "unsure": 0
+        }
+      ]
+    },
+    "redundant": [],
+    "warnings": []
+  },
+  "defense": {
+    "replies": [
+      {
+        "label": "A",
+        "text": "A1: the list prices show it"
+      },
+      {
+        "label": "B",
+        "text": "A1: the list prices show it"
+      },
+      {
+        "label": "C",
+        "text": "A1: the list prices show it"
+      }
+    ],
+    "status": "complete"
+  },
+  "discussion": {
+    "positions": [
+      {
+        "claim": "A1",
+        "reason": "no figures",
+        "reviewer": "X",
+        "same_as": null,
+        "stance": "dispute"
+      },
+      {
+        "claim": "B1",
+        "reason": "ok",
+        "reviewer": "X",
+        "same_as": null,
+        "stance": "agree"
+      },
+      {
+        "claim": "C1",
+        "reason": "ok",
+        "reviewer": "X",
+        "same_as": null,
+        "stance": "agree"
+      },
+      {
+        "claim": "A1",
+        "reason": "no figures",
+        "reviewer": "Y",
+        "same_as": null,
+        "stance": "dispute"
+      },
+      {
+        "claim": "B1",
+        "reason": "ok",
+        "reviewer": "Y",
+        "same_as": null,
+        "stance": "agree"
+      },
+      {
+        "claim": "C1",
+        "reason": "ok",
+        "reviewer": "Y",
+        "same_as": null,
+        "stance": "agree"
+      },
+      {
+        "claim": "A1",
+        "reason": "no figures",
+        "reviewer": "Z",
+        "same_as": null,
+        "stance": "dispute"
+      },
+      {
+        "claim": "B1",
+        "reason": "ok",
+        "reviewer": "Z",
+        "same_as": null,
+        "stance": "agree"
+      },
+      {
+        "claim": "C1",
+        "reason": "ok",
+        "reviewer": "Z",
+        "same_as": null,
+        "stance": "agree"
+      }
+    ],
+    "replies": [
+      {
+        "label": "X",
+        "text": "A1: DISPUTE - no figures\nB1: AGREE - ok\nC1: AGREE - ok"
+      },
+      {
+        "label": "Y",
+        "text": "A1: DISPUTE - no figures\nB1: AGREE - ok\nC1: AGREE - ok"
+      },
+      {
+        "label": "Z",
+        "text": "A1: DISPUTE - no figures\nB1: AGREE - ok\nC1: AGREE - ok"
+      }
+    ],
+    "status": "complete",
+    "tally": [
+      {
+        "agree": 0,
+        "claim": "A1",
+        "dispute": 3,
+        "same": 0,
+        "unsure": 0
+      },
+      {
+        "agree": 3,
+        "claim": "B1",
+        "dispute": 0,
+        "same": 0,
+        "unsure": 0
+      },
+      {
+        "agree": 3,
+        "claim": "C1",
+        "dispute": 0,
+        "same": 0,
+        "unsure": 0
+      }
+    ],
+    "ungrouped": []
+  },
+  "id": "1234567890abcdef",
+  "mode": "claims",
+  "next_step": {
+    "action": "synthesize",
+    "calls": 1,
+    "calls_max": null,
+    "command": "council synthesize 1234567890abcdef --by NAME",
+    "finish": null,
+    "needs": [
+      "by"
+    ],
+    "question": "Have one participant combine the review into one summary? 1 participant call (model turns depend on synthesizer and prompt size).",
+    "reason": "1 of 3 points is still unresolved (A1), and no synthesis exists yet."
+  },
+  "ok": true,
+  "reassessment": {
+    "evolution": [
+      {
+        "claim": "A1",
+        "decision": "maintain",
+        "note": null,
+        "original_reason": "no figures",
+        "original_stance": "dispute",
+        "reason": "running costs are missing",
+        "reviewer": "X",
+        "unresolved": true
+      },
+      {
+        "claim": "A1",
+        "decision": "maintain",
+        "note": null,
+        "original_reason": "no figures",
+        "original_stance": "dispute",
+        "reason": "running costs are missing",
+        "reviewer": "Y",
+        "unresolved": true
+      },
+      {
+        "claim": "A1",
+        "decision": "maintain",
+        "note": null,
+        "original_reason": "no figures",
+        "original_stance": "dispute",
+        "reason": "running costs are missing",
+        "reviewer": "Z",
+        "unresolved": true
+      }
+    ],
+    "replies": [
+      {
+        "label": "X",
+        "text": "A1: MAINTAIN - running costs are missing"
+      },
+      {
+        "label": "Y",
+        "text": "A1: MAINTAIN - running costs are missing"
+      },
+      {
+        "label": "Z",
+        "text": "A1: MAINTAIN - running costs are missing"
+      }
+    ],
+    "status": "complete",
+    "ungrouped": []
+  },
+  "status": "complete",
+  "syntheses": []
+}

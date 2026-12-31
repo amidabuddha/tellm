@@ -328,7 +328,7 @@ impl RuntimeHandles {
         let mut rooms = self.rooms.lock().await;
         rooms.reset_all_history();
         #[cfg(feature = "council")]
-        self.council.forget(None);
+        self.council.end_conversation(None);
         self.reset_epoch
             .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     }
@@ -863,6 +863,8 @@ impl Runtime {
             worker_hooks: Arc::default(),
         };
         tokio::spawn(sync_all_menus(handles.clone()));
+        #[cfg(feature = "council")]
+        council::resume(&handles);
         let mut dispatchers = BTreeMap::new();
         let mut backoff = PollBackoff::new(POLL_BACKOFF_INITIAL, POLL_BACKOFF_MAX);
         let poll_result = self
@@ -1331,7 +1333,7 @@ async fn handle_migration(old: i64, new: i64, handles: &RuntimeHandles) {
     // The old chat can't be written to any more.
     cancel_chat_worker(&handles.workers, old, true);
     #[cfg(feature = "council")]
-    handles.council.forget(Some(old));
+    handles.council.forget(old);
     if let Err(error) = handles
         .persistence
         .move_room(&handles.rooms, old, new)
@@ -3265,7 +3267,7 @@ async fn handle_command(
         CommandAction::SetGroupPrivate { private } => {
             #[cfg(feature = "council")]
             if !private {
-                handles.council.forget(Some(chat_id));
+                handles.council.forget(chat_id);
             }
             // The room's conversation is kept either way: a shared group never
             // reads or writes it, so it continues if the group turns private.
@@ -4475,7 +4477,7 @@ async fn revoke_chat(
         // racing its final commit sees revocation synchronously.
         cancel_chat_worker(&handles.workers, target_chat_id, abort_worker);
         #[cfg(feature = "council")]
-        handles.council.forget(Some(target_chat_id));
+        handles.council.forget(target_chat_id);
 
         // The file gets the same change, applied to it as it is on disk.
         if removed.is_some()

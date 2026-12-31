@@ -1,0 +1,46 @@
+{
+  "by": "claude",
+  "calls": 13,
+  "dry_run": true,
+  "flow": "deep",
+  "model_turns": null,
+  "ok": true,
+  "stages": [
+    {
+      "calls": 3,
+      "model_turns": 3,
+      "stage": "answers",
+      "status": "needed",
+      "upper_bound": false
+    },
+    {
+      "calls": 3,
+      "model_turns": null,
+      "stage": "discussion",
+      "status": "needed",
+      "upper_bound": false
+    },
+    {
+      "calls": 3,
+      "model_turns": null,
+      "stage": "defense",
+      "status": "conditional",
+      "upper_bound": true
+    },
+    {
+      "calls": 3,
+      "model_turns": null,
+      "stage": "reassessment",
+      "status": "conditional",
+      "upper_bound": true
+    },
+    {
+      "calls": 1,
+      "model_turns": null,
+      "stage": "synthesize",
+      "status": "needed",
+      "upper_bound": false
+    }
+  ],
+  "upper_bound": true
+}

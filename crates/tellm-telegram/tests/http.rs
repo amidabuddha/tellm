@@ -1023,6 +1023,51 @@ async fn get_file_bytes_stops_an_unknown_length_body_at_the_limit() {
 }
 
 #[tokio::test]
+async fn an_edit_replaces_text_and_buttons_literally_and_accepts_no_change() {
+    let mock = MockTelegram::start(vec![
+        MockResponse::json_ok(json!({ "message_id": 6 })),
+        MockResponse::json_error(
+            400,
+            "Bad Request: message is not modified: specified new message content \
+             and reply markup are exactly the same",
+        ),
+        MockResponse::json_error(400, "Bad Request: message to edit not found"),
+    ]);
+    let rows = [vec![Button {
+        label: "Stop".into(),
+        data: "/council stop 1".into(),
+    }]];
+    let telegram = client(&mock);
+    telegram
+        .edit_plain_message(-100, 6, "**2** of <3>", &rows)
+        .await
+        .unwrap();
+    telegram
+        .edit_plain_message(-100, 6, "same", &[])
+        .await
+        .unwrap();
+    let gone = telegram.edit_plain_message(-100, 6, "late", &[]).await;
+    assert!(matches!(gone, Err(TelegramError::Api { code: 400, .. })));
+
+    let requests = mock.requests();
+    assert_eq!(requests[0].path, format!("/bot{TOKEN}/editMessageText"));
+    assert_eq!(
+        requests[0].json_body(),
+        json!({
+            "chat_id": -100,
+            "message_id": 6,
+            "text": "**2** of <3>",
+            "link_preview_options": { "is_disabled": true },
+            "reply_markup": { "inline_keyboard": [
+                [{ "text": "Stop", "callback_data": "/council stop 1" }]
+            ]},
+        })
+    );
+    let none = json!({ "inline_keyboard": [] });
+    assert_eq!(requests[1].json_body()["reply_markup"], none);
+}
+
+#[tokio::test]
 async fn text_document_upload_preserves_utf8_reply_and_topic() {
     let mock = MockTelegram::start(vec![MockResponse::json_ok(json!({ "message_id": 6 }))]);
     let text = "Отговор A\n\n<tg-button> & **plain text**";
