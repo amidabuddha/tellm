@@ -452,7 +452,7 @@ impl Context {
             }
             Action::Start(assignment, plan, by) => self.plan(assignment, Some((plan, by))).await,
             Action::Show(session) => self.show(&session).await,
-            Action::Finish(session, offer) => self.finish(&session, offer).await,
+            Action::Finish(session, offer) => self.finish(session, offer).await,
             Action::Download(session, document) => self.download(&session, document).await,
             Action::Notes(text) => self.document("review.txt", text.to_string()).await,
             Action::Cancel => Ok(()),

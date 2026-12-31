@@ -86,6 +86,7 @@ pub(super) struct Offer {
     incomplete: Option<Stage>,
     cost: Cost,
     pub synthesis_only: bool,
+    pub writer: Member,
 }
 
 #[derive(Clone, Copy)]
@@ -165,7 +166,8 @@ impl<'a> View<'a> {
                 &self.value[stage.key()]["replies"]
             };
             let rows = rows.as_array().ok_or(BAD)?;
-            // Only challengers reassess. They keep their discussion labels.
+            // Every author responds when defense runs. Only challengers
+            // reassess, keeping their discussion labels.
             if rows.is_empty()
                 || rows.len() > n
                 || (stage != Stage::Reassessment && rows.len() != n)
@@ -205,8 +207,8 @@ impl<'a> View<'a> {
 
     // Follow only an explicit offer to finish this review. A failed
     // synthesis can also be the only remaining call. Never run CLI hints.
-    pub fn offer(&self) -> Option<Offer> {
-        if self.synthesis.is_some() {
+    pub fn offer(&self, writer: Member) -> Option<Offer> {
+        if self.synthesis.is_some() || !self.session.members.contains(&writer) {
             return None;
         }
         let next = &self.value["next_step"];
@@ -238,6 +240,11 @@ impl<'a> View<'a> {
             (finish, Cost { calls, upper: true })
         };
         let needs = spec["needs"].as_array()?;
+        // Change writers only by explicit selection for the last call, and
+        // only if Council still asks who should write it.
+        if writer != self.session.writer && (!synthesis_only || needs.is_empty()) {
+            return None;
+        }
         if needs.is_empty() {
             let id = &self.session.id;
             let name = self.session.writer.key();
@@ -257,6 +264,7 @@ impl<'a> View<'a> {
             incomplete: self.incomplete,
             cost,
             synthesis_only,
+            writer,
         })
     }
 
@@ -278,15 +286,27 @@ impl<'a> View<'a> {
             } else {
                 note.to_owned()
             };
-            if let Some(offer) = self.offer() {
-                let _ = write!(
-                    text,
-                    "\nSaved work will be reused. {writer} will write the conclusion."
-                );
-                choices.push((
-                    format!("Finish review · {}", offer.cost),
-                    Action::Finish(self.session.clone(), offer),
-                ));
+            if let Some(offer) = self.offer(self.session.writer) {
+                if offer.synthesis_only {
+                    text.push_str("\nOnly the conclusion remains. Saved reviews will be reused.");
+                    for &member in &self.session.members {
+                        if let Some(choice) = self.offer(member) {
+                            choices.push((
+                                format!("Finish with {} · {}", member.name(), choice.cost),
+                                Action::Finish(self.session.clone(), choice),
+                            ));
+                        }
+                    }
+                } else {
+                    let _ = write!(
+                        text,
+                        "\nSaved work will be reused. {writer} will write the conclusion."
+                    );
+                    choices.push((
+                        format!("Finish review · {}", offer.cost),
+                        Action::Finish(self.session.clone(), offer),
+                    ));
+                }
             } else if self.value["next_step"]["action"] == "retry_truncated" {
                 text.push_str(
                     "\nCouncil flagged incomplete input. Repair the saved review on the Mac.",

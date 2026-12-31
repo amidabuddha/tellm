@@ -94,7 +94,7 @@ impl Session {
             .iter()
             .zip(&self.models)
             .all(|(m, (model, effort))| {
-                (offer.synthesis_only && *m != self.writer)
+                (offer.synthesis_only && *m != offer.writer)
                     || checks
                         .get(m)
                         .is_some_and(|p| p.ready() && p.model == *model && p.effort == *effort)
@@ -251,27 +251,44 @@ impl Context {
         self.present(session, &result.json, "").await
     }
 
-    pub(super) async fn finish(&self, session: &Session, offer: Offer) -> Result<()> {
+    pub(super) async fn finish(&self, mut session: Session, offer: Offer) -> Result<()> {
         let checks = self.call(Call::Doctor).await?.checks()?;
-        if !session.ready(&checks, offer) {
-            return self
-                .retry(
-                    session,
-                    "The original members or settings are unavailable. No calls made.",
-                )
-                .await;
-        }
         {
-            let current = self.call(Call::Show(session)).await?;
-            let view = View::read(session, &current.json)?;
-            if view.offer() != Some(offer) {
-                let (text, choices) =
-                    view.panel("The review or call estimate changed. No calls made.");
+            let current = self.call(Call::Show(&session)).await?;
+            let view = View::read(&session, &current.json)?;
+            let note = if view.offer(offer.writer) != Some(offer) {
+                Some("The review or call estimate changed. No calls made.")
+            } else if !session.ready(&checks, offer) {
+                Some(if offer.synthesis_only {
+                    "That writer or its original settings are unavailable. No calls made."
+                } else {
+                    "The original members or settings are unavailable. No calls made."
+                })
+            } else {
+                None
+            };
+            if let Some(note) = note {
+                let (text, choices) = view.panel(note);
                 return self.panel(&text, choices).await;
             }
         }
-        let result = self.call(Call::Finish(session)).await?;
-        self.deliver(session, &result.json).await
+        if session.writer != offer.writer {
+            // Record the approved writer before the call so a lost response
+            // can still be recovered through Last Council result.
+            let mut state = self.bridge().state();
+            if *self.stop.borrow() {
+                return Err(super::EXPIRED);
+            }
+            let (_, saved) = state
+                .sessions
+                .iter_mut()
+                .find(|(scope, s)| *scope == self.scope && s.id == session.id)
+                .ok_or(super::EXPIRED)?;
+            saved.writer = offer.writer;
+            session.writer = offer.writer;
+        }
+        let result = self.call(Call::Finish(&session)).await?;
+        self.deliver(&session, &result.json).await
     }
 
     async fn deliver(&self, session: &Session, result: &Value) -> Result<()> {

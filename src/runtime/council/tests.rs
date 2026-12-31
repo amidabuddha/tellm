@@ -1149,14 +1149,104 @@ async fn failed_final_synthesis_only_offers_the_one_remaining_call() {
     );
     assert!(!f.sent().contains("SECRET"));
     assert!(!f.sent().contains("Follow-up from Y"));
-    assert_eq!(f.buttons()[0], "Finish review · 1 call");
+    assert_eq!(
+        f.buttons(),
+        [
+            "Finish with Codex · 1 call",
+            "Finish with Claude · 1 call",
+            "Finish with Gemini · 1 call",
+            "Individual answers · txt",
+            "Full debate · txt",
+        ]
+    );
     assert!(!f.read("calls").contains("run --from"));
     // An external run completed the session during approval. Read the
     // saved conclusion instead of making even the one approved call.
     f.write("show", f.json("synthesized"));
-    f.select("Finish review").await;
+    f.select("Finish with Gemini").await;
     assert!(!f.read("calls").contains("run --from"));
     assert!(f.panel().starts_with("A synthesis"));
+}
+
+#[tokio::test]
+async fn a_new_writer_can_finish_alone_and_remains_bound_to_the_saved_result() {
+    let f = Fixture::new().await;
+    f.workflow(2);
+    f.write("workflow", f.json("reassessment"));
+    f.write(
+        "failed",
+        json!({"ok":false,"id":"1234567890abcdef","flow":"deep",
+            "stage":"synthesize","error":"quota SECRET"}),
+    );
+    f.send(f.review("alpha")).await;
+    f.select("Claude").await;
+    assert_eq!(
+        f.buttons(),
+        [
+            "Finish with Claude · 1 call",
+            "Finish with Gemini · 1 call",
+            "Individual answers · txt",
+            "Full debate · txt",
+        ]
+    );
+    let mut doctor = f.json("doctor");
+    doctor["ok"] = json!(false);
+    doctor["participants"]["claude"]["ok"] = json!(false);
+    doctor["participants"]["agy"]["effort"] = json!("changed");
+    f.write("doctor", doctor.clone());
+    f.select("Finish with Gemini").await;
+    assert!(f.panel().contains("No calls made"));
+    assert!(!f.read("calls").contains("run --from"));
+
+    doctor["participants"]["agy"]["effort"] = json!("deep");
+    f.write("doctor", doctor);
+    fs::remove_file(f.dir.path().join("failed")).unwrap();
+    let mut done = f.json("synthesized");
+    done["syntheses"][0]["by"] = json!("agy");
+    f.write("workflow", done);
+    let id = f.panel_id();
+    f.select("Finish with Gemini").await;
+    assert!(f.panel().contains("Council · Gemini"));
+    f.send(f.press(id, 1)).await;
+    f.ask("/council").await;
+    f.select("Last Council result").await;
+    assert!(f.panel().contains("Council · Gemini"));
+    f.select("Full synthesis").await;
+    assert!(f.documents()[0].contains("Extended evidence"));
+    assert_eq!(f.starts(), 1);
+    assert_eq!(f.read("calls").matches("run --from").count(), 1);
+    assert!(
+        f.read("calls")
+            .contains("run --from 1234567890abcdef --flow deep --by agy")
+    );
+    assert!(!f.sent().contains("SECRET"));
+}
+
+#[tokio::test]
+async fn a_fixed_writer_supersedes_an_earlier_open_choice_without_spending() {
+    let f = Fixture::new().await;
+    let mut saved = f.json("reassessment");
+    f.write("workflow", saved.clone());
+    f.ask("/council test").await;
+    f.select("Claude").await;
+    saved["next_step"]["needs"] = json!([]);
+    saved["next_step"]["command"] = json!("council synthesize 1234567890abcdef --by claude");
+    f.write("show", saved.clone());
+    f.select("Finish with Gemini").await;
+    assert!(f.panel().contains("No calls made"));
+    assert_eq!(f.buttons()[0], "Finish with Claude · 1 call");
+    assert_eq!(
+        f.buttons()
+            .iter()
+            .filter(|b| b.starts_with("Finish"))
+            .count(),
+        1
+    );
+    saved["next_step"]["command"] = json!("council synthesize 1234567890abcdef --by agy");
+    f.write("show", saved);
+    f.select("Finish with Claude").await;
+    assert!(!f.buttons().iter().any(|b| b.starts_with("Finish")));
+    assert!(!f.read("calls").contains("run --from"));
 }
 
 #[tokio::test]
@@ -1350,6 +1440,19 @@ async fn single_review_also_keeps_oversize_notes_in_a_file() {
     f.select("Full review · txt").await;
     assert!(f.documents()[0].contains(notes.trim()));
     assert_eq!(f.read("calls").matches("propose").count(), 1);
+}
+
+#[tokio::test]
+async fn missing_defenses_cannot_authorize_synthesis() {
+    let f = Fixture::new().await;
+    let mut invalid = f.json("reassessment");
+    invalid["defense"]["replies"].as_array_mut().unwrap().pop();
+    f.write("workflow", invalid);
+    f.ask("/council test").await;
+    f.select("Claude").await;
+    assert!(f.sent().contains(round::BAD));
+    assert!(!f.read("calls").contains("run --from"));
+    assert!(f.handles.council.state().panels.is_empty());
 }
 
 #[tokio::test]
