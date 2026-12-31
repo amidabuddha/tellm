@@ -1091,6 +1091,26 @@ async fn failed_preflight_keeps_the_question_but_requires_another_approval() {
 }
 
 #[test]
+fn rate_limits_match_whole_words_across_diagnostic_separators() {
+    for diagnostic in [
+        "rate limit",
+        "Rate-Limit",
+        "RATE_LIMIT",
+        "rate_limit_exceeded",
+        "rate-limited",
+        "usage_limit",
+    ] {
+        assert_eq!(
+            client::reason(diagnostic),
+            Some(client::QUOTA),
+            "{diagnostic}"
+        );
+    }
+    assert_eq!(client::reason("generate_limit"), None);
+    assert_eq!(client::reason("separate-limit"), None);
+}
+
+#[test]
 fn stage_errors_do_not_confuse_author_or_quotation_with_sign_in_or_quota() {
     assert_eq!(client::reason("author response missing"), None);
     assert_eq!(client::reason("invalid quotation"), None);
@@ -1185,7 +1205,7 @@ async fn failed_final_synthesis_only_offers_the_one_remaining_call() {
     f.write(
         "failed",
         json!({"ok":false,"id":"1234567890abcdef","flow":"deep",
-        "stage":"synthesize","error":"quota SECRET","hint":"SECRET"}),
+        "stage":"synthesize","error":"RATE_LIMIT_EXCEEDED SECRET","hint":"SECRET"}),
     );
     f.ask("/council decide").await;
     f.select("Claude").await;

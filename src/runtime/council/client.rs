@@ -75,15 +75,26 @@ impl Check {
 // details and provider output that must never go to logs or Telegram.
 pub(super) fn reason(error: &str) -> Option<&'static str> {
     let lower = error.to_ascii_lowercase();
-    // An author or a quotation in a stage error says nothing about sign-in
-    // or quota. Match diagnostic words, not fragments of those nouns.
-    let words = || lower.split(|c: char| !c.is_ascii_alphabetic());
-    if words().any(|w| w == "quota")
-        || lower.contains("rate limit")
-        || lower.contains("usage limit")
-    {
-        Some(QUOTA)
-    } else if words().any(|w| {
+    // Match whole words in both prose and codes such as RATE_LIMIT_EXCEEDED.
+    let words = || {
+        lower
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .filter(|w| !w.is_empty())
+    };
+    let mut previous = "";
+    for word in words() {
+        if word == "quota"
+            || (matches!(previous, "rate" | "usage")
+                && matches!(
+                    word,
+                    "limit" | "limits" | "limited" | "limiting" | "limiter"
+                ))
+        {
+            return Some(QUOTA);
+        }
+        previous = word;
+    }
+    if words().any(|w| {
         matches!(
             w,
             "auth" | "authenticated" | "unauthenticated" | "authentication" | "unauthorized"

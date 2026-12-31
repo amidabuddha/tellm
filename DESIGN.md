@@ -1562,9 +1562,10 @@ output never trigger Council.
   the same provider still gets all three reviewers.
 - Run Council's non-generating `doctor` before selecting participants.
   It checks readiness and isolation but cannot guarantee remaining quota.
-  An observed quota error excludes a member from new reviews for 30
-  minutes. Show the proposed lineup and any absent members. With two or
-  more participants, preview `run - --flow deep --by MEMBER --dry-run`.
+  A quota or rate limit error excludes the affected member from new
+  reviews for 30 minutes. Show the proposed lineup and any absent members.
+  With two or more participants, preview
+  `run - --flow deep --by MEMBER --dry-run`.
   Choosing the writer approves the whole review at the displayed call
   estimate. Recheck availability, model, effort and the estimate with
   that writer before spending. Any change needs a fresh decision.
@@ -1599,9 +1600,9 @@ output never trigger Council.
   arbitrary local files or Git operations are exposed.
 - A failed review reports its session id, the interrupted round when
   known and only recognized error categories. Keep unfinished replies
-  hidden. Only a quota error attributable to a specific participant can
-  exclude that participant from a later review. Never infer the affected
-  member from an earlier round or disclose which reviewers reassessed.
+  hidden. Apply the 30-minute exclusion only when the error identifies
+  a specific participant. Never infer the affected member from an earlier
+  round or disclose which reviewers reassessed.
   Offer **Finish review** only for a supported `next_step` with
   a `finish` estimate. Keep the original writer while review rounds
   remain. If just one synthesis call remains and Council asks for a
