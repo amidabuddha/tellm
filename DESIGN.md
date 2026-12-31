@@ -1560,16 +1560,26 @@ output never trigger Council.
 **Approval.** One message answers the request at once and changes in place
 from the check of the reviewers to the plan and then to the progress. Run
 Council's non-generating `doctor` before selecting participants. It checks
-readiness and isolation but cannot guarantee remaining quota. A usage limit
-excludes the affected member from new reviews for 30 minutes. With two or
-more participants, preview `run - --flow deep --by MEMBER --dry-run`. The
-plan shows the question or an excerpt of the source, the reviewers, who is
-absent and why, the writer, the highest number of calls and how long the
-latest reviews took. Only **Start review** spends anything. The writer is
+readiness, isolation and what is left of each plan. Its `format` number has
+to be the one tellm was built for. Otherwise say which of the two to update
+and start nothing. With fewer than two participants, say who is absent and
+offer another check. Otherwise preview
+`run - --flow deep --by MEMBER --dry-run`. The plan shows the question or an
+excerpt of the source, the reviewers, who is absent and why, the writer, the
+highest number of calls, how long the latest reviews took and what is left
+of each plan. Only **Start review** spends anything. The writer is
 preselected, the last one used if available, and choosing another only
 changes the plan. Start checks availability, model, effort and the estimate
 again. Any change needs a new approval, and a late tap on the replaced plan
 does nothing.
+
+**Usage limits.** Show the tightest window of each reviewer with its reset
+in the computer's local time. Those numbers change all the time, so an
+approval doesn't depend on them, and nobody publishes how much a review
+uses. A member whose included usage is spent sits out until it resets, even
+if paid credits could cover more. Without a report from the provider, a
+limit that stopped a call is remembered for 30 minutes. A report always
+takes precedence over what tellm remembers.
 
 **Running.** The review runs in a process of its own session, so neither a
 restart of tellm nor Ctrl-C in its terminal ends it. `council-run` in the
@@ -1578,13 +1588,16 @@ source, progress and result until the result is delivered. The process keeps
 a kernel lock on its result file. The lock, not the saved process id, says
 whether it still runs, so tellm never signals an unrelated process.
 `council-state.json` holds the running review, up to 32 session references
-with their titles, the last writer, usage limits and recent durations.
+with their titles, what they wait for, the last writer, usage limits and
+recent durations.
 
 - Follow only Council's public progress lines on stderr: the session id, the
   stage and the count of saved replies. Never show other diagnostics.
-- **Stop** asks for confirmation first. Finished replies stay saved. A review
-  is also stopped after 150 minutes, or 30 for one reviewer, not counting
-  time the computer sleeps.
+- Say when a full review takes longer than the latest ones did, once there
+  are three to compare it with.
+- **Stop** asks for confirmation first and says how many replies are lost.
+  Finished replies stay saved. A review is also stopped after 150 minutes,
+  not counting time the computer sleeps.
 - `/council` in the same chat and topic brings the progress to the end of the
   chat. Only one review runs at a time. Another chat learns that one is
   running, but not where or about what.
@@ -1613,9 +1626,9 @@ message. tellm retries, also after a restart, without new model calls.
   labels and only some may reassess. No identities, prompts, paths or
   diagnostics are added to these files.
 - An unfinished review says where it stopped and gives recognized reasons
-  only. Name the affected member when Council names them for that stage, and
-  apply the 30-minute exclusion only then. A failed reassessment gives the
-  reason without a name, because the name would say who objected.
+  only. Name the affected member when Council names them for that stage. A
+  failed reassessment gives the reason without a name, because the name would
+  say who objected. After a usage limit, run `doctor` to learn when it resets.
 - **Continue** shows its highest number of calls and appears only for a
   supported `next_step`. It runs `run --from ID --flow deep --by MEMBER`,
   which reuses completed work. Keep the original writer while review rounds
@@ -1623,13 +1636,21 @@ message. tellm retries, also after a restart, without new model calls.
   offer every original reviewer, those with a recent usage limit last. Check
   the public view, the number of calls and the required model settings again
   before spending. Never execute a returned hint or command, and never
-  continue or retry a model call without a tap.
-- With only one available reviewer and selected source text, offer a
-  separately confirmed, named review. Council's `propose` mode receives a
-  temporary copy and a request for notes only. Accept only an unchanged
-  result without a diff or edits. Attach the notes as a file if they don't
-  fit. No application, deletion, arbitrary local files or Git operations are
-  exposed.
+  continue or retry a model call without a tap. No application, deletion,
+  arbitrary local files or Git operations are exposed.
+- **Continue at a time** replaces that button while a limit of someone it
+  needs is reached and its reset is known. The tap approves the calls named
+  in the message for that time. The review then waits in
+  `council-state.json`, also through a restart, with a button to call it off.
+  tellm compares the clock every 15 seconds, because the computer can sleep
+  past the reset, and starts a minute after it unless another review runs.
+  It first makes the checks of Continue and needs a report of every limit
+  involved. If one can't be read, isn't over or a reviewer isn't ready, it
+  looks again every five minutes, 12 times at most. Another number of calls
+  or a reset more than an hour later than approved ends the wait at once. A
+  wait that ends without a review says so in a new message and spends
+  nothing. If the limit is over by the time of the tap, the review continues
+  right away.
 
 Buttons under progress and results carry a fixed operation with typed
 arguments, so they work after a restart for as long as the message exists.

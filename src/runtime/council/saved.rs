@@ -6,10 +6,11 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use super::client::Checks;
 use super::{Member, Scope, Session};
 
 const FILE: &str = "council-state.json";
-/// A member out of quota sits out new reviews this long.
+/// How long a member out of quota sits out if nobody knows when it resets.
 const QUOTA_MEMORY: u64 = 30 * 60;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -17,8 +18,8 @@ const QUOTA_MEMORY: u64 = 30 * 60;
 pub(super) struct Saved {
     /// Who wrote the last conclusion, offered first next time.
     pub writer: Option<Member>,
-    /// When a member last ran out of quota, in Unix seconds.
-    pub limited: BTreeMap<Member, u64>,
+    /// The members that ran out of quota.
+    pub limits: BTreeMap<Member, Limit>,
     /// How many minutes the latest full reviews took.
     pub minutes: VecDeque<u64>,
     pub reviews: VecDeque<Review>,
@@ -26,11 +27,35 @@ pub(super) struct Saved {
     pub run: Option<Run>,
 }
 
+/// Times are Unix seconds.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub(super) struct Limit {
+    pub hit: u64,
+    /// When it is over, if the provider says so.
+    pub resets: Option<u64>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct Review {
     pub scope: Scope,
     pub session: Session,
     pub title: String,
+    #[serde(default)]
+    pub later: Option<Later>,
+}
+
+/// Approved calls that wait for a usage limit to reset.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct Later {
+    pub writer: Member,
+    pub calls: u64,
+    /// The reset that was approved.
+    pub at: u64,
+    /// When to look next, and how often that was in vain.
+    pub check: u64,
+    pub tries: u8,
+    /// The message that shows it is waiting.
+    pub message: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -38,8 +63,6 @@ pub(super) struct Review {
 pub(super) enum Kind {
     Full,
     Continued,
-    /// Notes by one reviewer, which Council saves outside its sessions.
-    Single,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -86,10 +109,32 @@ impl Saved {
         }
     }
 
+    /// Takes over what the providers say about their limits now.
+    pub fn learn(&mut self, checks: &Checks) {
+        for (&member, check) in checks {
+            match &check.quota {
+                Some(quota) if quota.reached => {
+                    let resets = quota.resets();
+                    self.limits.insert(member, Limit { hit: now(), resets });
+                }
+                Some(_) => drop(self.limits.remove(&member)),
+                None => {}
+            }
+        }
+    }
+
     pub fn rests(&self, member: Member) -> bool {
-        self.limited
+        self.limits
             .get(&member)
-            .is_some_and(|since| now().saturating_sub(*since) < QUOTA_MEMORY)
+            .is_some_and(|limit| now() < limit.resets.unwrap_or(limit.hit + QUOTA_MEMORY))
+    }
+
+    /// When all of these members have quota again. None if they have some
+    /// now, or if nobody knows.
+    pub fn resets(&self, members: &[Member]) -> Option<u64> {
+        let resting = members.iter().filter(|&&m| self.rests(m));
+        let times: Option<Vec<_>> = resting.map(|m| self.limits[m].resets).collect();
+        times?.into_iter().max()
     }
 
     /// Who can best write a missing conclusion, the likely ones first.
@@ -106,12 +151,26 @@ impl Saved {
             .find(|r| r.scope == scope && r.session.id == id)
     }
 
+    /// What a review waits for.
+    pub fn waits(&self, id: &str) -> Option<Later> {
+        self.reviews.iter().find(|r| r.session.id == id)?.later
+    }
+
+    pub fn wait(&mut self, id: &str, later: Option<Later>) {
+        if let Some(review) = self.reviews.iter_mut().find(|r| r.session.id == id) {
+            review.later = later;
+        }
+    }
+
     /// Moves a review to the end, where a room's last result is looked up.
     pub fn remember(&mut self, review: Review) {
         self.reviews.retain(|r| r.session.id != review.session.id);
         self.reviews.push_back(review);
-        if self.reviews.len() > 32 {
-            self.reviews.pop_front();
+        // One that waits to continue was promised to.
+        if self.reviews.len() > 32
+            && let Some(oldest) = self.reviews.iter().position(|r| r.later.is_none())
+        {
+            self.reviews.remove(oldest);
         }
     }
 
@@ -125,6 +184,11 @@ impl Saved {
             (Some(n), _) => format!("The latest review took {n} minutes."),
             _ => "It can take half an hour or more.".into(),
         }
+    }
+
+    /// Whether a full review takes longer than a few earlier ones did.
+    pub fn unusual(&self, minutes: u64) -> bool {
+        self.minutes.len() >= 3 && self.minutes.iter().all(|&m| minutes > m)
     }
 
     pub fn took(&mut self, minutes: u64) {

@@ -5,8 +5,11 @@ use std::fmt::Write as _;
 
 use serde_json::Value;
 
-use super::round::BAD;
+use super::client::Checks;
+use super::round::{BAD, CHANGED};
+use super::saved::{Saved, now};
 use super::{Action, Member, Result, Rows, Session};
+use crate::console::local_moment;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) struct Cost {
@@ -111,6 +114,15 @@ pub(super) struct Offer {
     pub cost: Cost,
     pub synthesis_only: bool,
     pub writer: Member,
+}
+
+/// Whether approved calls can be made now.
+pub(super) enum Next {
+    Go,
+    /// Not before this usage limit resets.
+    Wait(u64),
+    NotReady(&'static str),
+    No(&'static str),
 }
 
 #[derive(Clone, Copy)]
@@ -314,9 +326,65 @@ impl<'a> View<'a> {
         })
     }
 
+    /// The members that continuing asks.
+    fn needed(&self, offer: Offer) -> Vec<Member> {
+        if offer.synthesis_only {
+            vec![offer.writer]
+        } else {
+            self.session.members.clone()
+        }
+    }
+
+    pub fn next(&self, checks: &Checks, writer: Member, calls: u64, saved: &Saved) -> Next {
+        let Some(offer) = self.offer(writer) else {
+            return Next::No("This review can’t continue that way any more. Nothing was spent.");
+        };
+        if offer.cost.calls() != calls {
+            return Next::No(CHANGED);
+        }
+        let needed = self.needed(offer);
+        if let Some(at) = saved.resets(&needed) {
+            return Next::Wait(at);
+        }
+        let spent = |m: &Member| checks.get(m).is_some_and(|check| check.spent());
+        if needed.iter().any(spent) {
+            return Next::NotReady("The usage limit still isn’t over. Nothing was spent.");
+        }
+        let Session {
+            members, models, ..
+        } = self.session;
+        let ready = members
+            .iter()
+            .zip(models)
+            .filter(|(member, _)| needed.contains(member))
+            .all(|(member, (model, effort))| {
+                checks
+                    .get(member)
+                    .is_some_and(|p| p.ready() && p.model == *model && p.effort == *effort)
+            });
+        match (ready, offer.synthesis_only) {
+            (true, _) => Next::Go,
+            (false, true) => Next::NotReady(
+                "This reviewer isn’t ready, or its model changed since the review began. Nothing was spent.",
+            ),
+            (false, false) => Next::NotReady(
+                "The original reviewers aren’t all ready, or a model changed since the review began. Nothing was spent.",
+            ),
+        }
+    }
+
+    /// Whether the limits of all who are needed are known.
+    pub fn measured(&self, checks: &Checks, writer: Member) -> bool {
+        self.offer(writer).is_some_and(|offer| {
+            let needed = self.needed(offer);
+            needed
+                .iter()
+                .all(|m| checks.get(m).is_some_and(|check| check.quota.is_some()))
+        })
+    }
+
     /// The conclusion or, without one, `note` and the ways to continue.
-    /// `order` lists the reviewers who could write it, the best first.
-    pub fn panel(&self, note: &str, order: &[Member]) -> (String, Rows) {
+    pub fn panel(&self, note: &str, saved: &Saved) -> (String, Rows) {
         let mut rows: Rows = Vec::new();
         let writer = self.session.writer;
         let id = &self.session.id;
@@ -326,7 +394,7 @@ impl<'a> View<'a> {
             warnings(self.value, &mut footer);
             // Without the short answer, an excerpt of the whole is the next
             // best thing. Another call would cost more than it's worth.
-            let (text, _) = compact(summary.unwrap_or(full), &footer);
+            let text = compact(summary.unwrap_or(full), &footer);
             rows.push(vec![file("Full conclusion · file", Document::Synthesis)]);
             text
         } else {
@@ -336,15 +404,55 @@ impl<'a> View<'a> {
                 note.to_owned()
             };
             text.push_str("\n\n");
-            let offers: Vec<_> = order.iter().filter_map(|&by| self.offer(by)).collect();
-            if offers.iter().any(|offer| offer.synthesis_only) {
-                text.push_str("Only the conclusion is missing. Who should write it?");
-            } else if !offers.is_empty() {
+            let now = now();
+            let waits = saved
+                .waits(id)
+                .and_then(|l| Some((l, self.offer(l.writer)?)));
+            let mut offers: Vec<_> = saved
+                .order(&self.session.members)
+                .into_iter()
+                .filter_map(|by| self.offer(by))
+                .map(|offer| (offer, saved.resets(&self.needed(offer))))
+                .collect();
+            if let Some((later, offer)) = waits {
+                offers.clear();
+                let who = offer.writer.name();
+                let when = local_moment(later.at, now);
+                text.push_str(if offer.synthesis_only {
+                    "The conclusion follows by itself "
+                } else {
+                    "It continues by itself "
+                });
+                text.push_str(&if later.at > now {
+                    format!("{when}, when the usage limit resets.")
+                } else {
+                    format!("once the usage limit is over. That was due {when}, so tellm keeps checking.")
+                });
+                let _ = write!(
+                    text,
+                    " {who} writes the conclusion. This takes {}.",
+                    offer.cost
+                );
+                let off = Action::CallOff(id.clone());
+                rows.push(vec![("Don’t continue by itself".into(), off)]);
+            } else if offers.iter().any(|(offer, _)| offer.synthesis_only) {
+                text.push_str(
+                    "Only the conclusion is missing, which takes 1 call. Who should write it?",
+                );
+            } else if let Some((offer, resets)) = offers.first() {
                 let _ = write!(
                     text,
                     "Finished replies are kept, so continuing asks only for the rest. {} writes the conclusion.",
                     writer.name()
                 );
+                if let Some(at) = resets {
+                    let _ = write!(
+                        text,
+                        " A usage limit is in the way until it resets {}. Choose that time below to let it continue by itself then, with {}.",
+                        local_moment(*at, now),
+                        offer.cost
+                    );
+                }
             } else if self.value["next_step"]["action"] == "retry_truncated" {
                 text.push_str(
                     "A reviewer didn’t see all of the text. Repair the saved review on the Mac.",
@@ -352,14 +460,24 @@ impl<'a> View<'a> {
             } else {
                 text.push_str("It can’t continue from here. Check the saved review on the Mac.");
             }
-            for offer in offers {
+            for (offer, resets) in offers {
                 let who = if offer.synthesis_only {
                     offer.writer.name()
                 } else {
                     "Continue"
                 };
-                let action = Action::Continue(offer.writer, offer.cost.calls, id.clone());
-                rows.push(vec![(format!("{who} · {}", offer.cost), action)]);
+                let (by, calls) = (offer.writer, offer.cost.calls());
+                // A long label would be cut, so the text has the price then.
+                rows.push(vec![match resets {
+                    Some(at) => (
+                        format!("{who} {}", local_moment(at, now)),
+                        Action::Later(by, calls, at, id.clone()),
+                    ),
+                    None => (
+                        format!("{who} · {}", offer.cost),
+                        Action::Continue(by, calls, id.clone()),
+                    ),
+                }]);
             }
             let _ = write!(text, "\nSession {id}");
             warnings(self.value, &mut text);
@@ -409,12 +527,12 @@ fn body(row: &Value) -> Result<&str> {
 
 // A model may ignore the requested length or form. Keep the opening and closing recommendation, mark the omission and retain the whole
 // response for download. Reserve room for warnings and keyboard fallback.
-pub(super) fn compact(text: &str, footer: &str) -> (String, bool) {
+pub(super) fn compact(text: &str, footer: &str) -> String {
     let text = text.trim();
     if text.encode_utf16().take(3401).count() <= 3400
         && text.split_whitespace().count() + footer.split_whitespace().count() <= 500
     {
-        return (format!("{text}{footer}"), false);
+        return format!("{text}{footer}");
     }
     fn bytes(chars: impl Iterator<Item = char>, mut units: usize, mut words: usize) -> usize {
         let mut len = 0;
@@ -441,13 +559,10 @@ pub(super) fn compact(text: &str, footer: &str) -> (String, bool) {
     }
     let head = &text[..bytes(text.chars(), 2200, 300)];
     let tail = &text[text.len() - bytes(text.chars().rev(), 1100, 150)..];
-    (
-        format!(
-            "{}\n\n[… excerpt · full text in the file …]\n\n{}{footer}",
-            head.trim_end(),
-            tail.trim_start()
-        ),
-        true,
+    format!(
+        "{}\n\n[… excerpt · full text in the file …]\n\n{}{footer}",
+        head.trim_end(),
+        tail.trim_start()
     )
 }
 

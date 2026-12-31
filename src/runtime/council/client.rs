@@ -13,12 +13,18 @@ use tokio::process::Command;
 use tokio::sync::watch;
 
 use super::{Assignment, Member, Session};
+use crate::console::local_moment;
 
 const BAD_OUTPUT: &str = "Council returned an unexpected response. Check its version on the Mac.";
 const FAILED: &str = "Council couldn’t answer. Check its setup on the Mac.";
 const TIMEOUT: &str = "Council took too long to answer. Try again, or check it on the Mac.";
 const TIME_LIMIT: Duration = Duration::from_secs(90);
 pub(super) const QUOTA: &str = "usage limit reached";
+/// The version of Council's output that this front end reads, as the samples
+/// in `contract` show it.
+const FORMAT: u64 = 1;
+const OLD_COUNCIL: &str = "Council on the Mac is too old for this tellm. Update Council, then try again. Nothing was spent.";
+const OLD_TELLM: &str = "Council on the Mac is newer than this tellm understands. Update tellm, then try again. Nothing was spent.";
 const LIMIT: u64 = 16 * 1024 * 1024;
 // A public session view now includes four rounds of replies, parsed
 // positions, their evolution and earlier syntheses in the same object.
@@ -48,11 +54,58 @@ pub(super) struct Check {
     pub isolation_verified: bool,
     #[serde(default)]
     problems: Vec<String>,
+    /// What is left of the member's plan, if its provider says so.
+    pub quota: Option<Quota>,
+}
+
+#[derive(Clone, Deserialize, Debug, Eq, PartialEq)]
+pub(super) struct Quota {
+    pub reached: bool,
+    windows: Vec<Window>,
+}
+
+#[derive(Clone, Deserialize, Debug, Eq, PartialEq)]
+struct Window {
+    minutes: u64,
+    left_percent: u64,
+    resets_unix: Option<u64>,
+}
+
+impl Quota {
+    /// When a reached limit is over. That takes all of what is used up.
+    pub fn resets(&self) -> Option<u64> {
+        let spent = self.windows.iter().filter(|w| w.left_percent == 0);
+        let times: Option<Vec<_>> = spent.map(|w| w.resets_unix).collect();
+        times?.into_iter().max().filter(|_| self.reached)
+    }
+
+    /// The window that will run out first, if one can tell.
+    pub fn tightest(&self, now: u64) -> Option<String> {
+        let window = self
+            .windows
+            .iter()
+            .min_by_key(|w| (w.left_percent, std::cmp::Reverse(w.minutes)))?;
+        let name = match window.minutes {
+            10_080 => "the week".to_owned(),
+            n if n % 1440 == 0 => format!("{} days", n / 1440),
+            n if n % 60 == 0 => format!("{} hours", n / 60),
+            n => format!("{n} minutes"),
+        };
+        let mut text = format!("{}% of {name}", window.left_percent);
+        if let Some(at) = window.resets_unix.filter(|at| *at > now) {
+            text.push_str(&format!(", resets {}", local_moment(at, now)));
+        }
+        Some(text)
+    }
 }
 
 impl Check {
     pub fn ready(&self) -> bool {
         self.ok && self.isolation_verified && !self.model.is_empty() && self.problems.is_empty()
+    }
+
+    pub fn spent(&self) -> bool {
+        self.quota.as_ref().is_some_and(|quota| quota.reached)
     }
 
     pub fn reason(&self) -> &'static str {
@@ -155,7 +208,14 @@ fn parse(stdout: &[u8], success: bool, expected: Option<&str>) -> Result<Value, 
 }
 
 /// A nonzero exit of `doctor` is normal when just one participant failed.
+/// It comes before anything is spent, so a mismatch shows here in time.
 pub(super) fn checks(doctor: &Value) -> Result<Checks, &'static str> {
+    match doctor["format"].as_u64() {
+        Some(FORMAT) => {}
+        Some(newer) if newer > FORMAT => return Err(OLD_TELLM),
+        _ if doctor["participants"].is_null() => return Err(BAD_OUTPUT),
+        _ => return Err(OLD_COUNCIL),
+    }
     serde_json::from_value(doctor["participants"].clone()).map_err(|_| BAD_OUTPUT)
 }
 

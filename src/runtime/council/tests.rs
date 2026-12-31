@@ -25,12 +25,12 @@ echo "$*" >> calls
 case "$2" in
 doctor)
     cat doctor
-    if grep -q 'false' doctor; then exit 1; fi ;;
-propose|run)
+    if grep -q '"ok":false' doctor; then exit 1; fi ;;
+run)
     if [ "$3" = - ]; then
         cat > question
     else
-        test "$2" = run && test "$3" = --from && test "$4" = 1234567890abcdef || exit 10
+        test "$3" = --from && test "$4" = 1234567890abcdef || exit 10
     fi
     for option in "$@"; do
         if [ "${copy:-}" = yes ]; then
@@ -42,7 +42,7 @@ propose|run)
     done
     case " $* " in
         *" --dry-run "*)
-            test "$2" = run && test "$3" = - || exit 11
+            test "$3" = - || exit 11
             test "$4" = --flow && test "$5" = deep && test "$6" = --by || exit 11
             mv question preview
             sed "s/\"by\": \"claude\"/\"by\": \"$7\"/; s/\"calls\": 13/\"calls\": $(cat estimate)/" dry-run
@@ -52,7 +52,7 @@ propose|run)
         echo '{"ok":false,"error":"preflight failed: SECRET"}'
         exit 1
     fi
-    if [ "$2" = run ]; then head -n "$(cat lines)" progress >&2; fi
+    head -n "$(cat lines)" progress >&2
     echo 'warning: SECRET' >&2
     if [ -e stalled ]; then
         trap 'echo yes > stopped; cat cancelled; exit 1' TERM
@@ -243,13 +243,51 @@ impl Fixture {
         ] {
             let ok = !offline.contains(&seat);
             participants[seat] = json!({"ok":ok,"model":name,"effort":"deep","isolation_verified":ok,
-                "problems":if ok {vec![]} else {vec!["not authenticated SECRET"]}});
+                "problems":if ok {vec![]} else {vec!["not authenticated SECRET"]},
+                "quota":{"reached":false,"windows":[
+                    {"minutes":300,"left_percent":80,"resets_unix":saved::now() + 3600},
+                    {"minutes":10080,"left_percent":44,"resets_unix":saved::now() + 3 * 86_400}]}});
         }
         self.write(
             "doctor",
-            json!({"ok":offline.is_empty(),"participants":participants}),
+            json!({"ok":offline.is_empty(),"format":1,"participants":participants}),
         );
         self.write("estimate", json!(4 * (3 - offline.len()) + 1));
+    }
+
+    /// The provider reports that a limit is reached until then.
+    fn limit(&self, seat: &str, resets: Option<u64>) {
+        self.change("doctor", |d| {
+            d["participants"][seat]["quota"] = json!({"reached":true,"windows":[
+                {"minutes":300,"left_percent":0,"resets_unix":resets},
+                {"minutes":10080,"left_percent":70,"resets_unix":saved::now() + 9 * 86_400}]});
+        });
+    }
+
+    /// A review that ran into a limit, which resets in an hour.
+    async fn limited() -> Self {
+        let f = Self::new().await;
+        f.ends("defense");
+        f.start_stalled().await;
+        f.limit("claude", Some(saved::now() + 3600));
+        f.mark("go", true);
+        f.done().await;
+        f.mark("stalled", false);
+        resume(&f.handles);
+        f
+    }
+
+    fn waits(&self) -> Option<saved::Later> {
+        self.handles.council.state().saved.waits(ID)
+    }
+
+    /// Lets the time come that a review waits for.
+    fn due(&self) {
+        self.handles.council.change(|state| {
+            let mut later = state.saved.waits(ID).unwrap();
+            (later.at, later.check) = (saved::now(), 0);
+            state.saved.wait(ID, Some(later));
+        });
     }
 
     /// How the next run ends: `complete`, or failing in the named stage.
@@ -423,7 +461,7 @@ impl Fixture {
     fn runs(&self) -> Vec<String> {
         self.read("calls")
             .lines()
-            .filter(|l| (l.contains(" run ") || l.contains("propose")) && !l.contains("--dry-run"))
+            .filter(|l| l.contains(" run ") && !l.contains("--dry-run"))
             .map(str::to_owned)
             .collect()
     }
@@ -474,6 +512,8 @@ fn buttons_carry_their_whole_meaning_within_telegrams_limit() {
         format!("open {ID}"),
         format!("file synthesis claude {ID}"),
         format!("continue claude 13 {ID}"),
+        format!("later claude 13 1767200000 {ID}"),
+        format!("call-off {ID}"),
         "stop 1767200000".into(),
         "stop-now 1767200000".into(),
         "keep-running 1767200000".into(),
@@ -490,6 +530,8 @@ fn buttons_carry_their_whole_meaning_within_telegrams_limit() {
         "file answers me 1234567890abcdef",
         "continue claude x 1234567890abcdef",
         "continue claude 1 1234567890abcdef --yes",
+        "later claude 13 soon 1234567890abcdef",
+        "call-off",
         "stop",
         "delete 1234567890abcdef",
     ] {
@@ -535,6 +577,44 @@ fn past_reviews_say_how_long_one_takes() {
         saved.took(12);
     }
     assert_eq!(saved.usual_time(), "The latest review took 12 minutes.");
+    assert!(saved.unusual(13) && !saved.unusual(12));
+    assert!(!saved::Saved::default().unusual(600));
+}
+
+#[test]
+fn a_state_file_of_an_earlier_version_keeps_its_reviews() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = json!({"limited":{"agy":1},"minutes":[20],"reviews":[{"scope":{"chat":7,"topic":null},
+        "title":"old","session":{"id":ID,"members":["codex","agy"],"models":[["a","b"],["c","d"]],"writer":"agy"}}]});
+    fs::write(dir.path().join("council-state.json"), old.to_string()).unwrap();
+    let saved = saved::Saved::load(dir.path());
+    assert_eq!(saved.reviews.len(), 1);
+    assert!(saved.waits(ID).is_none() && !saved.rests(Member::Agy));
+}
+
+#[test]
+fn limits_come_from_the_public_report() {
+    let checks = client::checks(&sample("doctor.json")).unwrap();
+    assert!(checks.values().all(|check| check.ready()));
+    let mut saved = saved::Saved::default();
+    saved.learn(&checks);
+    let resets = Some(1_900_400_000);
+    assert_eq!(saved.resets(&ALL), resets);
+    assert_eq!(saved.resets(&[Member::Codex, Member::Claude]), None);
+    let left = |m: Member| checks[&m].quota.as_ref().unwrap().tightest(1_899_000_000);
+    let codex = left(Member::Codex).unwrap();
+    assert!(codex.starts_with("44% of the week, resets on "), "{codex}");
+    assert!(
+        left(Member::Claude)
+            .unwrap()
+            .starts_with("73% of 5 hours, resets on ")
+    );
+    // Two used up windows are both in the way.
+    let quota: client::Quota = serde_json::from_value(json!({"reached":true,"windows":[
+        {"minutes":300,"left_percent":0,"resets_unix":5},{"minutes":10080,"left_percent":0,"resets_unix":9},
+        {"minutes":60,"left_percent":7,"resets_unix":99}]}))
+    .unwrap();
+    assert_eq!(quota.resets(), Some(9));
 }
 
 #[tokio::test]
@@ -771,6 +851,10 @@ async fn stopping_asks_first_and_keeps_what_is_finished() {
     f.tap("Stop").await;
     f.until("no question", || f.text().contains("Stop this review?"))
         .await;
+    assert!(
+        f.text()
+            .contains("The reply still being written is lost, and its call is spent.")
+    );
     assert_eq!(f.labels(), [["Stop now"], ["Keep running"]]);
     f.tap("Keep running").await;
     f.until("still asking", || f.labels() == [["Stop"]]).await;
@@ -814,8 +898,10 @@ async fn a_review_is_stopped_at_its_time_limit() {
     f.start_stalled().await;
     f.write("show", sample("show-discussion.json"));
     // Hours asleep are no reason to stop one, only hours of work.
+    assert!(!f.text().contains("longer than"));
     let started = |change: i64| {
         f.handles.council.change(|state| {
+            state.saved.minutes = [20, 35, 30].into();
             let run = state.saved.run.as_mut().unwrap();
             run.started = run.started.saturating_add_signed(change);
         });
@@ -823,6 +909,10 @@ async fn a_review_is_stopped_at_its_time_limit() {
     started(-600 * 60);
     f.until("no elapsed time", || f.text().contains("600 min"))
         .await;
+    assert!(
+        f.text()
+            .contains("taking longer than the latest reviews did")
+    );
     started(600 * 60);
     f.handles.council.state().watched = Duration::from_secs(150 * 60);
     f.done().await;
@@ -1006,6 +1096,10 @@ async fn a_failure_says_where_and_why_and_one_tap_continues() {
     ] {
         let f = Fixture::new().await;
         f.ends(stage);
+        // Without a report, a limit is only remembered for a while.
+        f.change("doctor", |d| {
+            d["participants"]["claude"]["quota"] = json!(null)
+        });
         f.ask("/council check this").await;
         f.tap("Start review").await;
         f.done().await;
@@ -1039,6 +1133,9 @@ async fn a_failure_says_where_and_why_and_one_tap_continues() {
 async fn a_missing_conclusion_can_come_from_any_original_reviewer() {
     let mut f = Fixture::new().await;
     f.ends("synthesize");
+    f.change("doctor", |d| {
+        d["participants"]["claude"]["quota"] = json!(null)
+    });
     f.ask("/council decide").await;
     f.tap("Start review").await;
     f.done().await;
@@ -1203,12 +1300,12 @@ async fn a_large_report_without_a_short_answer_never_floods_the_chat() {
 #[test]
 fn compact_caps_both_words_and_utf16_even_without_spaces() {
     for text in ["a ".repeat(501), "🌐".repeat(1750), "д".repeat(3501)] {
-        let (short, clipped) = view::compact(&text, "");
-        assert!(clipped);
+        let short = view::compact(&text, "");
+        assert!(short.contains("excerpt"));
         assert!(short.encode_utf16().count() <= 3400);
         assert!(short.split_whitespace().count() <= 500);
     }
-    assert_eq!(view::compact("Ясно.", ""), ("Ясно.".to_owned(), false));
+    assert_eq!(view::compact("Ясно.", ""), "Ясно.");
 }
 
 #[tokio::test]
@@ -1286,59 +1383,239 @@ async fn a_review_excludes_the_actual_author_even_when_the_room_has_changed() {
 }
 
 #[tokio::test]
-async fn a_single_remaining_reviewer_only_writes_notes_after_consent() {
+async fn the_plan_shows_what_is_left_and_who_is_out_of_quota_until_when() {
     let f = Fixture::new().await;
-    f.ready(&["agy"]);
-    let notes = |notes: &str| {
-        json!({"ok":true,"id":"p1111111111111111","by":"claude","status":"unchanged",
-            "notes":format!("NO CHANGES\n{notes}"),"files":[],"diff":""})
-    };
-    f.write("result", notes("Review only"));
-    f.send(f.reviewing("alpha")).await;
-    assert!(f.text().contains("Only Claude can review this"));
-    assert!(f.runs().is_empty());
-    f.tap("Start review by one").await;
-    f.done().await;
-    assert!(f.runs()[0].starts_with("--json propose - --by claude --file"));
-    assert_eq!(f.text(), "Review only\n\nReview by Claude alone");
-    assert!(f.last().buttons.is_empty() && f.documents().is_empty());
-    assert_eq!(f.read("source"), "Earlier answer");
-
-    let long = "Много дълъг отговор. ".repeat(400);
-    f.write("result", notes(&long));
-    f.send(f.reviewing("alpha")).await;
-    f.tap("Start review by one").await;
-    f.done().await;
-    assert!(f.text().contains("excerpt"));
-    assert!(f.documents()[0].contains(long.trim()));
-
-    f.change("result", |r| {
-        r["status"] = json!("ready");
-        r["notes"] = json!("SECRET");
-        r["diff"] = json!("SECRET");
+    f.ask("/council decide").await;
+    let text = f.text();
+    assert!(text.contains("\n\nLeft of each plan\nCodex: 44% of the week, resets on "));
+    assert!(text.contains("\nGemini: 44% of the week"), "{text}");
+    // That number changes all the time, so an approval doesn't depend on it.
+    f.change("doctor", |d| {
+        d["participants"]["agy"]["quota"]["windows"][1]["left_percent"] = json!(2);
+        d["participants"]["codex"]["quota"] = json!(null);
     });
-    f.send(f.reviewing("alpha")).await;
-    f.tap("Start review by one").await;
+    f.tap("Start review").await;
     f.done().await;
-    assert!(f.text().contains("No changes were applied"));
+    assert_eq!(f.runs().len(), 1);
 
-    f.write(
-        "result",
-        json!({"ok":false,"error":"claude: quota or rate limit exceeded SECRET"}),
-    );
-    f.mark("failed", true);
-    f.send(f.reviewing("alpha")).await;
-    f.tap("Start review by one").await;
-    f.done().await;
+    f.ask("/council decide").await;
+    assert!(f.text().contains("Codex: unknown\nClaude: 44%"));
+    assert!(f.text().contains("\nGemini: 2% of the week"));
+    f.write("estimate", json!(9));
+    f.limit("agy", Some(saved::now() + 9 * 86_400));
+    f.tap("Start review").await;
+    assert!(f.text().starts_with("Something changed"));
+    let out = "⚠ Gemini can’t take part (usage limit reached, resets on ";
+    assert!(f.text().contains(out), "{}", f.text());
+    assert!(!f.text().contains("Gemini: "));
+    f.limit("agy", None);
+    f.tap("Check again").await;
+    assert!(f.text().contains("(usage limit reached recently)"));
+    // As soon as the provider says so, the member is back.
+    f.ready(&[]);
+    f.tap("Check again").await;
+    assert_eq!(f.labels()[1].len(), 3);
+    assert_eq!(f.runs().len(), 1);
+}
+
+#[tokio::test]
+async fn another_version_of_council_is_named_before_anything_is_spent() {
+    let f = Fixture::new().await;
+    for (format, hint) in [
+        (json!(2), "Update tellm"),
+        (json!(0), "Update Council"),
+        (json!(null), "Update Council"),
+    ] {
+        f.change("doctor", |d| d["format"] = format);
+        f.ask("/council decide").await;
+        assert!(f.text().contains(hint), "{}", f.text());
+        assert!(f.last().buttons.is_empty());
+    }
+    assert!(!f.read("calls").contains("run"));
+}
+
+#[tokio::test]
+async fn a_review_continues_by_itself_after_the_reset_that_was_chosen() {
+    let mut f = Fixture::limited().await;
+    assert!(f.text().contains("⚠ Claude: usage limit reached"));
+    assert!(f.text().contains("until it resets"), "{}", f.text());
+    assert!(f.text().contains("with up to 5 calls"));
+    let label = f.labels()[0][0].clone();
+    assert!(!label.contains('·') && label.contains(" at "), "{label}");
+    let asked = f.last().id;
+    f.tap("Continue").await;
+    assert!(f.text().contains("It continues by itself "));
     assert!(
         f.text()
-            .starts_with("Claude couldn’t finish the review (usage limit reached).")
+            .contains("Claude writes the conclusion. This takes up to 5 calls.")
     );
-    f.send(f.reviewing("alpha")).await;
-    assert!(f.text().contains("Nobody can take part"));
-    assert_eq!(f.labels(), [["Check again", "Cancel"]]);
-    assert_eq!(f.runs().len(), 4);
-    assert!(!f.sent().contains("SECRET") && !f.read("calls").contains("apply"));
+    assert_eq!(f.labels()[0], ["Don’t continue by itself"]);
+    let waiting = f.last().id;
+    assert_eq!(f.waits().unwrap().message, Some(waiting));
+    let messages = f.messages();
+    let old = messages.iter().find(|m| m.id == asked).unwrap();
+    assert!(old.buttons.is_empty());
+
+    // The menu shows the same state, and a restart changes nothing.
+    f.ask("/council").await;
+    f.tap("Result: decide").await;
+    assert_eq!(f.labels()[0], ["Don’t continue by itself"]);
+    f.stop_tellm().await;
+    resume(&f.handles);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(f.runs().len(), 1);
+
+    f.ready(&[]);
+    f.ends("complete");
+    f.write("show", sample("show-defense.json"));
+    f.due();
+    f.until("it did not continue", || f.runs().len() == 2).await;
+    f.done().await;
+    let run = format!("--json run --from {ID} --flow deep --by claude");
+    assert_eq!(f.runs()[1], run);
+    assert!(f.waits().is_none());
+    assert!(f.text().starts_with("Use the first option"));
+    // The message that waited showed the progress.
+    let messages = f.messages();
+    let progress = messages.iter().find(|m| m.id == waiting).unwrap();
+    assert!(progress.text.starts_with("Council review · finished"));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(f.runs().len(), 2);
+}
+
+#[tokio::test]
+async fn a_wait_can_be_called_off_and_ends_with_the_rooms_access() {
+    let f = Fixture::limited().await;
+    f.tap("Continue").await;
+    let off = f.press("Don’t continue");
+    f.send(off.clone()).await;
+    assert!(f.text().starts_with("It won’t continue by itself."));
+    assert!(f.labels()[0][0].starts_with("Continue "));
+    assert!(f.waits().is_none());
+
+    f.tap("Continue").await;
+    // Not while another review runs.
+    f.mark("stalled", true);
+    fs::remove_file(f.path("go")).unwrap();
+    f.due();
+    f.ready(&[]);
+    f.until("it did not continue", || f.runs().len() == 2).await;
+    let mut late = off;
+    late.button_press = Some("late".into());
+    f.send(late).await;
+    assert_eq!(f.text(), "This review already continues.");
+    f.mark("go", true);
+    f.done().await;
+
+    let f = Fixture::limited().await;
+    f.tap("Continue").await;
+    let before = f.messages().len();
+    let mut config = f.handles.config.lock().await;
+    config.telegram.set_access(GROUP, Access::Shared);
+    drop(config);
+    f.ready(&[]);
+    f.due();
+    f.until("still known", || {
+        f.handles.council.state().saved.reviews.is_empty()
+    })
+    .await;
+    assert_eq!((f.messages().len(), f.runs().len()), (before, 1));
+}
+
+#[tokio::test]
+async fn nothing_but_what_was_approved_continues_by_itself() {
+    type Change = fn(&Fixture);
+    let cases: [(Change, &str, &str); 5] = [
+        (
+            |f| f.limit("claude", Some(saved::now() + 2 * 86_400)),
+            "The usage limit resets later than you approved.",
+            "Continue on ",
+        ),
+        (
+            |f| {
+                f.ready(&[]);
+                f.change("show", |s| s["next_step"]["finish"]["calls_max"] = json!(6));
+            },
+            "Something changed",
+            "Continue · up to 6 calls",
+        ),
+        (
+            |f| f.limit("claude", None),
+            "The usage limit still isn’t over.",
+            "Continue · up to 5 calls",
+        ),
+        (
+            |f| {
+                f.ready(&[]);
+                f.change("doctor", |d| {
+                    d["participants"]["agy"]["quota"] = json!(null)
+                });
+            },
+            "The usage limits can’t be checked.",
+            "Continue · up to 5 calls",
+        ),
+        (
+            |f| f.write("doctor", json!({})),
+            "Council returned an unexpected response.",
+            "Check the saved review",
+        ),
+    ];
+    for (change, note, button) in cases {
+        let f = Fixture::limited().await;
+        f.tap("Continue").await;
+        let waiting = f.last().id;
+        change(&f);
+        f.due();
+        f.until("no word about it", || f.last().id != waiting).await;
+        f.until("still waiting", || f.waits().is_none()).await;
+        assert!(f.text().starts_with(note), "{}", f.text());
+        assert!(f.labels()[0][0].starts_with(button), "{:?}", f.labels());
+        assert_eq!(f.runs().len(), 1);
+        let unclear = note.starts_with("The usage limit still") || note.contains("can’t be");
+        assert_eq!(f.sent().contains("so tellm keeps checking"), unclear);
+        f.until("the old button is left", || {
+            let messages = f.messages();
+            let old = messages.iter().find(|m| m.id == waiting).unwrap();
+            old.buttons.is_empty()
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_conclusion_waits_for_its_writer_or_comes_from_another() {
+    let f = Fixture::new().await;
+    f.ends("synthesize");
+    f.start_stalled().await;
+    f.limit("claude", Some(saved::now() + 3600));
+    f.mark("go", true);
+    f.done().await;
+    let labels: Vec<_> = f.labels().into_iter().take(3).flatten().collect();
+    assert_eq!(labels[..2], ["Codex · 1 call", "Gemini · 1 call"]);
+    assert!(labels[2].starts_with("Claude ") && labels[2].contains(" at "));
+    assert!(
+        f.text()
+            .contains("which takes 1 call. Who should write it?")
+    );
+    f.tap("Claude ").await;
+    assert!(f.text().contains("The conclusion follows by itself "));
+    assert!(
+        f.text()
+            .contains("Claude writes the conclusion. This takes 1 call.")
+    );
+    assert_eq!(f.runs().len(), 1);
+}
+
+#[tokio::test]
+async fn a_limit_that_is_gone_early_lets_the_review_continue_at_once() {
+    let f = Fixture::limited().await;
+    f.ready(&[]);
+    f.ends("complete");
+    f.write("show", sample("show-defense.json"));
+    f.tap("Continue").await;
+    f.done().await;
+    assert_eq!(f.runs().len(), 2);
+    assert!(f.text().starts_with("Use the first option"));
 }
 
 #[tokio::test]
@@ -1346,10 +1623,14 @@ async fn a_question_for_one_ready_member_waits_for_a_second() {
     let f = Fixture::new().await;
     f.ready(&["agy", "claude"]);
     f.ask("/council What should we do?").await;
-    assert!(
-        f.text()
-            .contains("Only Codex can take part, and Council needs at least two")
-    );
+    let alone = "Only Codex can take part, and Council needs at least two";
+    assert!(f.text().contains(alone));
+    // A source to review makes no difference.
+    let mut source = group_message(7, "/council");
+    source.reply_to_message = Some(Box::new(group_message(7, "A plan")));
+    f.send(source).await;
+    assert!(f.text().contains(alone));
+    assert_eq!(f.labels(), [["Check again", "Cancel"]]);
     f.ready(&["agy"]);
     f.tap("Check again").await;
     assert!(f.text().contains("Codex and Claude answer on their own"));

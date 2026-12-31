@@ -1,0 +1,82 @@
+{
+  "ok": true,
+  "format": 1,
+  "participants": {
+    "agy": {
+      "ok": true,
+      "version": "1.6.4",
+      "auth": "authenticated",
+      "model": "gemini-pro-xhigh",
+      "model_available": "available",
+      "effort": "xhigh",
+      "effort_available": "available",
+      "isolation": "passed",
+      "isolation_verified": true,
+      "problems": [],
+      "quota": {
+        "reached": true,
+        "windows": [
+          {
+            "minutes": 10080,
+            "left_percent": 0,
+            "resets_unix": 1900400000
+          },
+          {
+            "minutes": 300,
+            "left_percent": 100,
+            "resets_unix": null
+          }
+        ]
+      }
+    },
+    "claude": {
+      "ok": true,
+      "version": "2.1.358",
+      "auth": "authenticated",
+      "model": "claude-opus",
+      "model_available": "available",
+      "effort": "max",
+      "effort_available": "available",
+      "isolation": "passed",
+      "isolation_verified": true,
+      "problems": [],
+      "quota": {
+        "reached": false,
+        "windows": [
+          {
+            "minutes": 300,
+            "left_percent": 73,
+            "resets_unix": 1900000000
+          }
+        ]
+      }
+    },
+    "codex": {
+      "ok": true,
+      "version": "0.180.0",
+      "auth": "authenticated",
+      "model": "gpt-5",
+      "model_available": "available",
+      "effort": "max",
+      "effort_available": "available",
+      "isolation": "passed",
+      "isolation_verified": true,
+      "problems": [],
+      "quota": {
+        "reached": false,
+        "windows": [
+          {
+            "minutes": 300,
+            "left_percent": 96,
+            "resets_unix": 1900000000
+          },
+          {
+            "minutes": 10080,
+            "left_percent": 44,
+            "resets_unix": 1900400000
+          }
+        ]
+      }
+    }
+  }
+}

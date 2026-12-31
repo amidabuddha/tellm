@@ -2,33 +2,48 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde_json::Value;
+
 use super::client::{self, Call, Checks};
-use super::saved::{Kind, Run, Saved, now};
-use super::view::{Cost, Document, Offer, View};
+use super::later::SLACK;
+use super::saved::{Kind, Later, Run, Saved, now};
+use super::view::{Cost, Document, Next, View};
 use super::{
     ALL, Action, Assignment, Author, Context, DROPPED, Member, RUNNING, Result, Rows, Session,
     follow, remove_buttons,
 };
 use crate::buttons;
+use crate::console::local_moment;
 
 pub(super) const BAD: &str =
     "Council didn’t return a complete result. Check the saved session on the Mac.";
 const CHECKING: &str = "Checking the reviewers…";
 const GONE: &str = "tellm no longer knows this review. Council still has it on the Mac.";
-const CHANGED: &str = "Something changed since you saw the plan. Please check it again.";
+pub(super) const CHANGED: &str = "Something changed since you saw the plan. Please check it again.";
 
 /// Freeze the selected model and effort as well as the seat names. A
 /// participant returning or changing during approval needs a fresh choice.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub(super) struct Plan {
     members: Vec<Member>,
     models: Vec<(String, String)>,
     excluded: Option<Member>,
-    missing: Vec<(Member, &'static str)>,
+    missing: Vec<(Member, String)>,
     estimate: Option<Cost>,
+    /// What is left of each plan. It changes all the time, unlike the rest.
+    left: String,
 }
 
 impl Plan {
+    /// Whether an approval of the other plan holds for this one.
+    fn same(&self, other: &Self) -> bool {
+        let terms = |p: &Self| (p.excluded, p.estimate);
+        self.members == other.members
+            && self.models == other.models
+            && self.missing == other.missing
+            && terms(self) == terms(other)
+    }
+
     fn new(checks: &Checks, author: &Author, saved: &Saved) -> Self {
         let excluded = match author {
             Author::Model(name) => ALL
@@ -43,23 +58,37 @@ impl Plan {
             excluded,
             missing: Vec::new(),
             estimate: None,
+            left: String::new(),
         };
+        let now = now();
+        let mut known = false;
         for member in ALL {
             if Some(member) == excluded {
                 continue;
             }
             match checks.get(&member) {
-                None => plan.missing.push((member, "not set up")),
-                Some(check) if !check.ready() => plan.missing.push((member, check.reason())),
+                None => plan.missing.push((member, "not set up".into())),
+                Some(check) if !check.ready() => plan.missing.push((member, check.reason().into())),
                 Some(_) if saved.rests(member) => {
-                    plan.missing.push((member, "usage limit reached recently"))
+                    let reason = match saved.resets(&[member]) {
+                        Some(at) => format!("{}, resets {}", client::QUOTA, local_moment(at, now)),
+                        None => format!("{} recently", client::QUOTA),
+                    };
+                    plan.missing.push((member, reason));
                 }
                 Some(check) => {
+                    let left = check.quota.as_ref().and_then(|q| q.tightest(now));
+                    known |= left.is_some();
+                    let left = left.as_deref().unwrap_or("unknown");
+                    plan.left.push_str(&format!("\n{}: {left}", member.name()));
                     plan.members.push(member);
                     plan.models
                         .push((check.model.clone(), check.effort.clone()));
                 }
             }
+        }
+        if !known {
+            plan.left.clear();
         }
         plan
     }
@@ -71,20 +100,6 @@ impl Plan {
             Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
             None => String::new(),
         }
-    }
-}
-
-impl Session {
-    fn ready(&self, checks: &Checks, offer: Offer) -> bool {
-        self.members
-            .iter()
-            .zip(&self.models)
-            .all(|(m, (model, effort))| {
-                (offer.synthesis_only && *m != offer.writer)
-                    || checks
-                        .get(m)
-                        .is_some_and(|p| p.ready() && p.model == *model && p.effort == *effort)
-            })
     }
 }
 
@@ -106,7 +121,7 @@ impl Context {
             return Err(RUNNING);
         }
         self.show(CHECKING, vec![]).await?;
-        let checks = client::checks(&self.call(Call::Doctor).await?)?;
+        let checks = self.check().await?;
         let (mut plan, last_writer) = {
             let state = self.bridge().state();
             let plan = Plan::new(&checks, &assignment.author, &state.saved);
@@ -128,12 +143,12 @@ impl Context {
             plan.estimate = Some(Cost::preview(&preview, writer, count)?);
         }
         let changed = match approval {
-            Some((approved, by)) if approved == plan && writer == Some(by) => {
+            Some((approved, by)) if approved.same(&plan) && writer == Some(by) => {
                 return self.start(&assignment, plan, by);
             }
             approval => approval.is_some(),
         };
-        let Some(writer) = writer.filter(|_| count >= 2 || assignment.source.is_some()) else {
+        let Some(writer) = writer.filter(|_| count >= 2) else {
             let who = if count == 0 {
                 "Nobody".into()
             } else {
@@ -176,35 +191,26 @@ impl Context {
         text.push_str("\n\n");
         text.push_str(&absent(&plan));
 
-        let mut rows: Rows = Vec::new();
-        let start = Action::Start(assignment.clone(), plan.clone(), writer);
-        if let Some(cost) = plan.estimate {
-            text.push_str(&format!(
-                "{} answer on their own and check each other. {} writes the conclusion.\n\nThis takes {cost}. {}",
-                plan.names(),
-                writer.name(),
-                self.bridge().state().saved.usual_time(),
-            ));
-            rows.push(vec![("Start review".into(), start)]);
-            rows.push(
-                plan.members
-                    .iter()
-                    .map(|&by| {
-                        let mark = if by == writer { "✓ " } else { "" };
-                        (
-                            format!("{mark}{}", by.name()),
-                            Action::Writer(assignment.clone(), plan.clone(), by),
-                        )
-                    })
-                    .collect(),
-            );
-        } else {
-            text.push_str(&format!(
-                "Only {} can review this, so there is nothing to compare it with. This takes 1 call.",
-                writer.name()
-            ));
-            rows.push(vec![("Start review by one".into(), start)]);
+        let cost = plan.estimate.ok_or(BAD)?;
+        text.push_str(&format!(
+            "{} answer on their own and check each other. {} writes the conclusion.\n\nThis takes {cost}. {}",
+            plan.names(),
+            writer.name(),
+            self.bridge().state().saved.usual_time(),
+        ));
+        if !plan.left.is_empty() {
+            text.push_str("\n\nLeft of each plan");
+            text.push_str(&plan.left);
         }
+        let start = Action::Start(assignment.clone(), plan.clone(), writer);
+        let writers = plan.members.iter().map(|&by| {
+            let mark = if by == writer { "✓ " } else { "" };
+            (
+                format!("{mark}{}", by.name()),
+                Action::Writer(assignment.clone(), plan.clone(), by),
+            )
+        });
+        let mut rows: Rows = vec![vec![("Start review".into(), start)], writers.collect()];
         let mut last = vec![("Cancel".into(), Action::Cancel)];
         if !plan.missing.is_empty() {
             last.insert(0, ("Check again".into(), Action::Review(assignment)));
@@ -214,48 +220,26 @@ impl Context {
     }
 
     fn start(&self, assignment: &Assignment, plan: Plan, writer: Member) -> Result<()> {
-        let one = plan.members.len() == 1;
-        let (kind, args, question) = if one {
-            // Council's one-participant command supports notes without
-            // edits. Only the temporary copy can be a proposal target.
-            let args = ["propose", "-", "--by", writer.key()].map(str::to_owned);
-            let question = format!(
-                "{}\nThis is a read-only review. Do not edit the source. Use the NO CHANGES format and put your independent review in the explanation. Lead with your conclusion, recommendation, reasoning and any important uncertainty. Use the user’s language and plain text, at most 500 words and 3000 characters.",
-                assignment.question
-            );
-            (Kind::Single, args.to_vec(), question)
-        } else {
-            (
-                Kind::Full,
-                client::review_args(&plan.members, writer),
-                assignment.question.clone(),
-            )
-        };
+        let args = client::review_args(&plan.members, writer);
         let session = Session {
             id: String::new(),
             members: plan.members,
             models: plan.models,
             writer,
         };
-        self.launch(
-            kind,
-            assignment.title(),
-            session,
-            &args,
-            &question,
-            assignment.source.as_deref(),
-        )
+        self.launch(assignment.title(), session, &args, Some(assignment), None)
     }
 
     /// Starts the approved calls. From here the review runs without tellm.
-    fn launch(
+    /// Without an assignment it continues. One that `waited` for a limit has
+    /// to be waiting still, so that nobody can call it off in vain.
+    pub(super) fn launch(
         &self,
-        kind: Kind,
         title: String,
         session: Session,
         args: &[String],
-        question: &str,
-        source: Option<&str>,
+        assignment: Option<&Assignment>,
+        waited: Option<Later>,
     ) -> Result<()> {
         let bridge = self.bridge();
         let settings = bridge.settings.as_ref().ok_or(DROPPED)?;
@@ -266,7 +250,12 @@ impl Context {
         if state.saved.run.is_some() {
             return Err(RUNNING);
         }
+        if waited.is_some() && state.saved.waits(&session.id) != waited {
+            return Err(DROPPED);
+        }
         let started = now();
+        let question = assignment.map_or("", |a| &a.question);
+        let source = assignment.and_then(|a| a.source.as_deref());
         let pid = bridge
             .files()
             .launch(&settings.binary, args, question, source)
@@ -274,15 +263,18 @@ impl Context {
                 log::error!(target: "tellm::council", "starting Council failed error=\"{error}\"");
                 "Council couldn’t start, so nothing was spent. Check its setup on the Mac."
             })?;
-        if kind != Kind::Single {
-            state.saved.writer = Some(session.writer);
-        }
+        state.saved.writer = Some(session.writer);
+        state.saved.wait(&session.id, None);
         state.asking = false;
         state.asked = false;
         state.watched = Duration::ZERO;
         state.saved.run = Some(Run {
             scope: self.scope,
-            kind,
+            kind: if assignment.is_some() {
+                Kind::Full
+            } else {
+                Kind::Continued
+            },
             title,
             session,
             pid,
@@ -297,62 +289,106 @@ impl Context {
         Ok(())
     }
 
-    fn known(&self, id: &str) -> Result<(String, Session)> {
+    pub(super) fn known(&self, id: &str) -> Result<(String, Session)> {
         let state = self.bridge().state();
         let review = state.saved.review(self.scope, id).ok_or(GONE)?;
         Ok((review.title.clone(), review.session.clone()))
     }
 
-    /// Finishes a saved review after a press on the price shown for it.
-    pub(super) async fn resume(&mut self, writer: Member, calls: u64, id: &str) -> Result<()> {
+    /// What the providers say about their setup and limits right now.
+    pub(super) async fn check(&self) -> Result<Checks> {
+        let checks = client::checks(&self.call(Call::Doctor).await?)?;
+        self.bridge().change(|state| state.saved.learn(&checks));
+        Ok(checks)
+    }
+
+    /// Finishes a saved review after a press on the price shown for it. With
+    /// `wait` the press was for the time a limit resets.
+    pub(super) async fn resume(
+        &mut self,
+        writer: Member,
+        calls: u64,
+        id: &str,
+        wait: Option<u64>,
+    ) -> Result<()> {
         let (title, mut session) = self.known(id)?;
-        if self.bridge().state().saved.run.is_some() {
-            return Err(RUNNING);
-        }
+        let earlier = {
+            let state = self.bridge().state();
+            if wait.is_none() && state.saved.run.is_some() {
+                return Err(RUNNING);
+            }
+            state.saved.waits(id).and_then(|later| later.message)
+        };
         // The pressed button goes once something replaced it, not before.
         let pressed = self.reply_to;
         self.show(CHECKING, vec![]).await?;
-        let checks = client::checks(&self.call(Call::Doctor).await?)?;
+        let checks = self.check().await?;
         let current = self.call(Call::Show(&session)).await?;
         let view = View::read(&session, &current)?;
-        let note = match view.offer(writer) {
-            Some(offer) if offer.cost.calls() != calls => CHANGED,
-            Some(offer) if session.ready(&checks, offer) => {
-                drop(view);
+        let next = view.next(&checks, writer, calls, &self.bridge().state().saved);
+        let mut waiting = None;
+        let note = match next {
+            Next::Go => {
                 session.writer = writer;
-                let args = ["run", "--from", id, "--flow", "deep", "--by", writer.key()];
-                let args = args.map(str::to_owned);
-                self.launch(Kind::Continued, title, session, &args, "", None)?;
-                self.retire(pressed).await;
-                return Ok(());
+                let args = continue_args(id, writer);
+                self.launch(title, session.clone(), &args, None, None)?;
+                None
             }
-            Some(offer) if offer.synthesis_only => {
-                "This reviewer isn’t ready, or its model changed since the review began. Nothing was spent."
+            Next::Wait(at) if wait.is_some_and(|approved| at <= approved + SLACK) => {
+                waiting = Some(Later::new(writer, calls, at, self.message));
+                Some("")
             }
-            Some(_) => {
-                "The original reviewers aren’t all ready, or a model changed since the review began. Nothing was spent."
-            }
-            None => "This review can’t continue that way any more. Nothing was spent.",
+            Next::Wait(_) if wait.is_some() => Some(CHANGED),
+            Next::Wait(_) => Some(""),
+            Next::NotReady(note) | Next::No(note) => Some(note),
         };
-        let order = self.bridge().state().saved.order(&session.members);
-        let (text, rows) = view.panel(note, &order);
-        self.show(&text, rows).await?;
+        if let Some(note) = note {
+            if waiting.is_some() {
+                self.bridge().change(|state| state.saved.wait(id, waiting));
+            }
+            let shown = self.panel(&session, &current, note).await;
+            if let Some(later) = waiting {
+                let kept = shown.is_ok().then_some(Later {
+                    message: self.message,
+                    ..later
+                });
+                self.bridge().change(|state| {
+                    // Unless it began to continue already.
+                    if state.saved.waits(id) == waiting {
+                        state.saved.wait(id, kept);
+                    }
+                });
+            }
+            shown?;
+        }
         self.retire(pressed).await;
+        if earlier != self.message {
+            self.retire(earlier).await;
+        }
         Ok(())
     }
 
-    async fn retire(&self, message: Option<i64>) {
+    pub(super) async fn panel(
+        &mut self,
+        session: &Session,
+        value: &Value,
+        note: &str,
+    ) -> Result<()> {
+        let view = View::read(session, value)?;
+        let (text, rows) = view.panel(note, &self.bridge().state().saved);
+        self.show(&text, rows).await
+    }
+
+    pub(super) async fn retire(&self, message: Option<i64>) {
         if let Some(id) = message {
             remove_buttons(self.scope.chat, id, &self.handles).await;
         }
     }
 
-    pub(super) async fn open(&mut self, id: &str) -> Result<()> {
+    pub(super) async fn open(&mut self, id: &str, note: &str) -> Result<()> {
         let (_, session) = self.known(id)?;
         let value = self.call(Call::Show(&session)).await?;
-        let order = self.bridge().state().saved.order(&session.members);
-        let (text, rows) = View::read(&session, &value)?.panel("", &order);
-        self.show(&text, rows).await
+        self.panel(&session, &value, note).await
     }
 
     pub(super) async fn download(&self, which: Document, by: Member, id: &str) -> Result<()> {
@@ -380,6 +416,12 @@ impl Context {
             .await
             .map_err(|_| "Couldn’t send the file. The review is saved on the Mac.")
     }
+}
+
+pub(super) fn continue_args(id: &str, by: Member) -> Vec<String> {
+    ["run", "--from", id, "--flow", "deep", "--by", by.key()]
+        .map(str::to_owned)
+        .to_vec()
 }
 
 fn absent(plan: &Plan) -> String {

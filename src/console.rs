@@ -87,6 +87,46 @@ pub(crate) fn local_clock(now: SystemTime) -> String {
     )
 }
 
+/// A moment to come in local time, such as `at 22:20`, `tomorrow at 03:10`
+/// or `on 4 January at 21:10`.
+#[cfg(feature = "council")]
+pub(crate) fn local_moment(at: u64, now: u64) -> String {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let parts = |seconds: u64| {
+        let seconds = libc::time_t::try_from(seconds).ok()?;
+        let (parts, _) = local_time_parts(seconds).or_else(|| utc_time_parts(seconds))?;
+        Some(parts)
+    };
+    let date = |p: TimeParts| (p.year, p.month, p.day);
+    let (Some(then), Some(today)) = (parts(at), parts(now)) else {
+        return "at an unknown time".into();
+    };
+    let clock = format!("at {:02}:{:02}", then.hour, then.minute);
+    if date(then) == date(today) {
+        return clock;
+    }
+    if parts(now + 86_400).is_some_and(|tomorrow| date(then) == date(tomorrow)) {
+        return format!("tomorrow {clock}");
+    }
+    let month = usize::try_from(then.month - 1)
+        .ok()
+        .and_then(|m| MONTHS.get(m));
+    format!("on {} {} {clock}", then.day, month.unwrap_or(&"?"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TimeParts {
     year: i32,
@@ -216,6 +256,19 @@ fn utc_time_parts(_seconds: libc::time_t) -> Option<(TimeParts, i64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "council")]
+    #[test]
+    fn a_moment_to_come_names_the_day_only_when_it_is_another() {
+        // Noon by the local clock, whatever the zone of this computer.
+        let guess = 1_767_268_800;
+        let (parts, _) = local_time_parts(guess).unwrap();
+        let noon = guess as u64 + 12 * 3600 - (parts.hour as u64 * 3600 + parts.minute as u64 * 60);
+        assert_eq!(local_moment(noon + 3600, noon), "at 13:00");
+        assert_eq!(local_moment(noon + 86_400, noon), "tomorrow at 12:00");
+        let later = local_moment(noon + 4 * 86_400, noon);
+        assert!(later.starts_with("on ") && later.ends_with(" January at 12:00"));
+    }
 
     #[test]
     fn local_clock_is_the_timestamps_hour_and_minute() {

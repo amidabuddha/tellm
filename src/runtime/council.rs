@@ -5,6 +5,7 @@
 mod client;
 mod follow;
 mod input;
+mod later;
 mod process;
 mod round;
 mod saved;
@@ -144,6 +145,9 @@ enum Action {
     Open(String),
     File(view::Document, Member, String),
     Continue(Member, u64, String),
+    /// The same calls, but once a usage limit resets at this time.
+    Later(Member, u64, u64, String),
+    CallOff(String),
     Stop(u64),
     StopNow(u64),
     KeepRunning(u64),
@@ -159,6 +163,10 @@ impl Action {
             Self::Continue(by, calls, id) => {
                 format!("/council continue {} {calls} {id}", by.key())
             }
+            Self::Later(by, calls, at, id) => {
+                format!("/council later {} {calls} {at} {id}", by.key())
+            }
+            Self::CallOff(id) => format!("/council call-off {id}"),
             Self::Stop(run) => format!("/council stop {run}"),
             Self::StopNow(run) => format!("/council stop-now {run}"),
             Self::KeepRunning(run) => format!("/council keep-running {run}"),
@@ -179,6 +187,13 @@ impl Action {
             ["continue", by, calls, session] => {
                 Self::Continue(Member::parse(by)?, calls.parse().ok()?, id(session)?)
             }
+            ["later", by, calls, at, session] => Self::Later(
+                Member::parse(by)?,
+                calls.parse().ok()?,
+                at.parse().ok()?,
+                id(session)?,
+            ),
+            ["call-off", session] => Self::CallOff(id(session)?),
             ["stop", run] => Self::Stop(run.parse().ok()?),
             ["stop-now", run] => Self::StopNow(run.parse().ok()?),
             ["keep-running", run] => Self::KeepRunning(run.parse().ok()?),
@@ -244,6 +259,8 @@ struct State {
     /// doesn't count, because the review sleeps then too.
     watched: Duration,
     follower: Option<JoinHandle<()>>,
+    /// Continues the reviews that wait for a usage limit.
+    watcher: Option<JoinHandle<()>>,
     job: Option<Job>,
     panels: VecDeque<Panel>,
     nonce: u64,
@@ -368,7 +385,7 @@ impl Bridge {
                 job.stop.send_replace(true);
                 job.task
             });
-            [job, state.follower.take()]
+            [job, state.follower.take(), state.watcher.take()]
         };
         for mut task in tasks.into_iter().flatten() {
             if tokio::time::timeout(Duration::from_secs(5), &mut task)
@@ -597,7 +614,7 @@ impl Context {
             state.presses.pop_front();
         }
         if let Some(action) = Action::parse(args) {
-            if matches!(action, Action::Open(_)) {
+            if matches!(action, Action::Open(_) | Action::CallOff(_)) {
                 self.message = Some(message.message_id);
             }
             return Ok(action);
@@ -652,9 +669,11 @@ impl Context {
                 self.show("Cancelled. Nothing was sent to Council.", vec![])
                     .await
             }
-            Action::Open(id) => self.open(&id).await,
+            Action::Open(id) => self.open(&id, "").await,
             Action::File(which, by, id) => self.download(which, by, &id).await,
-            Action::Continue(by, calls, id) => self.resume(by, calls, &id).await,
+            Action::Continue(by, calls, id) => self.resume(by, calls, &id, None).await,
+            Action::Later(by, calls, at, id) => self.resume(by, calls, &id, Some(at)).await,
+            Action::CallOff(id) => self.call_off(&id).await,
             Action::Stop(_) | Action::StopNow(_) | Action::KeepRunning(_) => Ok(()),
         };
         if let Err(note) = result {

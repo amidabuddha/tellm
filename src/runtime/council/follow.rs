@@ -10,24 +10,26 @@ use tokio::sync::watch;
 use super::client::{self, Call};
 use super::process::Progress;
 use super::round::BAD;
-use super::saved::{Kind, Review, Run, now};
-use super::view::{Stage, View, compact};
-use super::{Action, Bridge, Context, Member, Result, Rows, RuntimeHandles, keyboard};
+use super::saved::{Kind, Limit, Review, Run, now};
+use super::view::{Stage, View};
+use super::{
+    Action, Bridge, Context, Member, Result, Rows, RuntimeHandles, Scope, keyboard, later,
+};
 
 const POLL: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 2000 });
 const RETRY: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 5000 });
 /// Council ends its own calls within a few seconds when asked to stop.
 const GRACE: u64 = if cfg!(test) { 1 } else { 30 };
+const LONGEST_MINUTES: u64 = 150;
 
-impl Kind {
-    fn minutes(self) -> u64 {
-        if self == Self::Single { 30 } else { 150 }
-    }
-}
-
-/// Picks up a review that was running when tellm last stopped.
+/// Picks up a review that was running when tellm last stopped, and those
+/// that wait to continue.
 pub(in crate::runtime) fn resume(handles: &RuntimeHandles) {
+    if handles.council.settings.is_none() {
+        return;
+    }
     let mut state = handles.council.state();
+    state.watcher = Some(tokio::spawn(later::watch(handles.clone())));
     if state.saved.run.is_some() {
         state.follower = Some(tokio::spawn(follow(handles.clone())));
     }
@@ -39,6 +41,8 @@ struct Seen {
     progress: Progress,
     asking: bool,
     asked: bool,
+    /// Whether it takes longer than earlier ones.
+    unusual: bool,
 }
 
 impl Bridge {
@@ -62,7 +66,7 @@ impl Bridge {
             changed = true;
         }
         let ending = run.stopped.or(run.late);
-        if running && ending.is_none() && watched.as_secs() >= run.kind.minutes() * 60 {
+        if running && ending.is_none() && watched.as_secs() >= LONGEST_MINUTES * 60 {
             run.late = Some(now());
             changed = true;
             files.stop(run.pid, false);
@@ -76,17 +80,22 @@ impl Bridge {
                 scope: run.scope,
                 session: run.session.clone(),
                 title: run.title.clone(),
+                later: None,
             });
         }
         if changed {
             saved.store(&self.dir);
         }
+        // Continuing one takes less, so there is nothing to compare it with.
+        let minutes = now().saturating_sub(run.started) / 60;
+        let unusual = run.kind == Kind::Full && saved.unusual(minutes);
         Some(Seen {
             run,
             running,
             progress,
             asking,
             asked,
+            unusual,
         })
     }
 
@@ -109,11 +118,15 @@ impl Bridge {
     }
 
     /// Why a member's call failed, if known. One that is out of quota sits
-    /// out new reviews for a while.
+    /// out new reviews until it resets.
     fn failure(&self, member: Member, error: &Value) -> Option<&'static str> {
         let reason = error.as_str().and_then(client::reason)?;
         if reason == client::QUOTA {
-            self.change(|state| state.saved.limited.insert(member, now()));
+            let limit = Limit {
+                hit: now(),
+                resets: None,
+            };
+            self.change(|state| state.saved.limits.insert(member, limit));
         }
         Some(reason)
     }
@@ -129,7 +142,7 @@ pub(super) async fn follow(handles: RuntimeHandles) {
             return;
         };
         let run = &seen.run;
-        let ctx = Context::of(run, &handles, closing.clone());
+        let ctx = Context::of(run.scope, run.message, &handles, closing.clone());
         if !run.quiet && !ctx.permitted().await {
             // Its room lost the access while nobody was looking.
             bridge.forget(run.scope.chat);
@@ -170,9 +183,18 @@ fn status(seen: &Seen) -> (String, Rows) {
         return (text, vec![]);
     }
     if seen.asking {
-        text.push_str(
-            "Stop this review? Finished replies are kept and you can continue later. Replies still being written are lost, and their calls are spent.",
-        );
+        text.push_str("Stop this review? Finished replies are kept and you can continue later. ");
+        text.push_str(&match seen.progress.replies {
+            Some((n, of)) if n >= of => "No reply is being written right now.".into(),
+            Some((n, of)) if n + 1 == of => {
+                "The reply still being written is lost, and its call is spent.".into()
+            }
+            Some((n, of)) => format!(
+                "The {} replies still being written are lost, and their calls are spent.",
+                of - n
+            ),
+            None => String::from("What is still being written is lost, and its calls are spent."),
+        });
         let rows = vec![
             button("Stop now", Action::StopNow(run.started)),
             button("Keep running", Action::KeepRunning(run.started)),
@@ -181,9 +203,7 @@ fn status(seen: &Seen) -> (String, Rows) {
     }
     let progress = &seen.progress;
     let writer = run.session.writer.name();
-    if run.kind == Kind::Single {
-        text.push_str(&format!("{writer} is reviewing."));
-    } else if let (Some((step, of)), Some(stage)) = (progress.step, &progress.stage) {
+    if let (Some((step, of)), Some(stage)) = (progress.step, &progress.stage) {
         let doing = Stage::parse(stage).map_or_else(
             || format!("{writer} writes the conclusion"),
             |stage| stage.doing().to_owned(),
@@ -195,6 +215,9 @@ fn status(seen: &Seen) -> (String, Rows) {
     } else {
         text.push_str("Starting…");
     }
+    if seen.unusual {
+        text.push_str("\nThis is taking longer than the latest reviews did.");
+    }
     text.push_str("\n\nYou can keep chatting. The result arrives as a new message.");
     if seen.asked {
         text.push_str(" Only one review runs at a time, so ask your next question after that.");
@@ -203,18 +226,23 @@ fn status(seen: &Seen) -> (String, Rows) {
 }
 
 impl Context {
-    /// The running review's own context, which nobody has to ask for.
-    fn of(run: &Run, handles: &RuntimeHandles, stop: watch::Receiver<bool>) -> Self {
+    /// A review's own context, which nobody has to ask for.
+    pub(super) fn of(
+        scope: Scope,
+        message: Option<i64>,
+        handles: &RuntimeHandles,
+        stop: watch::Receiver<bool>,
+    ) -> Self {
         let mut handles = handles.clone();
-        if let Some(topic) = run.scope.topic {
-            handles.telegram = handles.telegram.in_topic(run.scope.chat, topic);
+        if let Some(topic) = scope.topic {
+            handles.telegram = handles.telegram.in_topic(scope.chat, topic);
         }
         Self {
             handles,
-            scope: run.scope,
+            scope,
             conversation: 0,
-            message: run.message,
-            reply_to: run.message,
+            message,
+            reply_to: message,
             nonce: None,
             stop,
         }
@@ -290,7 +318,7 @@ impl Context {
         let bridge = self.bridge();
         let files = bridge.files();
         let value = files.result();
-        let (text, rows, attachment) = self.outcome(run, &value).await;
+        let (text, rows) = self.outcome(run, &value).await;
         if *closing.borrow() {
             return;
         }
@@ -335,13 +363,8 @@ impl Context {
             / 60;
         let finished = value["ok"] == true;
         // One that slept with the computer says nothing about the next.
-        let usual = finished && run.kind == Kind::Full && minutes <= run.kind.minutes();
+        let usual = finished && run.kind == Kind::Full && minutes <= LONGEST_MINUTES;
         bridge.end(run, usual.then_some(minutes));
-        if let Some(notes) = attachment
-            && let Err(note) = self.document("council-review.txt", notes).await
-        {
-            let _ = self.send(note, &[]).await;
-        }
         let end = match () {
             _ if finished => "finished",
             _ if run.stopped.is_some() => "stopped",
@@ -357,10 +380,7 @@ impl Context {
         }
     }
 
-    async fn outcome(&self, run: &Run, value: &Value) -> (String, Rows, Option<String>) {
-        if run.kind == Kind::Single {
-            return self.notes(run, value);
-        }
+    async fn outcome(&self, run: &Run, value: &Value) -> (String, Rows) {
         let session = &run.session;
         if session.id.is_empty() {
             // Council reports the id before it asks anyone.
@@ -369,18 +389,15 @@ impl Context {
             } else {
                 "Council ended before it asked anyone, so nothing was spent. Send /council again, or check its setup on the Mac."
             };
-            return (text.to_owned(), vec![], None);
+            return (text.to_owned(), vec![]);
         }
-        let order = self.bridge().state().saved.order(&session.members);
-        let (text, rows) = if value["ok"] == true {
-            match View::read(session, value) {
-                Ok(view) => view.panel("", &order),
-                Err(note) => unreadable(note, &session.id),
-            }
-        } else {
-            self.interrupted(run, value).await
-        };
-        (text, rows, None)
+        if value["ok"] != true {
+            return self.interrupted(run, value).await;
+        }
+        match View::read(session, value) {
+            Ok(view) => view.panel("", &self.bridge().state().saved),
+            Err(note) => unreadable(note, &session.id),
+        }
     }
 
     async fn interrupted(&self, run: &Run, value: &Value) -> (String, Rows) {
@@ -388,8 +405,7 @@ impl Context {
         let mut note = match () {
             _ if run.stopped.is_some() => "You stopped the review".to_owned(),
             _ if run.late.is_some() => format!(
-                "The review was stopped because it took longer than {} minutes",
-                run.kind.minutes()
+                "The review was stopped because it took longer than {LONGEST_MINUTES} minutes"
             ),
             _ if value.is_null() => "The review ended unexpectedly".to_owned(),
             _ => "The review couldn’t finish".to_owned(),
@@ -406,9 +422,8 @@ impl Context {
             Ok(view) => view,
             Err(error) => return unreadable(&format!("{note}. {error}"), &session.id),
         };
-        let order = |bridge: &Bridge| bridge.state().saved.order(&session.members);
         if view.finished() {
-            return view.panel("", &order(self.bridge()));
+            return view.panel("", &self.bridge().state().saved);
         }
         let reported = value["stage"].as_str();
         let stage = view.incomplete_stage().or(reported);
@@ -433,6 +448,7 @@ impl Context {
             Some("synthesize") => self.bridge().failure(session.writer, &value["error"]),
             _ => value["error"].as_str().and_then(client::reason),
         };
+        let mut out_of_quota = reason == Some(client::QUOTA);
         if let Some(reason) = reason {
             note.push_str(&format!(" ({reason})"));
         }
@@ -444,6 +460,7 @@ impl Context {
                 .find(|r| r["name"] == member.key() && r["state"] == "failed");
             if let Some(row) = failed {
                 let reason = self.bridge().failure(*member, &row["error"]);
+                out_of_quota |= reason == Some(client::QUOTA);
                 note.push_str(&format!(
                     "\n⚠ {}: {}",
                     member.name(),
@@ -451,34 +468,11 @@ impl Context {
                 ));
             }
         }
-        view.panel(&note, &order(self.bridge()))
-    }
-
-    fn notes(&self, run: &Run, value: &Value) -> (String, Rows, Option<String>) {
-        let writer = run.session.writer;
-        let text = if run.stopped.is_some() && value["ok"] != true {
-            "You stopped the review. Nothing was saved.".to_owned()
-        } else if value["ok"] != true {
-            let reason = self
-                .bridge()
-                .failure(writer, &value["error"])
-                .map(|reason| format!(" ({reason})"))
-                .unwrap_or_default();
-            format!(
-                "{} couldn’t finish the review{reason}. Nothing was saved. Send /council again to retry.",
-                writer.name()
-            )
-        } else {
-            match single_review(value, writer) {
-                Ok(notes) => {
-                    let footer = format!("\n\nReview by {} alone", writer.name());
-                    let (text, clipped) = compact(notes, &footer);
-                    return (text, vec![], clipped.then(|| notes.to_owned()));
-                }
-                Err(note) => note.to_owned(),
-            }
-        };
-        (text, vec![], None)
+        if out_of_quota && let Err(error) = self.check().await {
+            // Then the wait is a guess, and nothing offers to continue by itself.
+            log::warn!(target: "tellm::council", "reading the usage limits failed error=\"{error}\"");
+        }
+        view.panel(&note, &self.bridge().state().saved)
     }
 }
 
@@ -491,7 +485,7 @@ fn gone() -> TelegramError {
     }
 }
 
-fn unreadable(note: &str, id: &str) -> (String, Rows) {
+pub(super) fn unreadable(note: &str, id: &str) -> (String, Rows) {
     (
         format!("{note}\nSession {id}"),
         vec![vec![(
@@ -499,24 +493,4 @@ fn unreadable(note: &str, id: &str) -> (String, Rows) {
             Action::Open(id.to_owned()),
         )]],
     )
-}
-
-fn single_review(value: &Value, member: Member) -> Result<&str> {
-    value["id"]
-        .as_str()
-        .filter(|id| id.strip_prefix('p').is_some_and(client::valid_id))
-        .ok_or(BAD)?;
-    if value["status"] != "unchanged"
-        || value["by"] != member.key()
-        || value["diff"] != ""
-        || !value["files"].as_array().is_some_and(Vec::is_empty)
-    {
-        return Err("The reviewer did not return notes only. No changes were applied.");
-    }
-    let notes = value["notes"].as_str().ok_or(BAD)?;
-    let text = notes.strip_prefix("NO CHANGES").unwrap_or(notes).trim();
-    if text.is_empty() {
-        return Err(BAD);
-    }
-    Ok(text)
 }
