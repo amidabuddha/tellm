@@ -371,10 +371,16 @@ fn body(row: &Value) -> Result<&str> {
 fn short_part(text: &str) -> &str {
     let mut end = 0;
     for line in text.split_inclusive('\n') {
-        // Models sometimes format the separator as a heading or emphasis.
-        // Require both rules on their own line so prose about details survives.
-        let marker =
-            line.trim_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '#' | '_' | '`'));
+        // Models sometimes format the separator as a heading or emphasis, or
+        // keep the quotes the delivery note puts around it. Require both
+        // rules on their own line so prose about details survives.
+        let marker = line.trim_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '*' | '#' | '_' | '`' | '"' | '\'' | '“' | '”' | '„' | '«' | '»'
+                )
+        });
         if let Some(label) = marker
             .strip_prefix("---")
             .and_then(|s| s.strip_suffix("---"))

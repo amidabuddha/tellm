@@ -1421,6 +1421,9 @@ async fn formatted_details_stay_in_the_download_even_when_the_conclusion_is_empt
         ("Кратък отговор.", "**--- DETAILS ---**"),
         ("Кратък отговор.", "## ---  details  ---"),
         ("Кратък отговор.", "  _`--- DETAILS ---`_  "),
+        ("Кратък отговор.", "\"--- DETAILS ---\""),
+        ("Кратък отговор.", "„--- DETAILS ---“"),
+        ("Кратък отговор.", "“--- Details ---”"),
         ("  ", "--- DETAILS ---"),
     ] {
         let mut view = f.json("workflow");
