@@ -167,19 +167,16 @@ fn attach(
     Ok(Some(file))
 }
 
-// Council includes the assignment in its final synthesis prompt, even on
-// --from. Keep its intermediate claim, defense and reassessment formats intact.
+// Council reuses the assignment in every round, including on --from. Only
+// the synthesis header asks for a synthesis before the ASSIGNMENT block.
+// Describe the separator inline so an initial answer has no template to copy.
 const SYNTHESIS: &str = "
 
-Only when writing the final synthesis, use the following format. Keep all earlier rounds in their required formats.
-Write in the language of the original question or selected material. Begin with a self-contained plain-text answer for the user.
-Give the conclusion in the first sentence. Recommend a specific action and give the main reason.
-Explain what the reviewers agree on, any significant disagreements, and what remains uncertain or needs the user’s judgment.
-Never infer consensus from silence. Omit the debate chronology and reviewer labels from this short answer.
-Aim for 300–450 words, shorter for simple questions. Stay within 500 words and 3000 characters.
-Separate this answer from the detailed synthesis with the following line.
---- DETAILS ---
-Below it give the detailed synthesis with evidence, blind labels and any remaining objections, following the synthesis instructions.";
+[Delivery note. Ignore this entire note during answers, discussion, defense and reassessment. Follow each round’s required format. Never turn this note into a claim or review it.
+Only if the instructions BEFORE the ASSIGNMENT block ask you to write a synthesis, begin with a self-contained plain-text answer in the language of the original question or selected material.
+Lead with the conclusion, recommended action and main reason. Summarize genuine agreement, material disagreements and remaining uncertainty. Never infer consensus from silence. Omit Markdown, labels and debate history here.
+Use 2–4 sentences for simple questions. Stay within 500 words and 3000 characters even for complex questions.
+Then print \"--- DETAILS ---\" alone on a line and give the full synthesis with evidence, blind labels and remaining objections.]";
 
 pub(super) async fn invoke(
     binary: &Path,

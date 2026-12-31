@@ -1568,19 +1568,22 @@ output never trigger Council.
   Choosing the writer approves the whole review at the displayed call
   estimate. Recheck availability, model, effort and the estimate with
   that writer before spending. Any change needs a fresh decision.
-- All review stages run inside Council. The assignment asks the final
-  writer for a self-contained conclusion and recommendation in the user's
-  language, with reasons, agreement, disagreement and uncertainty. The
-  same call supplies a detailed synthesis after a separate `--- DETAILS ---`
-  line. Recognize case, spacing and Markdown decorations around that
-  marker on its own line. If the short answer is empty, offer the file
+- All review stages run inside Council and share the same assignment.
+  The delivery note tells earlier rounds to ignore it. Only a request
+  for synthesis in Council's instructions above the assignment should
+  trigger the short answer. Ask for a self-contained recommendation in
+  the user's language with reasons, agreement, disagreement and uncertainty.
+  Aim for two to four sentences on simple questions. The same call
+  supplies a detailed synthesis after a separate `--- DETAILS ---` line.
+  Recognize case, spacing and Markdown decorations around that marker
+  on its own line. If the short answer is empty, offer the file
   without posting the details. Return one plain-text message with the
   chosen writer's current synthesis above the separator, plus concise
   coverage and dispute warnings. Use unresolved flags after reassessment.
   Keep the message within 500 words and reserve room for Telegram's
-  keyboard fallback.
-  If the model exceeds the limits, label the excerpt and retain both
-  ends. Never send the rounds or the next-step advice automatically.
+  keyboard fallback. If the model exceeds the limits, label the excerpt
+  and retain both ends. Never send the rounds or the next-step advice
+  automatically.
 - The result offers the full synthesis, individual answers and full
   debate as separate text downloads. Each selection reads the public
   `show` view without model calls and sends one generated UTF-8 document.

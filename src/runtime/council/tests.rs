@@ -369,10 +369,13 @@ async fn direct_uses_all_three_and_returns_only_one_conclusion_after_approval() 
     let f = Fixture::new().await;
     let q = "--file /private/secret\n$(exit 1) Оценка";
     f.ask(&format!("/council@tellm_bot {q}")).await;
-    assert!(f.read("preview").starts_with(q));
-    assert!(f.read("preview").contains("500 words"));
-    assert!(f.read("preview").contains("conclusion"));
-    assert!(f.read("preview").contains("--- DETAILS ---"));
+    let preview = f.read("preview");
+    assert!(preview.starts_with(q));
+    assert!(preview.contains("500 words"));
+    assert!(preview.contains("conclusion"));
+    assert!(preview.contains("BEFORE the ASSIGNMENT block"));
+    assert!(preview.contains("--- DETAILS ---"));
+    assert!(!preview.lines().any(|line| line.trim() == "--- DETAILS ---"));
     assert_eq!(f.read("question"), "");
     assert_eq!(f.buttons(), ["Codex", "Claude", "Gemini", "Cancel"]);
     assert!(f.panel().contains("up to 13 calls"));
