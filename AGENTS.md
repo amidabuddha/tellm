@@ -34,22 +34,36 @@ These rules apply to every contributor — human, Claude, Codex, or otherwise.
   committing, and pushing. Do not invoke `gh` or a GitHub publishing workflow
   unless a GitHub-specific operation is actually required.
 - Do not create pull requests for this repository unless the maintainer
-  explicitly requests one. A request to commit and push means exactly those
-  operations and stops after the push succeeds.
-- Commit locally as work progresses. Push only when the maintainer asks;
-  when a milestone is done, ask once whether to push now or not yet.
-- A workspace version bump marks the end of an iteration. Bump the version
-  only when the maintainer requests a bump or a release. Push a version
-  tag only for an explicitly requested release, since it triggers
-  `.github/workflows/release.yml` and publishes on GitHub.
+  explicitly requests one. For an ordinary push, finish the iteration
+  first and stop after the push succeeds.
+- Commit locally as work progresses. Push only when the maintainer asks.
+  At a completed milestone, ask once whether to push if the maintainer
+  has not already decided.
+- Push a version tag only for an explicitly requested release. A tag
+  triggers `.github/workflows/release.yml` and publishes on GitHub.
+
+## Versioning
+
+Every completed change gets a new workspace version automatically. Do
+not wait for a separate bump request. Group related commits in one
+iteration and bump once at completion, before installing or pushing.
+Use the highest-impact change in the iteration to choose the increment
+in `MAJOR.MINOR.PATCH`, including while the project is at `0.x`.
+
+- **Patch** for backward-compatible fixes and maintenance.
+- **Minor** for backward-compatible features or new capabilities.
+- **Major** for breaking changes, such as requiring users to migrate
+  an existing configuration or change how they invoke a command.
+
+Reset lower components to zero when incrementing a minor or major
+version. Rebuilding, installing or pushing an already versioned change
+keeps that version.
 
 ## Finishing an iteration
 
-During an iteration, run the verification gate before every commit. Leave
-the installed binary in place and skip the local release build until the
-workspace version changes. This also applies to ordinary pushes.
-
-When the iteration ends, follow these steps in order.
+Run the verification gate before every commit. During intermediate work,
+leave the installed binary in place. When the change is complete, follow
+these steps in order.
 
 1. Update the workspace version in `Cargo.toml` and `Cargo.lock`, run the
    verification gate below, and commit the bump locally.
@@ -94,8 +108,9 @@ When the iteration ends, follow these steps in order.
 
    On Linux and Windows, skip the `codesign` line: their secret stores do not
    check the binary's signature.
-3. Verify: `cmp target/release/tellm ~/.local/bin/tellm` succeeds and
-   `command -v tellm` prints `~/.local/bin/tellm`. On macOS with a
+3. Verify that `cmp target/release/tellm ~/.local/bin/tellm` succeeds,
+   `command -v tellm` prints `~/.local/bin/tellm` and `tellm --version`
+   reports the new workspace version. On macOS with a
    certificate, also check that `codesign -dv ~/.local/bin/tellm` shows a
    `TeamIdentifier` (not `not set`) and `codesign -d -r- ~/.local/bin/tellm`
    shows `identifier tellm and anchor apple generic`.
