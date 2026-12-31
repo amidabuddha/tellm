@@ -8,6 +8,7 @@ use super::{ALL, Action, Assignment, Author, Context, EXPIRED, HELP, Result};
 use crate::runtime::{dispatch_fn, refuse_a_cut_request, request_window, selected_model_key};
 use crate::{attachments, cost, model_turn, rooms::ChatMode};
 
+const QUESTION_BYTES: usize = 1024 * 1024;
 const SOURCE_BYTES: usize = 4 * 1024 * 1024;
 const TEXT_ONLY: &str =
     "Council accepts text and a single text document up to 4 MiB. Nothing was sent.";
@@ -39,7 +40,7 @@ impl Context {
         }))
     }
 
-    async fn menu(&self) -> Result<()> {
+    async fn menu(&self, args: &str) -> Result<()> {
         let mut actions = Vec::new();
         let has_context = self
             .handles
@@ -51,15 +52,46 @@ impl Context {
                 room.settings.mode == ChatMode::Chat
                     && (!room.history.is_empty() || room.summary.is_some())
             });
+        let draft = |task: &str| {
+            (
+                "Draft from chat · 1 room request".into(),
+                Action::Draft(task.into()),
+            )
+        };
+        // A standalone "brief ..." can be a question or a private instruction
+        // for the room model. Neither gets the text until the owner chooses.
+        if let Some(task) = subcommand(args, "brief").filter(|s| !s.is_empty()) {
+            if args.len() > QUESTION_BYTES {
+                return Err(TEXT_ONLY);
+            }
+            let question = Arc::new(Assignment {
+                question: args.into(),
+                source: None,
+                author: Author::Question,
+                draft_heading: None,
+            });
+            actions.push((
+                "Preview question as written".into(),
+                Action::Review(question),
+            ));
+            let note = if has_context {
+                actions.push(draft(task));
+                "“brief” can start a question or give the room model a drafting task. Nothing has been sent."
+            } else {
+                "“brief” can also request a draft, but there’s no chat to draft from. Nothing has been sent."
+            };
+            actions.push(("Cancel".into(), Action::Cancel));
+            return self.panel(note, actions).await;
+        }
         {
             let state = self.bridge().state();
             if let Some(assignment) = self.latest(&state) {
                 let text = assignment.source.as_deref().unwrap_or_default();
-                let snippet = crate::buttons::cut(text, 34).replace(['\n', '\r'], " ");
+                let snippet = crate::buttons::cut(text.trim_start(), 34).replace(['\n', '\r'], " ");
                 actions.push((format!("Review “{snippet}”"), Action::Review(assignment)));
             }
             if has_context {
-                actions.push(("Draft from chat · 1 room request".into(), Action::Draft));
+                actions.push(draft(""));
             }
             if let Some((_, session)) = state
                 .sessions
@@ -88,17 +120,17 @@ impl Context {
                 "Send the text document first, then reply to it with /council and your question.",
             );
         }
-        // A retired command must never turn into a request to send an id
-        // or a private drafting task to the reviewers.
-        if subcommand(args, "brief").is_some()
-            || subcommand(args, "show").is_some_and(super::client::valid_id)
+        // Keep session IDs and standalone drafting tasks out of the review
+        // until we know what the owner meant. A reply already selects a source.
+        if subcommand(args, "show").is_some_and(super::client::valid_id)
             || (reply.is_none()
-                && matches!(
-                    args,
-                    "" | "help" | "review" | "full" | "status" | "show" | "ask"
-                ))
+                && (subcommand(args, "brief").is_some()
+                    || matches!(
+                        args,
+                        "" | "help" | "review" | "full" | "status" | "show" | "ask"
+                    )))
         {
-            return self.menu().await;
+            return self.menu(args).await;
         }
         let (source, author) = if let Some(reply) = reply {
             self.quoted(message, reply).await?
@@ -112,7 +144,9 @@ impl Context {
         } else {
             args.to_owned()
         };
-        if question.len() > 1024 * 1024 || source.as_ref().is_some_and(|s| s.len() > SOURCE_BYTES) {
+        if question.len() > QUESTION_BYTES
+            || source.as_ref().is_some_and(|s| s.len() > SOURCE_BYTES)
+        {
             return Err(TEXT_ONLY);
         }
         let assignment = Arc::new(Assignment {
@@ -219,7 +253,7 @@ impl Context {
 
     /// Take a snapshot, leaving history, prompts, summary offers and any
     /// paused message unchanged. Only the cost of the draft is committed.
-    pub(super) async fn draft(&self) -> Result<()> {
+    pub(super) async fn draft(&self, task: &str) -> Result<()> {
         let chat = self.scope.chat;
         let (mut room, model) = {
             let config = self.handles.config.lock().await;
@@ -239,7 +273,11 @@ impl Context {
         room.settings.web_search = false;
         room.settings.image_generation = false;
         room.memory = None;
-        let task = "Frame the open question in this conversation.";
+        let task = if task.is_empty() {
+            "Frame the open question in this conversation."
+        } else {
+            task
+        };
         let mut prepared = model_turn::prepare_chat_request(
             &mut room,
             model.clone(),

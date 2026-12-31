@@ -1542,8 +1542,11 @@ output never trigger Council.
   answer in this conversation and topic, a draft from a chat with context
   and the last Council result here, when available. Freeze the answer
   shown in the menu even if another answer arrives before selection.
-  Retired administrative commands and drafting requests open the menu
-  instead of being sent as questions.
+  Retired administrative commands open the menu. A standalone question
+  beginning with `brief` can also be a private drafting instruction. Ask
+  whether to preview the exact question or use the remaining words as
+  the room model's focus when chat context exists. Send nothing until
+  the user chooses. In a reply, `brief` is part of the review focus.
 - **Draft from chat** asks the room model for a neutral, standalone
   question. This is one metered request on a snapshot of the conversation,
   including its carried summary. It uses no room role, memory block,

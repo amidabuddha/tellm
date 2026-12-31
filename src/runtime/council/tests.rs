@@ -620,6 +620,57 @@ async fn retired_menu_commands_spend_nothing_and_cannot_share_a_session_id_or_ta
 }
 
 #[tokio::test]
+async fn brief_questions_can_be_previewed_verbatim_and_replies_keep_the_focus() {
+    let f = Fixture::new().await;
+    f.ask("/council brief comparison of A and B").await;
+    assert!(f.panel().contains("Nothing has been sent"));
+    assert_eq!(f.buttons(), ["Preview question as written", "Cancel"]);
+    assert!(f.read("calls").is_empty());
+    f.select("Preview question").await;
+    assert_eq!(f.starts(), 0);
+    assert!(
+        f.read("preview")
+            .starts_with("brief comparison of A and B\n")
+    );
+    f.select("Cancel").await;
+    let mut reply = f.review("alpha");
+    reply.text = Some("/council brief summary".into());
+    f.send(reply).await;
+    assert!(f.read("preview").contains("\nbrief summary\n"));
+    assert_eq!(f.read("source"), "Earlier answer");
+    assert_eq!(f.buttons(), ["Claude", "Gemini", "Cancel"]);
+    assert_eq!(f.starts(), 0);
+    assert!(f.provider.requests().is_empty());
+}
+
+#[tokio::test]
+async fn brief_focus_only_goes_to_the_room_model_on_an_explicit_draft_choice() {
+    let mut f = Fixture::new().await;
+    let (script, sent) =
+        scripted_handles(&f.telegram, vec![model_answer("Neutral question?", 12, 5)]);
+    f.handles.dispatch = script.dispatch;
+    f.handles
+        .rooms
+        .lock()
+        .await
+        .get_or_default(GROUP)
+        .append_turn(
+            WireFormat::Compat,
+            vec![json!({"role":"user","content":"earlier context"})],
+        );
+    f.ask("/council brief  my private task").await;
+    assert!(sent.lock().unwrap().is_empty());
+    assert!(f.read("calls").is_empty());
+    f.select("Draft from chat").await;
+    assert!(matches!(sent.lock().unwrap()[0].1.input.as_slice(),
+        [tellm_core::ContentPart::Text { text }] if text == "my private task"));
+    assert!(f.panel().contains("Neutral question?"));
+    assert!(!f.read("preview").contains("private task"));
+    assert!(!f.sent().contains("private task"));
+    assert_eq!(f.starts(), 0);
+}
+
+#[tokio::test]
 async fn a_question_with_only_one_ready_member_waits_and_never_uses_the_review_fallback() {
     let f = Fixture::new().await;
     f.ready(&["agy", "claude"]);
@@ -823,7 +874,14 @@ async fn a_reply_to_a_user_question_uses_all_seats_and_no_old_answer() {
 #[tokio::test]
 async fn bare_menu_spends_nothing_and_a_review_stays_bound_to_the_answer_shown() {
     let f = Fixture::new().await;
-    f.review("alpha");
+    let earlier = format!("{}Earlier answer", "\n ".repeat(20));
+    f.handles.council.track(
+        GROUP,
+        &group_message(7, "question"),
+        Some(0),
+        "alpha",
+        &earlier,
+    )(17);
     f.ask("/council").await;
     assert_eq!(f.read("calls"), "");
     assert_eq!(f.buttons(), ["Review “Earlier answer”"]);
@@ -839,7 +897,7 @@ async fn bare_menu_spends_nothing_and_a_review_stays_bound_to_the_answer_shown()
     f.workflow(2);
     f.tap(0).await;
     f.select("Claude").await;
-    assert_eq!(f.read("source"), "Earlier answer");
+    assert_eq!(f.read("source"), earlier);
     assert!(f.read("calls").contains("claude,agy --file"));
 }
 

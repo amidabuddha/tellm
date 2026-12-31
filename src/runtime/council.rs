@@ -111,7 +111,7 @@ struct Session {
 #[derive(Clone)]
 enum Action {
     Request(Box<IncomingMessage>, String),
-    Draft,
+    Draft(String),
     Review(Arc<Assignment>),
     Identify(Arc<Assignment>, Option<Member>),
     Start(Arc<Assignment>, round::Plan, Member),
@@ -444,7 +444,7 @@ impl Context {
         }
         let result = match action {
             Action::Request(message, args) => self.request(&message, &args).await,
-            Action::Draft => self.draft().await,
+            Action::Draft(task) => self.draft(&task).await,
             Action::Review(assignment) => self.plan(assignment, None).await,
             Action::Identify(mut assignment, author) => {
                 Arc::make_mut(&mut assignment).author = Author::Chosen(author);
