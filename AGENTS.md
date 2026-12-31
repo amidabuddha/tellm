@@ -31,16 +31,29 @@ These rules apply to every contributor — human, Claude, Codex, or otherwise.
 ## Git workflow
 
 - For routine commit-and-push requests, use `git` directly for staging,
-  committing, and pushing. Do not invoke `gh` or a GitHub publishing workflow
-  unless a GitHub-specific operation is actually required.
+  committing, and pushing. Reserve `gh` for GitHub-specific operations
+  such as verifying CI. Keep publishing separate from ordinary pushes.
 - Do not create pull requests for this repository unless the maintainer
-  explicitly requests one. For an ordinary push, finish the iteration
-  first and stop after the push succeeds.
+  explicitly requests one. Finish the iteration before an ordinary push.
 - Commit locally as work progresses. Push only when the maintainer asks.
   At a completed milestone, ask once whether to push if the maintainer
   has not already decided.
 - Push a version tag only for an explicitly requested release. A tag
   triggers `.github/workflows/release.yml` and publishes on GitHub.
+
+## CI after every push
+
+Follow the CI run for the exact commit pushed to `main` until the Linux,
+macOS, Windows and minimum supported Rust version jobs all pass. Check
+each job's final result. A cancelled job still needs attention, even if a
+later commit passes.
+
+Inspect the annotations and logs of any failed or cancelled job. Rerun
+the affected job for transient runner problems and verify the new result.
+For a code failure, fix the cause, run the local checks and verify CI on
+the corrected commit after the authorized push. If blocked, report the
+specific blocker and link the run. Never report a push as fully verified
+while a required check is missing, pending, cancelled or failing.
 
 ## Versioning
 
